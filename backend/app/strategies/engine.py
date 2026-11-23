@@ -1,0 +1,378 @@
+"""Rule-based 1h trend / 15m confirmation strategy. Never places orders."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import StrEnum
+from math import isfinite
+from typing import Mapping
+
+from app.indicators.technical import IndicatorSnapshot, analyze_candles
+from app.models.market import CandleBatch, MarketType, OHLCVCandle, timeframe_delta
+
+
+CRYPTO_WATCHLIST = ("BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT")
+FOREX_WATCHLIST = ("EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF")
+
+
+class DecisionDirection(StrEnum):
+    LONG = "LONG"
+    SHORT = "SHORT"
+    WAIT = "WAIT"
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    min_risk_reward: float = 1.5
+    stop_atr_multiple: float = 1.5
+    entry_zone_atr: float = 0.1
+    structure_buffer_atr: float = 0.1
+    max_atr_percent_crypto: float = 0.04
+    max_atr_percent_forex: float = 0.01
+    weak_relative_volume_threshold: float = 0.5
+    minimum_bars: int = 200
+    use_5m_entry_refinement: bool = False
+    max_age_1h: timedelta = timedelta(hours=3)
+    max_age_15m: timedelta = timedelta(minutes=45)
+    max_age_5m: timedelta = timedelta(minutes=15)
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.min_risk_reward) or self.min_risk_reward <= 0:
+            raise ValueError("min_risk_reward must be finite and positive")
+        if self.stop_atr_multiple <= 0 or self.entry_zone_atr < 0 or self.structure_buffer_atr < 0:
+            raise ValueError("ATR multipliers must be nonnegative and stop distance positive")
+        if not all(isfinite(x) and x > 0 for x in (self.stop_atr_multiple, self.max_atr_percent_crypto, self.max_atr_percent_forex)):
+            raise ValueError("stop and maximum ATR multipliers must be finite and positive")
+        if not isfinite(self.entry_zone_atr) or not isfinite(self.structure_buffer_atr) or self.entry_zone_atr < 0 or self.structure_buffer_atr < 0:
+            raise ValueError("entry and structure buffers must be finite and nonnegative")
+        if not isfinite(self.weak_relative_volume_threshold) or self.weak_relative_volume_threshold < 0:
+            raise ValueError("weak volume threshold must be finite and nonnegative")
+        if any(age.total_seconds() <= 0 for age in (self.max_age_1h, self.max_age_15m, self.max_age_5m)):
+            raise ValueError("freshness limits must be positive")
+        if self.minimum_bars < 200:
+            raise ValueError("minimum_bars cannot be less than the EMA 200 warmup")
+
+
+@dataclass(frozen=True)
+class SignalPlan:
+    entry_low: float
+    entry_high: float
+    stop_loss: float
+    target1: float
+    target2: float
+    risk_per_unit: float
+    reward_risk: float
+    target2_reward_risk: float
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    symbol: str
+    market_type: MarketType
+    direction: DecisionDirection
+    strategy_name: str
+    generated_at: datetime
+    trend_1h: str | None
+    indicators: Mapping[str, IndicatorSnapshot]
+    data_sources: Mapping[str, str]
+    data_as_of: Mapping[str, datetime]
+    data_age_seconds: Mapping[str, float]
+    reasons: tuple[str, ...]
+    invalidation_conditions: tuple[str, ...]
+    plan: SignalPlan | None = None
+
+
+def _wait(
+    symbol: str,
+    market_type: MarketType,
+    now: datetime,
+    reason: str,
+    *,
+    indicators: Mapping[str, IndicatorSnapshot] | None = None,
+    sources: Mapping[str, str] | None = None,
+    as_of: Mapping[str, datetime] | None = None,
+    ages: Mapping[str, float] | None = None,
+    trend: str | None = None,
+) -> AnalysisResult:
+    return AnalysisResult(
+        symbol=symbol,
+        market_type=market_type,
+        direction=DecisionDirection.WAIT,
+        strategy_name="multi_timeframe_trend_confirmation_v1",
+        generated_at=now,
+        trend_1h=trend,
+        indicators=indicators or {},
+        data_sources=sources or {},
+        data_as_of=as_of or {},
+        data_age_seconds=ages or {},
+        reasons=(reason,),
+        invalidation_conditions=("No trade plan exists while the decision is WAIT.",),
+    )
+
+
+def _market_for_symbol(symbol: str) -> MarketType | None:
+    if symbol in CRYPTO_WATCHLIST:
+        return MarketType.CRYPTO
+    if symbol in FOREX_WATCHLIST:
+        return MarketType.FOREX
+    return None
+
+
+def _batch_problem(
+    batch: CandleBatch,
+    *,
+    symbol: str,
+    market_type: MarketType,
+    timeframe: str,
+    now: datetime,
+    max_age: timedelta,
+) -> str | None:
+    if not batch.candles:
+        return f"{timeframe} data is unavailable."
+    if batch.duplicate_count:
+        return f"{timeframe} data contains duplicate intervals."
+    items = batch.candles
+    if any(candle.symbol != symbol or candle.market_type != market_type for candle in items):
+        return f"{timeframe} data has an inconsistent instrument or market type."
+    if any(candle.timeframe != timeframe for candle in items):
+        return f"Expected {timeframe} candles."
+    if any(not candle.is_closed for candle in items):
+        return f"{timeframe} data includes an unfinished candle."
+    if any(not candle.source for candle in items):
+        return f"{timeframe} data source is missing."
+    if any(candle.received_at > now for candle in items):
+        return f"{timeframe} receipt timestamp is in the future."
+    if len({candle.source for candle in items}) != 1:
+        return f"{timeframe} candles mix data providers."
+    if any(not isfinite(float(value)) for candle in items for value in (candle.open, candle.high, candle.low, candle.close)):
+        return f"{timeframe} data contains a non-finite value."
+    if any(a.open_time >= b.open_time for a, b in zip(items, items[1:])):
+        return f"{timeframe} candles are unsorted or duplicated."
+    step_seconds = int(timeframe_delta(timeframe).total_seconds())
+    if any(int(c.open_time.timestamp()) % step_seconds for c in items):
+        return f"{timeframe} candle boundaries are not aligned to UTC intervals."
+    if batch.missing_intervals:
+        return f"{timeframe} data has missing intervals."
+
+    # Check cadence ourselves as a guard for callers constructing CandleBatch
+    # without normalize_candles(). Crypto trades continuously. FX closes over
+    # weekends, so only a bounded gap spanning Saturday/Sunday is allowed.
+    step = timeframe_delta(timeframe)
+    for previous, current in zip(items, items[1:]):
+        gap = current.open_time - previous.open_time
+        if gap == step:
+            continue
+        if gap < step:
+            return f"{timeframe} data has overlapping intervals."
+        if market_type == MarketType.CRYPTO:
+            return f"{timeframe} data has missing intervals."
+        crosses_weekend = any(
+            (previous.open_time + step * offset).weekday() in (5, 6)
+            for offset in range(1, int(gap / step))
+        )
+        if gap > timedelta(hours=12) and gap <= timedelta(hours=60) and crosses_weekend:
+            continue
+        return f"{timeframe} data has an unexpected gap."
+
+    latest = items[-1]
+    if latest.close_time > now:
+        return f"{timeframe} candle end is in the future."
+    if latest.received_at > now:
+        return f"{timeframe} receipt timestamp is in the future."
+    if now - latest.close_time > max_age:
+        return f"{timeframe} data is stale based on its candle timestamp."
+    if now - latest.received_at > max_age:
+        return f"{timeframe} data is stale based on its receipt timestamp."
+    return None
+
+
+def _make_plan(
+    direction: DecisionDirection,
+    entry: float,
+    atr: float,
+    indicators: IndicatorSnapshot,
+    config: StrategyConfig,
+) -> SignalPlan:
+    zone = atr * config.entry_zone_atr
+    entry_low, entry_high = entry - zone, entry + zone
+    buffer = atr * config.structure_buffer_atr
+    if direction == DecisionDirection.LONG:
+        support = indicators.support_resistance.nearest_support
+        stop = min(entry - atr * config.stop_atr_multiple, (support - buffer) if support is not None else float("inf"))
+        risk = entry_high - stop  # worst-case fill at the upper edge of a LONG zone
+        nearest_resistance = indicators.support_resistance.resistances
+        candidates = [level - buffer for level in nearest_resistance if level - buffer > entry_high]
+        default1, default2 = entry_high + 2 * risk, entry_high + 3 * risk
+        target1 = min(default1, candidates[0]) if candidates else default1
+        further = [level for level in candidates if level > target1]
+        target2 = min(default2, further[0]) if further else default2
+        rr1, rr2 = (target1 - entry_high) / risk, (target2 - entry_high) / risk
+    else:
+        resistance = indicators.support_resistance.nearest_resistance
+        stop = max(entry + atr * config.stop_atr_multiple, (resistance + buffer) if resistance is not None else float("-inf"))
+        risk = stop - entry_low  # worst-case fill at the lower edge of a SHORT zone
+        nearest_support = indicators.support_resistance.supports
+        candidates = [level + buffer for level in nearest_support if level + buffer < entry_low]
+        default1, default2 = entry_low - 2 * risk, entry_low - 3 * risk
+        target1 = max(default1, candidates[0]) if candidates else default1
+        further = [level for level in candidates if level < target1]
+        target2 = max(default2, further[0]) if further else default2
+        rr1, rr2 = (entry_low - target1) / risk, (entry_low - target2) / risk
+    if risk <= 0 or not all(isfinite(value) for value in (entry_low, entry_high, stop, target1, target2, risk, rr1, rr2)):
+        raise ValueError("calculated trade levels are invalid")
+    if direction == DecisionDirection.LONG and not (stop < entry_low <= entry_high < target1 < target2):
+        raise ValueError("calculated LONG levels are not ordered")
+    if direction == DecisionDirection.SHORT and not (target2 < target1 < entry_low <= entry_high < stop):
+        raise ValueError("calculated SHORT levels are not ordered")
+    return SignalPlan(entry_low, entry_high, stop, target1, target2, risk, rr1, rr2)
+
+
+def analyze_market(
+    *,
+    hourly: CandleBatch,
+    fifteen_minute: CandleBatch,
+    five_minute: CandleBatch | None = None,
+    config: StrategyConfig | None = None,
+    now: datetime | None = None,
+) -> AnalysisResult:
+    """Return a reproducible LONG/SHORT/WAIT analysis from validated candle batches."""
+    cfg = config or StrategyConfig()
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    current = current.astimezone(timezone.utc)
+    symbol = hourly.candles[-1].symbol if hourly.candles else (fifteen_minute.candles[-1].symbol if fifteen_minute.candles else "UNKNOWN")
+    market_type = hourly.candles[-1].market_type if hourly.candles else (fifteen_minute.candles[-1].market_type if fifteen_minute.candles else MarketType.CRYPTO)
+    sources: dict[str, str] = {}
+    as_of: dict[str, datetime] = {}
+    ages: dict[str, float] = {}
+    for label, batch in (("1h", hourly), ("15m", fifteen_minute), ("5m", five_minute)):
+        if batch is not None and batch.candles:
+            latest = batch.candles[-1]
+            sources[label] = latest.source
+            as_of[label] = latest.close_time
+            ages[label] = (current - latest.received_at).total_seconds()
+
+    def waiting(reason: str, *, indicators=None, trend=None) -> AnalysisResult:
+        return _wait(symbol, market_type, current, reason, indicators=indicators, sources=sources, as_of=as_of, ages=ages, trend=trend)
+
+    expected_market = _market_for_symbol(symbol)
+    if expected_market is None:
+        return waiting("Instrument is not in the configured initial watchlist.")
+    if market_type != expected_market:
+        return waiting("Instrument market type does not match the configured watchlist.")
+
+    for batch, timeframe, max_age in (
+        (hourly, "1h", cfg.max_age_1h),
+        (fifteen_minute, "15m", cfg.max_age_15m),
+    ):
+        problem = _batch_problem(batch, symbol=symbol, market_type=market_type, timeframe=timeframe, now=current, max_age=max_age)
+        if problem:
+            return waiting(problem)
+        if len(batch.candles) < cfg.minimum_bars:
+            return waiting(f"Insufficient {timeframe} history for EMA 200; need {cfg.minimum_bars} completed candles.")
+
+    h1_last = hourly.candles[-1]
+    m15_last = fifteen_minute.candles[-1]
+    if abs((h1_last.close_time - m15_last.close_time).total_seconds()) > 3600:
+        return waiting("1h and 15m data windows are inconsistent.")
+
+    indicators: dict[str, IndicatorSnapshot] = {}
+    try:
+        indicators["1h"] = analyze_candles(hourly, minimum_bars=cfg.minimum_bars)
+        indicators["15m"] = analyze_candles(fifteen_minute, minimum_bars=cfg.minimum_bars)
+    except ValueError as exc:
+        return waiting(f"Indicator input is invalid: {exc}")
+
+    hourly_ind = indicators["1h"]
+    signal_ind = indicators["15m"]
+    if cfg.use_5m_entry_refinement:
+        if five_minute is None:
+            return waiting("5m entry refinement is enabled but 5m data is unavailable.", indicators=indicators)
+        problem = _batch_problem(five_minute, symbol=symbol, market_type=market_type, timeframe="5m", now=current, max_age=cfg.max_age_5m)
+        if problem:
+            return waiting(problem, indicators=indicators)
+        try:
+            indicators["5m"] = analyze_candles(five_minute, minimum_bars=cfg.minimum_bars)
+        except ValueError as exc:
+            return waiting(f"5m indicator input is invalid: {exc}", indicators=indicators)
+        if abs((m15_last.close_time - five_minute.candles[-1].close_time).total_seconds()) > 900:
+            return waiting("15m and 5m data windows are inconsistent.", indicators=indicators)
+
+    if hourly_ind.ema20 > hourly_ind.ema50 > hourly_ind.ema200 and hourly_ind.latest_close > hourly_ind.ema200:
+        trend = "BULLISH"
+        direction = DecisionDirection.LONG
+    elif hourly_ind.ema20 < hourly_ind.ema50 < hourly_ind.ema200 and hourly_ind.latest_close < hourly_ind.ema200:
+        trend = "BEARISH"
+        direction = DecisionDirection.SHORT
+    else:
+        return waiting("1h trend is mixed; EMA 20/50/200 and price do not align.", indicators=indicators, trend="MIXED")
+
+    reasons: list[str] = [f"1h trend is {trend}: EMA20, EMA50, EMA200 and close are aligned."]
+    if direction == DecisionDirection.LONG:
+        confirmations = (
+            (signal_ind.latest_close > signal_ind.ema20, "15m close is above EMA20"),
+            (signal_ind.ema20 > signal_ind.ema50, "15m EMA20 is above EMA50"),
+            (50.0 < signal_ind.rsi14 < 70.0, "15m RSI14 is above neutral and below 70"),
+            (signal_ind.macd.line > signal_ind.macd.signal and signal_ind.macd.histogram > 0, "15m MACD confirms bullish momentum"),
+        )
+    else:
+        confirmations = (
+            (signal_ind.latest_close < signal_ind.ema20, "15m close is below EMA20"),
+            (signal_ind.ema20 < signal_ind.ema50, "15m EMA20 is below EMA50"),
+            (30.0 < signal_ind.rsi14 < 50.0, "15m RSI14 is below neutral and above 30"),
+            (signal_ind.macd.line < signal_ind.macd.signal and signal_ind.macd.histogram < 0, "15m MACD confirms bearish momentum"),
+        )
+    failed = [description for passed, description in confirmations if not passed]
+    reasons.extend(description for passed, description in confirmations if passed)
+    if failed:
+        return waiting("15m confirmation is incomplete: " + "; ".join(failed) + ".", indicators=indicators, trend=trend)
+
+    max_atr_pct = cfg.max_atr_percent_crypto if market_type == MarketType.CRYPTO else cfg.max_atr_percent_forex
+    if signal_ind.atr_percent > max_atr_pct:
+        return waiting(f"15m volatility is excessive: ATR is {signal_ind.atr_percent:.4%} of price (limit {max_atr_pct:.4%}).", indicators=indicators, trend=trend)
+    if signal_ind.volume is not None:
+        reasons.append(f"Reliable Binance Spot relative volume is {signal_ind.volume.relative_volume:.2f}x its prior 20-candle average.")
+        if signal_ind.volume.relative_volume < cfg.weak_relative_volume_threshold:
+            return waiting("15m traded volume is unusually low for the configured threshold.", indicators=indicators, trend=trend)
+    else:
+        reasons.append("Volume confirmation is unavailable or not reliable for this provider and is not treated as traded volume.")
+
+    entry = signal_ind.latest_close
+    if cfg.use_5m_entry_refinement:
+        refinement = indicators["5m"]
+        refinement_ok = (refinement.latest_close > refinement.ema20) if direction == DecisionDirection.LONG else (refinement.latest_close < refinement.ema20)
+        if not refinement_ok:
+            return waiting("5m entry refinement does not confirm the 15m direction.", indicators=indicators, trend=trend)
+        entry = refinement.latest_close
+        reasons.append("5m completed-candle close confirms direction and refines the reference entry.")
+
+    try:
+        plan = _make_plan(direction, entry, signal_ind.atr14, signal_ind, cfg)
+    except ValueError as exc:
+        return waiting(f"Could not form safe entry, stop, and target levels: {exc}.", indicators=indicators, trend=trend)
+    if plan.reward_risk < cfg.min_risk_reward:
+        return waiting(f"Nearest structural target provides {plan.reward_risk:.2f}:1 reward/risk, below the configured {cfg.min_risk_reward:.2f}:1 minimum.", indicators=indicators, trend=trend)
+    reasons.append(f"ATR14 and confirmed 15m swing structure define the trade levels; target 1 reward/risk is {plan.reward_risk:.2f}:1 (minimum {cfg.min_risk_reward:.2f}:1).")
+    reasons.append("This rule-based setup is not a calibrated probability or a performance claim.")
+    invalidation = (
+        f"A completed 15m candle closes {'below' if direction == DecisionDirection.LONG else 'above'} the stop at {plan.stop_loss:.8g}.",
+        "The 1h EMA20/EMA50/EMA200 trend alignment is lost.",
+        "Provider data becomes stale or incomplete.",
+    )
+    return AnalysisResult(
+        symbol=symbol,
+        market_type=market_type,
+        direction=direction,
+        strategy_name="multi_timeframe_trend_confirmation_v1",
+        generated_at=current,
+        trend_1h=trend,
+        indicators=indicators,
+        data_sources=sources,
+        data_as_of=as_of,
+        data_age_seconds=ages,
+        reasons=tuple(reasons),
+        invalidation_conditions=invalidation,
+        plan=plan,
+    )

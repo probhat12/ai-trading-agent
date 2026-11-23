@@ -5,8 +5,9 @@ A market analysis and notification application for cryptocurrency and forex. It 
 ## Project status
 
 - Stage 1 — repository foundation: complete.
-- Stage 2 — crypto and forex market-data adapters: implemented; offline tests pass. No technical indicators, strategy, or signal generation is implemented yet.
-- Stage 3 onward: not started.
+- Stage 2 — crypto and forex market-data adapters: complete.
+- Stage 3 — indicator and deterministic strategy engine: complete; offline tests pass. No persistence, API, notifications, or Android UI is implemented yet.
+- Stage 4 onward: not started.
 
 ## Market-data providers
 
@@ -77,6 +78,37 @@ No credential is needed for Binance. Twelve Data REST requires an API key. Never
 
 Adapters can accept a `max_age` threshold and raise `StaleDataError` when the latest returned completed interval is too old. If the provider returns no completed data, callers should show unavailable rather than reuse an old quote as live.
 
+## Indicators and strategy (Stage 3)
+
+Indicators are independently implemented against the existing normalized OHLCVCandle model. The engine uses completed bars; indicator snapshots ignore an unfinished trailing bar, while the strategy rejects a batch containing any unfinished bar.
+
+Definitions:
+
+- **EMA 20/50/200:** SMA-seeded exponential moving averages, recursively smoothed with 2 / (period + 1).
+- **RSI 14:** Wilder-smoothed average gains and losses; a flat series returns 50.
+- **MACD:** EMA 12 minus EMA 26, with an EMA 9 signal line and histogram. Signal-line warmup starts after the slow EMA warmup.
+- **ATR 14:** true range followed by Wilder smoothing. The first true range is high minus low.
+- **Bollinger Bands:** 20-bar simple mean with bands at two population standard deviations.
+- **Volume:** latest closed candle relative to the previous 20-candle mean, only when all samples contain volume from Binance Spot. It is unavailable for Twelve Data forex and never substitutes tick counts or estimated turnover.
+- **Support/resistance:** confirmed local swing lows/highs with two bars on each side. The engine reports nearest levels around the latest close; it does not cluster nearby pivots into zones.
+
+Strategy rules:
+
+1. Only the configured instruments are analyzed: BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT; EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, USD/CHF.
+2. The 1h frame must show a strict bullish or bearish order of EMA20/50/200 with price on the corresponding side of EMA200.
+3. The 15m frame must confirm with price vs EMA20, EMA20 vs EMA50, RSI14 (LONG 50–70, SHORT 30–50), and MACD line/signal/histogram agreement.
+4. ATR14 relative to price must stay below the configured volatility ceiling (default 4% per 15m candle for crypto and 1% for forex). Reliable crypto volume below the configured relative-volume floor results in WAIT; unavailable volume is disclosed but not treated as a confirmation.
+5. Optional 5m refinement requires fresh completed 5m candles and price on the directionally confirming side of EMA20.
+6. Entry is a zone around the latest confirmation close (default ±0.1 ATR, or refined 5m close). The default stop distance is 1.5 ATR and may widen to clear the nearest opposing swing level. Reward/risk uses the adverse edge of the entry zone. Targets use 2R/3R defaults from that conservative edge, capped by confirmed nearby structure. If target 1 falls below the configured minimum reward/risk (default 1.5:1), the result is WAIT.
+7. Missing, duplicate, stale, future, misaligned, unfinished, insufficient, mixed-source, or inconsistent timeframe data results in WAIT. Crypto gaps are rejected. Freshness defaults are 3h for 1h data, 45m for 15m, and 15m for optional 5m. A bounded forex weekend gap is permitted; other gaps are rejected. No candles are filled.
+
+The result records decision reasons, invalidation conditions, strategy name, per-timeframe provider, latest candle end time, receipt age, and indicator readings. WAIT is an expected result. Thresholds are configurable but are not optimized or statistically calibrated. The engine does not calculate win probability, include spread/fees/slippage, or make performance claims. Entry levels and targets are hypothetical analysis references, not orders or guaranteed fills. Historical validation and performance tracking are later stages.
+
+Run all offline tests from backend/:
+
+    python -m pytest -q
+    python -m compileall -q app tests
+
 ## Planned components
 
 - `backend/`: FastAPI service, market data adapters, deterministic indicators and strategy, signal history, and optional explanations.
@@ -95,8 +127,8 @@ Adapters can accept a `max_age` threshold and raise `StaleDataError` when the la
 ## Planned stages
 
 1. Repository foundation — complete.
-2. Crypto and forex data adapters and parsing tests — current.
-3. Indicators, multi-timeframe strategy, and signal calculation tests.
+2. Crypto and forex data adapters and parsing tests — complete.
+3. Indicators, multi-timeframe strategy, and signal calculation tests — complete.
 4. Signal persistence, Telegram notifications, and API.
 5. Flutter dashboard and backend integration.
 6. CI workflows and APK build.
