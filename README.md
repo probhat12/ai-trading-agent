@@ -8,7 +8,8 @@ A market analysis and notification application for cryptocurrency and forex. It 
 - Stage 2 — crypto and forex market-data adapters: complete.
 - Stage 3 — indicator and deterministic strategy engine: complete; offline tests pass.
 - Dynamic instrument registry — backend discovery API implemented.
-- Stage 4 — signal persistence, lifecycle, API and optional Telegram notifications: implemented; Android UI is not included.
+- Stage 4 — signal persistence, lifecycle, API and optional Telegram notifications: implemented.
+- Stage 5 — historical backtesting and strategy performance evaluation: implemented; Android UI is not included.
 
 ## Market-data providers
 
@@ -139,9 +140,10 @@ Start the API from `backend/` with `uvicorn app.main:app`.
 2. Crypto and forex data adapters and parsing tests — complete.
 3. Indicators, multi-timeframe strategy, and signal calculation tests — complete.
 4. Signal persistence, Telegram notifications, and API — complete.
-5. Flutter dashboard and backend integration.
-6. CI workflows and APK build.
-7. Independent backend deployment and forward testing.
+5. Historical backtesting and performance evaluation — complete.
+6. Flutter dashboard and backend integration.
+7. CI workflows and APK build.
+8. Independent backend deployment and forward testing.
 
 ## Stage 4: signals, lifecycle and Telegram
 
@@ -178,3 +180,17 @@ Signals are created with `POST /signals`, normally by converting Stage 3 output 
 Instrument discovery routes from the prior stage remain available. This service has no authentication or tenant model yet; keep it bound to loopback or behind an authenticated, tenant-aware gateway before exposing it beyond a trusted local environment. The Android UI is not included. No exchange orders are placed and no profitability is claimed.
 
 Lifecycle evaluation is explicit through the evaluation route so deployments can schedule calls at an appropriate cadence and within provider quotas. No background polling loop or automatic trading is enabled.
+
+## Stage 5: historical backtesting
+
+The standalone backtester runs the unchanged Stage 3 strategy chronologically using historical Binance Spot or Twelve Data forex candles. It never fills missing bars, reuses future candles, combines providers, or places orders. It reports full signal and trade records, configured fees/spread/slippage, hypothetical metrics, data gaps and closures, in-sample/out-of-sample results, and walk-forward folds. The output includes an input data hash; the CLI saves an exact candle snapshot next to its JSON report.
+
+From `backend/`:
+
+```sh
+python -m app.backtesting.cli --market crypto --symbol BTC/USDT \
+  --start 2025-01-01T00:00:00Z --end 2025-02-01T00:00:00Z \
+  --output reports/btc-2025-01.json
+```
+
+Use `--market forex --symbol EUR/USD` with server-side `TWELVEDATA_API_KEY`; choose costs explicitly when account-specific values are available. Default costs are documented illustrative assumptions, not observed spreads or actual account fees. Twelve Data range requests may be limited to 5,000 rows and current Basic quota is 8 credits/minute and 800/day; historical intraday availability is provider/account-dependent. Binance paging uses public IP rate limits and returns only Binance Spot history. See [docs/backtesting.md](docs/backtesting.md) for assumptions, dataset/closure limits, metrics, split design, CLI cost flags, and provider references.

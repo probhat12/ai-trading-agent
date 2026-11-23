@@ -156,3 +156,38 @@ def test_websocket_reconnects_and_yields_partial_candle():
         assert candle.is_closed is False
         await stream.aclose()
     asyncio.run(run())
+
+
+def test_historical_range_pages_and_preserves_gaps_without_synthesizing():
+    async def run():
+        start=NOW-timedelta(minutes=4); end=NOW
+        rows=[row(start),row(start+timedelta(minutes=1)),row(start+timedelta(minutes=3))]
+        stub=StubJSON(rows)
+        adapter=BinanceMarketData(http_client=stub)
+        batch=await adapter.fetch_historical_klines("BTC/USDT","1m",start,end,now=NOW)
+        assert len(batch.candles)==3
+        assert batch.missing_intervals==(start+timedelta(minutes=2),)
+        assert stub.params["startTime"]==ms(start) and stub.params["endTime"]==ms(end)-1
+        assert stub.params["limit"]==1000
+    asyncio.run(run())
+
+
+def test_historical_range_requires_valid_aware_bounds():
+    adapter=BinanceMarketData(http_client=StubJSON([]))
+    with pytest.raises(ValueError,match="timezone-aware"):
+        asyncio.run(adapter.fetch_historical_klines("BTC/USDT","1m",datetime(2026,1,1),NOW))
+
+
+def test_historical_range_paginates_after_one_thousand_rows():
+    async def run():
+        start=NOW-timedelta(minutes=1002); end=NOW
+        pages=[[row(start+timedelta(minutes=i)) for i in range(1000)],[row(start+timedelta(minutes=1000))]]
+        class PagedStub:
+            def __init__(self): self.calls=[]
+            async def get_json(self,url,*,params,headers=None):
+                self.calls.append(params);return pages.pop(0)
+        stub=PagedStub();adapter=BinanceMarketData(http_client=stub)
+        batch=await adapter.fetch_historical_klines("BTC/USDT","1m",start,end,now=NOW)
+        assert len(batch.candles)==1001 and len(stub.calls)==2
+        assert stub.calls[1]["startTime"]==ms(start+timedelta(minutes=1000))
+    asyncio.run(run())

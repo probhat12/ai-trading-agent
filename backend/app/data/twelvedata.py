@@ -58,6 +58,8 @@ class TwelveDataForex:
         completed_only: bool = True,
         max_age: timedelta | None = None,
         now: datetime | None = None,
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
     ) -> CandleBatch:
         if timeframe not in _TIMEFRAMES:
             raise ValueError(f"unsupported Twelve Data timeframe: {timeframe}")
@@ -67,14 +69,24 @@ class TwelveDataForex:
             raise ValueError("forex symbol must be a currency pair such as EUR/USD")
         if not 1 <= outputsize <= 5000:
             raise ValueError("outputsize must be between 1 and 5000")
+        if (start_at is None) != (end_at is None):
+            raise ValueError("start_at and end_at must be provided together")
+        params = {"symbol": normalized, "interval": _TIMEFRAMES[timeframe], "timezone": "UTC"}
+        if start_at is not None and end_at is not None:
+            for value, label in ((start_at, "start_at"), (end_at, "end_at")):
+                if value.tzinfo is None or value.utcoffset() is None:
+                    raise ValueError(f"{label} must be timezone-aware")
+            start_at, end_at = start_at.astimezone(timezone.utc), end_at.astimezone(timezone.utc)
+            if start_at >= end_at:
+                raise ValueError("start_at must be before end_at")
+            # Date bounds select the range; outputsize would truncate the result.
+            params["start_date"] = start_at.strftime("%Y-%m-%d %H:%M:%S")
+            params["end_date"] = end_at.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            params["outputsize"] = outputsize
         payload = await self.http.get_json(
             self.base_url,
-            params={
-                "symbol": normalized,
-                "interval": _TIMEFRAMES[timeframe],
-                "outputsize": outputsize,
-                "timezone": "UTC",
-            },
+            params=params,
             headers={"Authorization": f"apikey {self.api_key}"},
         )
         if payload.get("code") == 429:
@@ -89,6 +101,8 @@ class TwelveDataForex:
             if not isinstance(row, dict):
                 raise ProviderError("invalid Twelve Data candle")
             opened = parse_twelvedata_time(row.get("datetime"))
+            if start_at is not None and end_at is not None and not (start_at <= opened < end_at):
+                continue
             closed = received >= opened + delta
             if completed_only and not closed:
                 continue
@@ -113,6 +127,15 @@ class TwelveDataForex:
         # FX has weekend/holiday closures, so do not flag non-trading gaps as missing.
         batch = normalize_candles(candles, detect_gaps=False)
         return check_batch_freshness(batch, max_age=max_age, now=received)
+
+    async def fetch_historical_candles(
+        self, symbol: str, timeframe: str, start: datetime, end: datetime, *, now: datetime | None = None
+    ) -> CandleBatch:
+        """Fetch provider-bounded forex candles for the UTC range ``[start, end)``."""
+        return await self.fetch_candles(
+            symbol, timeframe, outputsize=5000, completed_only=True, now=now,
+            start_at=start, end_at=end,
+        )
 
     async def aclose(self) -> None:
         if self._owns_http:

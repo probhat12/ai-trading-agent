@@ -85,3 +85,17 @@ def test_public_twelvedata_data():
         finally:
             await provider.aclose()
     asyncio.run(run())
+
+
+def test_historical_forex_range_uses_date_bounds_and_filters_exclusive_end():
+    async def run():
+        start=datetime(2026,1,1,11,45,tzinfo=timezone.utc)
+        end=datetime(2026,1,1,12,15,tzinfo=timezone.utc)
+        stub=StubJSON({"values":values("2026-01-01 11:30:00","2026-01-01 11:45:00","2026-01-01 12:00:00","2026-01-01 12:15:00")})
+        provider=TwelveDataForex("offline-key",http_client=stub)
+        batch=await provider.fetch_historical_candles("EUR/USD","15m",start,end,now=datetime(2026,1,1,12,17,tzinfo=timezone.utc))
+        assert [item.open_time for item in batch.candles]==[start,end-timedelta(minutes=15)]
+        assert stub.params["start_date"]=="2026-01-01 11:45:00"
+        assert stub.params["end_date"]=="2026-01-01 12:15:00"
+        assert "outputsize" not in stub.params
+    asyncio.run(run())

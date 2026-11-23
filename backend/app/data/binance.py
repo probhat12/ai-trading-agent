@@ -109,6 +109,60 @@ class BinanceMarketData:
         batch = normalize_candles(candles, detect_gaps=True)
         return check_batch_freshness(batch, max_age=max_age, now=received)
 
+    async def fetch_historical_klines(
+        self,
+        symbol: str,
+        timeframe: str,
+        start: datetime,
+        end: datetime,
+        *,
+        now: datetime | None = None,
+    ) -> CandleBatch:
+        """Page Binance public Spot klines over ``[start, end)`` without filling gaps."""
+        normalized = symbol.upper().replace("/", "")
+        if not _SYMBOL_RE.fullmatch(normalized):
+            raise ValueError("symbol must be a Binance spot symbol such as BTC/USDT")
+        if timeframe not in _SUPPORTED:
+            raise ValueError(f"unsupported Binance timeframe: {timeframe}")
+        for value, label in ((start, "start"), (end, "end")):
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError(f"{label} must be timezone-aware")
+        start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        if start >= end:
+            raise ValueError("start must be before end")
+        step_ms = int(timeframe_delta(timeframe).total_seconds() * 1000)
+        cursor_ms = int(start.timestamp() * 1000)
+        end_ms = int(end.timestamp() * 1000)
+        received = now or datetime.now(timezone.utc)
+        candles: list[OHLCVCandle] = []
+        while cursor_ms < end_ms:
+            payload = await self.http.get_json(
+                self.base_url,
+                params={"symbol": normalized, "interval": timeframe, "startTime": cursor_ms, "endTime": end_ms - 1, "limit": 1000},
+            )
+            if not isinstance(payload, list):
+                raise ProviderError("Binance historical kline response must be a list")
+            if not payload:
+                break
+            page_opens = []
+            for row in payload:
+                if not isinstance(row, (list, tuple)) or not row:
+                    raise ProviderError("invalid Binance historical kline row")
+                opened_ms = int(row[0])
+                page_opens.append(opened_ms)
+                if cursor_ms <= opened_ms < end_ms:
+                    parsed = parse_binance_kline(row, symbol=_display_symbol(normalized), timeframe=timeframe, received_at=received)
+                    if parsed.is_closed:
+                        candles.append(parsed)
+            last_open = max(page_opens)
+            next_cursor = last_open + step_ms
+            if next_cursor <= cursor_ms:
+                raise ProviderError("Binance historical pagination did not advance")
+            cursor_ms = next_cursor
+            if len(payload) < 1000 or last_open >= end_ms:
+                break
+        return normalize_candles(candles, detect_gaps=True)
+
     async def stream_klines(
         self,
         symbols: list[str] | tuple[str, ...],
