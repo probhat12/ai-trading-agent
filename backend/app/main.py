@@ -1,13 +1,23 @@
-"""Read-only instrument discovery API for future clients."""
+"""Instrument discovery, signal history, lifecycle and notification API."""
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 from app.data.instrument_registry import InstrumentRegistry
 from app.models.instruments import AssetClass
+from app.signals.models import Decision, SignalCreate, SignalStatus
+from app.signals.repository import SignalRepository
+from app.signals.service import evaluate_latest_market_data
+from app.notifications.telegram import TelegramNotifier
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.registry = InstrumentRegistry()
+    app.state.signals = SignalRepository()
+    app.state.telegram = TelegramNotifier(app.state.signals)
+    await app.state.telegram.dispatch_pending()
     yield
+    await app.state.telegram.aclose()
     await app.state.registry.aclose()
 
 app = FastAPI(title="AI Trading Agent Instrument API", version="1.0", lifespan=lifespan)
@@ -66,3 +76,87 @@ async def instrument_detail(instrument_id: str):
     except Exception as exc:
         raise HTTPException(503, "Instrument reference data is temporarily unavailable.") from exc
     raise HTTPException(404, "Instrument detail is not available for this identifier.")
+
+# Signal history uses immutable signal rows and append-only lifecycle events.
+class NotificationSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    wait_enabled: bool | None = None
+
+class InvalidationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(min_length=1, max_length=500)
+
+@app.post("/signals", status_code=201)
+async def create_signal(payload: SignalCreate):
+    record=app.state.signals.create_signal(payload)
+    # The durable signal and outbox row commit before any network operation.
+    delivery=await app.state.telegram.dispatch_pending()
+    return {"signal":record.model_dump(mode="json"),"notifications":delivery}
+
+@app.get("/signals/latest")
+async def latest_signals(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+    records,total=app.state.signals.list_signals(limit=limit,offset=offset)
+    return {"items":[x.model_dump(mode="json") for x in records],"limit":limit,"offset":offset,"total":total}
+
+@app.get("/signals")
+async def historical_signals(
+    limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
+    direction: Decision | None = None, status: SignalStatus | None = None,
+    symbol: str | None = Query(None,max_length=50), market_type: str | None = Query(None,pattern="^(crypto|forex)$"),
+    from_date: datetime | None = Query(None,alias="from"), until: datetime | None = Query(None,alias="until"),
+):
+    items,total=app.state.signals.list_signals(limit=limit,offset=offset,direction=direction,status=status,symbol=symbol,market_type=market_type,since=from_date,until=until)
+    return {"items":[x.model_dump(mode="json") for x in items],"limit":limit,"offset":offset,"total":total}
+
+@app.get("/signals/{signal_id}")
+async def signal_detail(signal_id: str):
+    record=app.state.signals.get_signal(signal_id)
+    if record is None: raise HTTPException(404,"Signal not found.")
+    return {"signal":record.model_dump(mode="json"),"events":[e.model_dump(mode="json") for e in app.state.signals.events(signal_id)]}
+
+@app.post("/signals/{signal_id}/evaluate")
+async def evaluate_signal(signal_id: str):
+    if app.state.signals.get_signal(signal_id) is None: raise HTTPException(404,"Signal not found.")
+    record=await evaluate_latest_market_data(signal_id,app.state.signals)
+    delivery=await app.state.telegram.dispatch_pending()
+    return {"signal":record.model_dump(mode="json"),"notifications":delivery}
+
+@app.post("/signals/{signal_id}/invalidate")
+async def invalidate_signal(signal_id: str, payload: InvalidationRequest):
+    record=app.state.signals.invalidate(signal_id,payload.reason)
+    if record is None: raise HTTPException(404,"Signal not found.")
+    delivery=await app.state.telegram.dispatch_pending()
+    return {"signal":record.model_dump(mode="json"),"notifications":delivery}
+
+@app.get("/market/status")
+async def market_status(source: str | None = None, symbol: str | None = None):
+    return {"items":app.state.signals.market_status(source=source,symbol=symbol)}
+
+@app.get("/notifications/settings")
+async def get_notification_settings():
+    prefs=app.state.signals.notification_settings()
+    return {**prefs,"bot_configured":app.state.telegram.token_configured,"chat_configured":app.state.telegram.chat_configured}
+
+@app.patch("/notifications/settings")
+async def update_notification_settings(payload: NotificationSettingsUpdate):
+    if payload.enabled is None and payload.wait_enabled is None:
+        raise HTTPException(400,"Provide at least one notification setting.")
+    prefs=app.state.signals.set_notification_settings(enabled=payload.enabled,wait_enabled=payload.wait_enabled)
+    return {**prefs,"bot_configured":app.state.telegram.token_configured,"chat_configured":app.state.telegram.chat_configured}
+
+@app.post("/notifications/daily-summary")
+async def send_daily_summary():
+    today=datetime.now(timezone.utc).date().isoformat()
+    queued=app.state.signals.queue_daily_summary(date_key=today,summary=app.state.signals.summary(today))
+    result=await app.state.telegram.dispatch_pending()
+    return {"date":today,"queued":queued,**result}
+
+@app.post("/notifications/dispatch")
+async def dispatch_notifications(limit: int = Query(20,ge=1,le=100)):
+    return await app.state.telegram.dispatch_pending(limit=limit)
+
+@app.get("/notifications/outbox")
+async def notification_outbox(status: str | None = None, limit: int = Query(50,ge=1,le=100), offset: int = Query(0,ge=0)):
+    items,total=app.state.signals.notification_list(status=status,limit=limit,offset=offset)
+    return {"items":items,"limit":limit,"offset":offset,"total":total}

@@ -7,8 +7,8 @@ A market analysis and notification application for cryptocurrency and forex. It 
 - Stage 1 — repository foundation: complete.
 - Stage 2 — crypto and forex market-data adapters: complete.
 - Stage 3 — indicator and deterministic strategy engine: complete; offline tests pass.
-- Dynamic instrument registry — backend discovery API implemented; Android UI and persistence are not implemented.
-- Stage 4 onward: not started.
+- Dynamic instrument registry — backend discovery API implemented.
+- Stage 4 — signal persistence, lifecycle, API and optional Telegram notifications: implemented; Android UI is not included.
 
 ## Market-data providers
 
@@ -103,7 +103,7 @@ Strategy rules:
 6. Entry is a zone around the latest confirmation close (default ±0.1 ATR, or refined 5m close). The default stop distance is 1.5 ATR and may widen to clear the nearest opposing swing level. Reward/risk uses the adverse edge of the entry zone. Targets use 2R/3R defaults from that conservative edge, capped by confirmed nearby structure. If target 1 falls below the configured minimum reward/risk (default 1.5:1), the result is WAIT.
 7. Missing, duplicate, stale, future, misaligned, unfinished, insufficient, mixed-source, or inconsistent timeframe data results in WAIT. Crypto gaps are rejected. Freshness defaults are 3h for 1h data, 45m for 15m, and 15m for optional 5m. A bounded forex weekend gap is permitted; other gaps are rejected. No candles are filled.
 
-The result records decision reasons, invalidation conditions, strategy name, per-timeframe provider, latest candle end time, receipt age, and indicator readings. WAIT is an expected result. Thresholds are configurable but are not optimized or statistically calibrated. The engine does not calculate win probability, include spread/fees/slippage, or make performance claims. Entry levels and targets are hypothetical analysis references, not orders or guaranteed fills. Historical validation and performance tracking are later stages.
+The result records decision reasons, invalidation conditions, strategy name, per-timeframe provider, latest candle end time, receipt age, and indicator readings. Stage 4 persists these outputs without changing the strategy logic. WAIT is an expected result. Thresholds are configurable but are not optimized or statistically calibrated. The engine does not calculate win probability, include spread/fees/slippage, or make performance claims. Entry levels and targets are hypothetical analysis references, not orders or guaranteed fills. Historical validation and performance tracking are later stages.
 
 Run all offline tests from backend/:
 
@@ -138,7 +138,43 @@ Start the API from `backend/` with `uvicorn app.main:app`.
 1. Repository foundation — complete.
 2. Crypto and forex data adapters and parsing tests — complete.
 3. Indicators, multi-timeframe strategy, and signal calculation tests — complete.
-4. Signal persistence, Telegram notifications, and API.
+4. Signal persistence, Telegram notifications, and API — complete.
 5. Flutter dashboard and backend integration.
 6. CI workflows and APK build.
 7. Independent backend deployment and forward testing.
+
+## Stage 4: signals, lifecycle and Telegram
+
+Stage 4 persists each generated `LONG`, `SHORT`, or `WAIT` signal. SQLite is included with Python and requires no separate paid service. The default database is `backend/data/signals.sqlite3` when starting Uvicorn from `backend/`; set `SIGNAL_DB_PATH` to an absolute persistent volume path for deployments. SQLite WAL supports concurrent API readers/writers. Immutable signal fields and append-only lifecycle events have database triggers that reject update/delete; lifecycle status is kept separately.
+
+To connect Telegram, configure these server-side environment variables:
+
+- `TELEGRAM_BOT_TOKEN`: bot token from BotFather.
+- `TELEGRAM_CHAT_ID`: destination chat ID.
+- `TELEGRAM_NOTIFICATIONS_ENABLED`: optional first-run default (`true`/`false`, default false).
+- `SIGNAL_DB_PATH`: optional persistent SQLite file path.
+
+Enable/disable notifications through `PATCH /notifications/settings`; WAIT notifications remain off unless `wait_enabled` is explicitly enabled. The database stores no Telegram token or chat ID. Notifications use a durable outbox and unique event keys. If credentials are absent, messages remain pending. A send interrupted after Telegram may have accepted it is marked `unknown` at restart and is not resent automatically, avoiding duplicate messages. Disabling notifications suppresses unsent pending messages. Signals and lifecycle history remain stored if Telegram fails.
+
+Signals are created with `POST /signals`, normally by converting Stage 3 output with `signal_create_from_analysis(result, instrument_id=...)`. The server can evaluate a signal using its original provider via `POST /signals/{signal_id}/evaluate`; it replays recent completed 15m history since signal creation, rejects stale or incomplete/gapped series, and never fails over to another provider. For LONG/SHORT, touching stop and target 1 in the same candle resolves conservatively to `stopped_out`. Target 1 is the terminal target outcome; target 2 remains part of the original plan. Expiry is seven days after generation by default and can be supplied explicitly.
+
+### Stage 4 API
+
+| Method and route | Purpose |
+|---|---|
+| `POST /signals` | Persist a LONG, SHORT or WAIT result and return its unique ID. |
+| `GET /signals/latest?limit=50&offset=0` | Latest paginated signals. |
+| `GET /signals?direction=&status=&symbol=&market_type=&from=&until=&limit=&offset=` | Filtered historical signals. |
+| `GET /signals/{signal_id}` | Original signal plus append-only lifecycle events. |
+| `POST /signals/{signal_id}/evaluate` | Fetch and evaluate the original provider's latest completed candles. |
+| `POST /signals/{signal_id}/invalidate` | Record an explicit invalidation reason as a separate event. |
+| `GET /market/status?source=&symbol=` | Latest recorded provider availability, timestamps and computed freshness. |
+| `GET /notifications/settings` | Enabled state and credential-configured booleans; no secrets are returned. |
+| `PATCH /notifications/settings` | Update `enabled` and/or `wait_enabled`. |
+| `POST /notifications/daily-summary` | Queue one deduplicated UTC-day summary. |
+| `POST /notifications/dispatch?limit=20` | Dispatch pending outbox messages. |
+| `GET /notifications/outbox?status=&limit=&offset=` | Inspect delivery state without exposing credentials. |
+
+Instrument discovery routes from the prior stage remain available. This service has no authentication or tenant model yet; keep it bound to loopback or behind an authenticated, tenant-aware gateway before exposing it beyond a trusted local environment. The Android UI is not included. No exchange orders are placed and no profitability is claimed.
+
+Lifecycle evaluation is explicit through the evaluation route so deployments can schedule calls at an appropriate cadence and within provider quotas. No background polling loop or automatic trading is enabled.
