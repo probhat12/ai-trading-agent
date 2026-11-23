@@ -1,0 +1,6 @@
+httpx>=0.28,<1
+pydantic>=2.10,<3
+websockets>=14,<16
+
+# Development and tests
+pytest>=8.3,<9
