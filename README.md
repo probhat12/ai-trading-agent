@@ -109,6 +109,10 @@ Run all offline tests from backend/:
     python -m pytest -q
     python -m compileall -q app tests
 
+## Instrument registry roadmap
+
+The next architecture extension is a provider-aware dynamic registry for crypto, forex, precious metals, and other commodities. Crypto discovery uses CoinGecko IDs and resolves selected coins to separately verified exchange pairs; catalogue-only or unsupported assets stay visibly unavailable. Provider listings and candle series remain source-specific. The detailed design, cache policy, and current free-tier limitations are in [docs/instrument-registry-architecture.md](docs/instrument-registry-architecture.md). This does not expand the Stage 3 watchlist or add catalogue UI.
+
 ## Planned components
 
 - `backend/`: FastAPI service, market data adapters, deterministic indicators and strategy, signal history, and optional explanations.

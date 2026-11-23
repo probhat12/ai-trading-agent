@@ -185,3 +185,21 @@ def test_decision_is_deterministic_for_same_completed_input():
     first = analyze_market(hourly=h1, fifteen_minute=m15, now=now)
     second = analyze_market(hourly=h1, fifteen_minute=m15, now=now)
     assert first == second
+
+
+def test_analysis_never_combines_timeframes_from_different_providers():
+    h1, m15, m5, now = bundles("long", include_5m=True)
+    mixed_m15 = CandleBatch(candles=tuple(c.model_copy(update={"source": "another_provider"}) for c in m15.candles))
+    result = analyze_market(hourly=h1, fifteen_minute=mixed_m15, now=now)
+    assert result.direction == DecisionDirection.WAIT
+    assert "different providers" in result.reasons[0]
+    assert result.data_sources["1h"] == "binance_spot"
+    assert result.data_sources["15m"] == "another_provider"
+
+    mixed_m5 = CandleBatch(candles=tuple(c.model_copy(update={"source": "another_provider"}) for c in m5.candles))
+    result = analyze_market(
+        hourly=h1, fifteen_minute=m15, five_minute=mixed_m5, now=now,
+        config=StrategyConfig(use_5m_entry_refinement=True),
+    )
+    assert result.direction == DecisionDirection.WAIT
+    assert "different providers" in result.reasons[0]

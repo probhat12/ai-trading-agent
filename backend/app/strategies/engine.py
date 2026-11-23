@@ -275,6 +275,8 @@ def analyze_market(
 
     h1_last = hourly.candles[-1]
     m15_last = fifteen_minute.candles[-1]
+    if h1_last.source != m15_last.source:
+        return waiting("1h and 15m data come from different providers and cannot be treated as one market series.")
     if abs((h1_last.close_time - m15_last.close_time).total_seconds()) > 3600:
         return waiting("1h and 15m data windows are inconsistent.")
 
@@ -297,6 +299,8 @@ def analyze_market(
             indicators["5m"] = analyze_candles(five_minute, minimum_bars=cfg.minimum_bars)
         except ValueError as exc:
             return waiting(f"5m indicator input is invalid: {exc}", indicators=indicators)
+        if m15_last.source != five_minute.candles[-1].source:
+            return waiting("15m and 5m data come from different providers and cannot be treated as one market series.", indicators=indicators)
         if abs((m15_last.close_time - five_minute.candles[-1].close_time).total_seconds()) > 900:
             return waiting("15m and 5m data windows are inconsistent.", indicators=indicators)
 
