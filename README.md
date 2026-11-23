@@ -6,7 +6,8 @@ A market analysis and notification application for cryptocurrency and forex. It 
 
 - Stage 1 — repository foundation: complete.
 - Stage 2 — crypto and forex market-data adapters: complete.
-- Stage 3 — indicator and deterministic strategy engine: complete; offline tests pass. No persistence, API, notifications, or Android UI is implemented yet.
+- Stage 3 — indicator and deterministic strategy engine: complete; offline tests pass.
+- Dynamic instrument registry — backend discovery API implemented; Android UI and persistence are not implemented.
 - Stage 4 onward: not started.
 
 ## Market-data providers
@@ -109,9 +110,13 @@ Run all offline tests from backend/:
     python -m pytest -q
     python -m compileall -q app tests
 
-## Instrument registry roadmap
+## Dynamic instrument registry API
 
-The next architecture extension is a provider-aware dynamic registry for crypto, forex, precious metals, and other commodities. Crypto discovery uses CoinGecko IDs and resolves selected coins to separately verified exchange pairs; catalogue-only or unsupported assets stay visibly unavailable. Provider listings and candle series remain source-specific. The detailed design, cache policy, and current free-tier limitations are in [docs/instrument-registry-architecture.md](docs/instrument-registry-architecture.md). This does not expand the Stage 3 watchlist or add catalogue UI.
+The backend provides read-only discovery routes at `app.main:app`: `/instruments/crypto/top?limit=100`, `/instruments/crypto/search?query=...`, `/instruments/crypto/{coin_id}/resolution`, `/instruments?asset_class=...&query=...` (including category-wide browse/search), and `/instruments/{instrument_id}`. It supports crypto, forex, metals, and commodities categories for a future Android client. CoinGecko IDs are canonical crypto discovery IDs; a selected coin resolves only to a CoinGecko-identified Binance Spot listing verified against Binance exchange metadata. Unsupported coins remain unavailable. Forex reference listings do not imply candle access; commodity entries from Twelve Data Basic are catalogue-only. No candle or price is generated for an unsupported instrument, and Stage 3 strategy formulas/rules and configured watchlist remain unchanged.
+
+Optional environment variables: `COINGECKO_DEMO_API_KEY` for the CoinGecko Demo key and `TWELVEDATA_API_KEY` for Twelve Data reference data and existing forex candles. Keys are kept server-side. CoinGecko attribution is required in clients showing its discovery data. The process-local registry caches Top 100 for 6h, search for 15m, ticker evidence for 24h, Binance exchange metadata for 12h, and Twelve Data reference catalogues for 24h. See [docs/instrument-registry-architecture.md](docs/instrument-registry-architecture.md) for provider limits, availability semantics, and free-tier restrictions.
+
+Start the API from `backend/` with `uvicorn app.main:app`.
 
 ## Planned components
 
