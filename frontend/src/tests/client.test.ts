@@ -54,6 +54,37 @@ describe('read-only API client', () => {
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET' });
   });
 
+  it('uses the existing crypto search, resolution and verified listings GET APIs', async () => {
+    const discoverable = { instrument_id: 'coingecko:bitcoin', asset_class: 'crypto', name: 'Bitcoin', symbol: 'BTC',
+      rank: 1, market_cap: null, current_price: 65000, volume_24h: null, change_24h_percent: null, image_url: null,
+      base: null, quote: null, provider: 'coingecko', provider_symbol: null, availability: 'discoverable',
+      availability_reason: 'Search discovery only.', market_data_available: false, data_status: 'indicative',
+      last_reference_refresh: null, freshness_at: null };
+    const supported = { ...discoverable, provider: 'binance_spot', provider_symbol: 'BTC/USDT',
+      base: 'BTC', quote: 'USDT', availability: 'supported', market_data_available: true, data_status: 'unavailable' };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify([discoverable]), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(supported), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify([supported]), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await api.cryptoSearch('bitcoin')).map((item) => item.instrument_id)).toEqual(['coingecko:bitcoin']);
+    expect((await api.cryptoResolution('bitcoin')).provider_symbol).toBe('BTC/USDT');
+    expect((await api.cryptoListings('bitcoin'))[0]?.availability).toBe('supported');
+    const urls = fetchMock.mock.calls.map(([url]) => new URL(url as string));
+    expect(urls.map((url) => url.pathname)).toEqual([
+      '/api/instruments/crypto/search', '/api/instruments/crypto/bitcoin/resolution', '/api/instruments/crypto/bitcoin/listings',
+    ]);
+    expect(urls[0]?.searchParams.get('query')).toBe('bitcoin');
+    expect(fetchMock.mock.calls.every(([, options]) => (options as RequestInit).method === 'GET')).toBe(true);
+  });
+
+  it('rejects malformed crypto search and listing payloads', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ items: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ not: 'a list' }), { status: 200 })));
+    await expect(api.cryptoSearch('bitcoin')).rejects.toMatchObject({ kind: 'invalid_response' });
+    await expect(api.cryptoListings('bitcoin')).rejects.toMatchObject({ kind: 'invalid_response' });
+  });
+
   it('rejects malformed signal details at runtime', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ signal: {}, events: [] }), { status: 200 })));
     await expect(api.signalDetail('broken')).rejects.toMatchObject({ kind: 'invalid_response' });

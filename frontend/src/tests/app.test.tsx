@@ -1,17 +1,28 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
 import { api } from '../api/client';
+import type { Instrument } from '../api/contracts';
 
 vi.mock('../api/client', () => ({
   api: {
-    instruments: vi.fn(), cryptoTop: vi.fn(), latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), marketSnapshots: vi.fn(),
+    instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
+    latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), marketSnapshots: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
 }));
 
 const mocks = vi.mocked(api);
+const localValues = new Map<string, string>();
+const localStore = {
+  get length() { return localValues.size; },
+  clear: () => localValues.clear(),
+  getItem: (key: string) => localValues.get(key) ?? null,
+  key: (index: number) => [...localValues.keys()][index] ?? null,
+  removeItem: (key: string) => { localValues.delete(key); },
+  setItem: (key: string, value: string) => { localValues.set(key, String(value)); },
+} as Storage;
 const bitcoin = { instrument_id: 'coingecko:bitcoin', asset_class: 'crypto' as const, name: 'Bitcoin', symbol: 'BTC',
   rank: 1, market_cap: null, current_price: 64000, volume_24h: null, change_24h_percent: null, image_url: null,
   base: null, quote: null, provider: 'coingecko', provider_symbol: null, availability: 'discoverable',
@@ -20,7 +31,21 @@ function renderAt(path = '/') {
   return render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
 }
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+beforeEach(() => {
+  localValues.clear();
+  Object.defineProperty(window, 'localStorage', { configurable: true, value: localStore });
+});
+afterEach(() => { cleanup(); localValues.clear(); vi.clearAllMocks(); });
+
+function setDashboardDefaults() {
+  Object.defineProperty(window, 'localStorage', { configurable: true, value: localStore });
+  mocks.instruments.mockResolvedValue([]);
+  mocks.cryptoTop.mockResolvedValue([]);
+  mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
+  mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
+  mocks.marketStatus.mockResolvedValue({ items: [] });
+  mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+}
 
 describe('dashboard foundation routes and states', () => {
   it('navigates to the dashboard and placeholder routes from primary navigation', async () => {
@@ -104,5 +129,58 @@ describe('dashboard foundation routes and states', () => {
     renderAt();
     expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
     expect(screen.getByText('Loading live snapshot…')).toBeInTheDocument();
+  });
+
+  it('restores canonical IDs, re-resolves status, and batches snapshots only for unique verified instruments', async () => {
+    setDashboardDefaults();
+    const ethereum = { ...bitcoin, instrument_id: 'coingecko:ethereum', name: 'Ethereum', symbol: 'ETH' } as Instrument;
+    const dogecoin = { ...bitcoin, instrument_id: 'coingecko:dogecoin', name: 'Dogecoin', symbol: 'DOGE' } as Instrument;
+    const supported = { ...bitcoin, provider: 'binance_spot', provider_symbol: 'BTC/USDT', base: 'BTC', quote: 'USDT', availability: 'supported', market_data_available: true } as Instrument;
+    const ambiguous = { ...ethereum, availability: 'discoverable', availability_reason: 'Multiple verified Binance pairs exist.' } as Instrument;
+    const unsupported = { ...dogecoin, availability: 'unsupported', availability_reason: 'No verified listing.' } as Instrument;
+    const alternateListing = { ...supported, symbol: 'BTC', provider_symbol: 'BTC/USDC', quote: 'USDC' } as Instrument;
+    localStore.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify([
+      'coingecko:bitcoin', 'coingecko:ethereum', 'coingecko:dogecoin',
+    ]));
+    mocks.cryptoResolution.mockImplementation(async (coinId) => coinId === 'bitcoin' ? supported : coinId === 'ethereum' ? ambiguous : unsupported);
+    mocks.cryptoListings.mockResolvedValue([supported, alternateListing]);
+    mocks.marketSnapshots.mockResolvedValue([{ instrument_id: 'coingecko:bitcoin', exchange_symbol: 'BTCUSDT', last_price: 65000,
+      price_change_24h: 100, price_change_percent_24h: 0.15, high_24h: 66000, low_24h: 64000, base_volume_24h: 1,
+      quote_volume_24h: 65000, provider_timestamp: '2026-11-24T00:00:00Z', fetched_at: '2026-11-24T00:00:01Z',
+      status: 'fresh', freshness_seconds: 2, reason: null }]);
+    renderAt();
+    expect(await screen.findByText('FRESH · 2s old')).toBeInTheDocument();
+    expect(screen.getByText('AMBIGUOUS')).toBeInTheDocument();
+    expect(screen.getByText(/BTC\/USDT, BTC\/USDC/)).toBeInTheDocument();
+    expect(screen.getAllByText('UNSUPPORTED').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('No verified listing.')).toBeInTheDocument();
+    expect(mocks.cryptoResolution).toHaveBeenCalledTimes(3);
+    expect(mocks.cryptoListings).toHaveBeenCalledWith('ethereum', expect.anything());
+    expect(mocks.marketSnapshots).toHaveBeenCalledTimes(1);
+    expect(mocks.marketSnapshots).toHaveBeenCalledWith(['coingecko:bitcoin'], expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(JSON.parse(localStore.getItem('signal-desk.instrument-watchlist.v1') ?? 'null')).toEqual([
+      'coingecko:bitcoin', 'coingecko:ethereum', 'coingecko:dogecoin',
+    ]);
+  });
+
+  it('shows watchlist snapshot failures without breaking other dashboard panels', async () => {
+    setDashboardDefaults();
+    localStore.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify(['coingecko:bitcoin']));
+    const verified = { ...bitcoin, provider: 'binance_spot', provider_symbol: 'BTC/USDT', availability: 'supported', market_data_available: true } as Instrument;
+    mocks.cryptoResolution.mockResolvedValue(verified);
+    mocks.marketSnapshots.mockRejectedValue(new Error('snapshot service offline'));
+    renderAt();
+    expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
+    expect(await screen.findByText(/Binance snapshots could not be loaded: snapshot service offline/)).toBeInTheDocument();
+    expect(screen.getByText('No live quote')).toBeInTheDocument();
+  });
+
+  it('keeps navigation, search, and empty-watchlist controls reachable at a narrow viewport', async () => {
+    setDashboardDefaults();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 320 });
+    renderAt();
+    expect(await screen.findByRole('searchbox', { name: 'Search crypto instruments' })).toBeInTheDocument();
+    expect(screen.getAllByRole('navigation', { name: 'Primary navigation' }).length).toBeGreaterThan(0);
+    expect(screen.getByText('Your watchlist is empty')).toBeInTheDocument();
   });
 });

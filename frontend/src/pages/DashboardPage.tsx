@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { Instrument, MarketSnapshot, MarketStatusItem, NewsStatus, SignalRecord } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
+import { InstrumentSearch } from '../components/InstrumentSearch';
+import { InstrumentWatchlist, type WatchlistResolution } from '../components/InstrumentWatchlist';
 import { StatusStrip } from '../components/StatusStrip';
+import { useInstrumentWatchlist } from '../hooks/useInstrumentWatchlist';
 
 interface DashboardData {
   instruments: Instrument[] | null;
@@ -79,11 +82,40 @@ function DashboardSkeleton() {
   return <div className="dashboard-grid" aria-label="Dashboard loading"><div className="skeleton skeleton-wide" /><div className="skeleton" /><div className="skeleton" /><div className="skeleton skeleton-panel" /><div className="skeleton skeleton-panel" /></div>;
 }
 
+async function resolveWatchlistId(instrumentId: string, signal: AbortSignal): Promise<WatchlistResolution> {
+  const coinId = instrumentId.startsWith('coingecko:') ? instrumentId.slice('coingecko:'.length) : '';
+  if (!coinId) return { status: 'unsupported', message: 'Only canonical CoinGecko crypto IDs can be watched.' };
+  try {
+    const instrument = await api.cryptoResolution(coinId, { signal });
+    const uniquelySupported = instrument.instrument_id === instrumentId && instrument.availability === 'supported' &&
+      instrument.provider === 'binance_spot' && instrument.market_data_available && Boolean(instrument.provider_symbol);
+    if (uniquelySupported) return { status: 'supported', instrument };
+    if (instrument.availability === 'discoverable') {
+      try {
+        const listings = await api.cryptoListings(coinId, { signal });
+        return { status: 'ambiguous', instrument, listings, message: 'More than one verified Binance Spot listing exists; this canonical ID cannot select a pair for live quotes.' };
+      } catch (error) {
+        return { status: 'ambiguous', instrument, message: error instanceof Error ? error.message : 'Binance listings could not be loaded.' };
+      }
+    }
+    return { status: 'unsupported', instrument, message: instrument.availability_reason ?? 'No unique verified Binance Spot listing is available.' };
+  } catch (error) {
+    if (signal.aborted) return { status: 'error', message: 'Resolution request was superseded.' };
+    return { status: 'error', message: error instanceof Error ? error.message : 'Binance Spot support could not be resolved.' };
+  }
+}
+
 export function DashboardPage() {
   const [data, setData] = useState(initialData);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const loadVersion = useRef(0);
+  const watchlist = useInstrumentWatchlist();
+  const [watchlistResolutions, setWatchlistResolutions] = useState<Record<string, WatchlistResolution>>({});
+  const [watchlistSnapshots, setWatchlistSnapshots] = useState<Record<string, MarketSnapshot>>({});
+  const [watchlistLoading, setWatchlistLoading] = useState(false);
+  const [watchlistSnapshotError, setWatchlistSnapshotError] = useState<string | null>(null);
+  const [watchlistReloadToken, setWatchlistReloadToken] = useState(0);
 
   const load = useCallback(async () => {
     const version = ++loadVersion.current;
@@ -119,7 +151,49 @@ export function DashboardPage() {
     }
   }, []);
 
+  const refreshDashboard = useCallback(async () => {
+    setWatchlistReloadToken((current) => current + 1);
+    await load();
+  }, [load]);
+
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    const ids = watchlist.ids;
+    setWatchlistSnapshotError(null);
+    if (!ids.length) {
+      setWatchlistResolutions({});
+      setWatchlistSnapshots({});
+      setWatchlistLoading(false);
+      return () => controller.abort();
+    }
+    setWatchlistLoading(true);
+    setWatchlistSnapshots({});
+    setWatchlistResolutions(Object.fromEntries(ids.map((id) => [id, { status: 'resolving' as const }])));
+    void (async () => {
+      const resolved = await Promise.all(ids.map(async (id) => [id, await resolveWatchlistId(id, controller.signal)] as const));
+      if (!active) return;
+      const resolutionMap = Object.fromEntries(resolved);
+      setWatchlistResolutions(resolutionMap);
+      const supportedIds = ids.filter((id) => resolutionMap[id]?.status === 'supported');
+      if (!supportedIds.length) {
+        setWatchlistSnapshots({});
+        setWatchlistLoading(false);
+        return;
+      }
+      try {
+        const snapshots = await api.marketSnapshots(supportedIds, { signal: controller.signal });
+        if (active) setWatchlistSnapshots(Object.fromEntries(snapshots.map((snapshot) => [snapshot.instrument_id, snapshot])));
+      } catch (error) {
+        if (active && !controller.signal.aborted) setWatchlistSnapshotError(error instanceof Error ? error.message : 'Binance snapshots are unavailable.');
+      } finally {
+        if (active) setWatchlistLoading(false);
+      }
+    })();
+    return () => { active = false; controller.abort(); };
+  }, [watchlist.ids, watchlistReloadToken]);
 
   const marketCounts = useMemo(() => {
     if (!data.market) return null;
@@ -150,27 +224,27 @@ export function DashboardPage() {
 
   const snapshotsById = useMemo(() => new Map((data.snapshots ?? []).map((snapshot) => [snapshot.instrument_id, snapshot])), [data.snapshots]);
 
-  if (loading && !data.apiAvailable) return <section className="page-content"><PageHeading lastUpdated={lastUpdated} onRefresh={load} loading={loading} /><LoadingState label="Connecting to market services" /><DashboardSkeleton /></section>;
+  if (loading && !data.apiAvailable) return <section className="page-content"><PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} /><LoadingState label="Connecting to market services" /><DashboardSkeleton /></section>;
 
   const allFailed = data.apiAvailable === false;
   return <section className="page-content">
-    <PageHeading lastUpdated={lastUpdated} onRefresh={load} loading={loading} />
-    {allFailed && <div className="offline-banner"><span className="status-dot" /><div><strong>Dashboard is offline</strong><p>Could not reach the API. Cached browser data is not being presented as current.</p></div><button className="button button-subtle" onClick={() => void load()}>Retry</button></div>}
+    <PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} />
+    {allFailed && <div className="offline-banner"><span className="status-dot" /><div><strong>Dashboard is offline</strong><p>Could not reach the API. Cached browser data is not being presented as current.</p></div><button className="button button-subtle" onClick={() => void refreshDashboard()}>Retry</button></div>}
     <StatusStrip apiAvailable={data.apiAvailable} market={marketCounts} news={data.news} newsError={Boolean(data.errors.news)} />
     <div className="metric-grid">
-      <MetricCard label="LATEST SIGNALS" value={data.signals ? String(data.signals.length).padStart(2, '0') : '—'} detail={data.signals ? 'Most recent stored decisions' : 'Signal service unavailable'} icon="↗" tone="violet" error={data.errors.signals} onRetry={load} />
-      <MetricCard label="INSTRUMENTS FOUND" value={data.instruments ? String(data.instruments.length).padStart(2, '0') : '—'} detail={discoveryCounts ? `${discoveryCounts.crypto ?? 0} crypto · ${discoveryCounts.forex ?? 0} forex references` : 'Catalogue unavailable'} icon="◈" tone="blue" error={data.errors.instruments} onRetry={load} />
-      <MetricCard label="MARKET SERIES" value={marketCounts ? String(marketCounts.available).padStart(2, '0') : '—'} detail={marketCounts ? `${marketCounts.stale} stale · ${marketCounts.unavailable} unavailable` : 'No market status recorded'} icon="⌁" tone="mint" error={data.errors.market} onRetry={load} />
-      <MetricCard label="NEWS INTELLIGENCE" value={data.news ? data.news.enabled ? data.news.availability.toUpperCase() : 'OFF' : '—'} detail={data.news ? `${data.news.cached_item_count} cached headlines` : 'Provider status unavailable'} icon="◉" tone="amber" error={data.errors.news} onRetry={load} />
+      <MetricCard label="LATEST SIGNALS" value={data.signals ? String(data.signals.length).padStart(2, '0') : '—'} detail={data.signals ? 'Most recent stored decisions' : 'Signal service unavailable'} icon="↗" tone="violet" error={data.errors.signals} onRetry={refreshDashboard} />
+      <MetricCard label="INSTRUMENTS FOUND" value={data.instruments ? String(data.instruments.length).padStart(2, '0') : '—'} detail={discoveryCounts ? `${discoveryCounts.crypto ?? 0} crypto · ${discoveryCounts.forex ?? 0} forex references` : 'Catalogue unavailable'} icon="◈" tone="blue" error={data.errors.instruments} onRetry={refreshDashboard} />
+      <MetricCard label="MARKET SERIES" value={marketCounts ? String(marketCounts.available).padStart(2, '0') : '—'} detail={marketCounts ? `${marketCounts.stale} stale · ${marketCounts.unavailable} unavailable` : 'No market status recorded'} icon="⌁" tone="mint" error={data.errors.market} onRetry={refreshDashboard} />
+      <MetricCard label="NEWS INTELLIGENCE" value={data.news ? data.news.enabled ? data.news.availability.toUpperCase() : 'OFF' : '—'} detail={data.news ? `${data.news.cached_item_count} cached headlines` : 'Provider status unavailable'} icon="◉" tone="amber" error={data.errors.news} onRetry={refreshDashboard} />
     </div>
     <div className="dashboard-grid">
       <section className="panel signal-panel">
         <div className="panel-heading"><div><span className="eyebrow">SIGNAL FEED</span><h2>Latest signals</h2></div><span className="count-chip">{data.signals ? `${data.signals.length} shown` : '—'}</span></div>
-        {data.errors.signals ? <ErrorState detail={data.errors.signals} onRetry={() => void load()} /> : data.signals?.length ? <div className="signal-list">{data.signals.map((signal) => <SignalCard key={signal.signal_id} signal={signal} />)}</div> : <EmptyState title="No signals recorded yet" detail="New analysis will appear here after the signal service stores a result." />}
+        {data.errors.signals ? <ErrorState detail={data.errors.signals} onRetry={() => void refreshDashboard()} /> : data.signals?.length ? <div className="signal-list">{data.signals.map((signal) => <SignalCard key={signal.signal_id} signal={signal} />)}</div> : <EmptyState title="No signals recorded yet" detail="New analysis will appear here after the signal service stores a result." />}
       </section>
       <section className="panel discovery-panel">
         <div className="panel-heading"><div><span className="eyebrow">REFERENCE CATALOGUE</span><h2>Crypto discovery</h2></div><span className="provider-chip">COINGECKO</span></div>
-        {data.errors.crypto ? <ErrorState detail={data.errors.crypto} onRetry={() => void load()} /> : data.crypto?.length ? <div className="instrument-list">{data.crypto.slice(0, 6).map((instrument) => {
+        {data.errors.crypto ? <ErrorState detail={data.errors.crypto} onRetry={() => void refreshDashboard()} /> : data.crypto?.length ? <div className="instrument-list">{data.crypto.slice(0, 6).map((instrument) => {
           const market = latestMarket.get(instrument.provider_symbol ?? instrument.symbol);
           const snapshot = snapshotsById.get(instrument.instrument_id);
           return <div className="instrument-row" key={instrument.instrument_id}>
@@ -185,13 +259,20 @@ export function DashboardPage() {
         {data.errors.snapshots && <p className="panel-footnote snapshot-error">Live Binance snapshots unavailable: {data.errors.snapshots}</p>}
         <p className="panel-footnote">CoinGecko values are indicative discovery references. Binance Spot snapshots are separately labeled with their freshness status and timestamps.</p>
       </section>
+      <section className="panel instrument-tools-panel">
+        <div className="panel-heading"><div><span className="eyebrow">PERSONAL INSTRUMENTS</span><h2>Search and watch</h2></div><span className="count-chip">{watchlist.ids.length}/{watchlist.limit}</span></div>
+        <InstrumentSearch watchedIds={watchlist.ids} onAdd={watchlist.add} />
+        <div className="instrument-tools-divider" />
+        <InstrumentWatchlist ids={watchlist.ids} resolutions={watchlistResolutions} snapshots={watchlistSnapshots}
+          loading={watchlistLoading} snapshotError={watchlistSnapshotError} storageNotice={watchlist.notice} onRemove={watchlist.remove} />
+      </section>
       <section className="panel market-panel">
         <div className="panel-heading"><div><span className="eyebrow">DATA QUALITY</span><h2>Market availability</h2></div><span className="panel-icon">⌁</span></div>
-        {data.errors.market ? <ErrorState detail={data.errors.market} onRetry={() => void load()} /> : data.market?.length ? <div className="market-table-wrap"><table className="market-table"><thead><tr><th>SYMBOL</th><th>FRAME</th><th>STATUS</th><th>AS OF</th></tr></thead><tbody>{data.market.slice(0, 6).map((item) => <tr key={`${item.source}-${item.symbol}-${item.timeframe}`}><td><strong>{item.symbol}</strong><small>{item.source}</small></td><td>{item.timeframe}</td><td><span className={`tag ${statusTone(item.availability)}`}>{item.availability}</span></td><td><strong>{item.as_of ? ageLabel(item.freshness_seconds) : '—'}</strong><small>{formatDate(item.as_of)}</small></td></tr>)}</tbody></table></div> : <EmptyState title="No market status recorded" detail="Status appears after the signal scheduler checks completed market candles." />}
+        {data.errors.market ? <ErrorState detail={data.errors.market} onRetry={() => void refreshDashboard()} /> : data.market?.length ? <div className="market-table-wrap"><table className="market-table"><thead><tr><th>SYMBOL</th><th>FRAME</th><th>STATUS</th><th>AS OF</th></tr></thead><tbody>{data.market.slice(0, 6).map((item) => <tr key={`${item.source}-${item.symbol}-${item.timeframe}`}><td><strong>{item.symbol}</strong><small>{item.source}</small></td><td>{item.timeframe}</td><td><span className={`tag ${statusTone(item.availability)}`}>{item.availability}</span></td><td><strong>{item.as_of ? ageLabel(item.freshness_seconds) : '—'}</strong><small>{formatDate(item.as_of)}</small></td></tr>)}</tbody></table></div> : <EmptyState title="No market status recorded" detail="Status appears after the signal scheduler checks completed market candles." />}
       </section>
       <section className="panel provider-panel">
         <div className="panel-heading"><div><span className="eyebrow">PROVIDER HEALTH</span><h2>News intelligence</h2></div><span className={`tag ${statusTone(data.news?.availability ?? 'unavailable')}`}>{data.news?.enabled ? data.news.availability : 'disabled'}</span></div>
-        {data.errors.news ? <ErrorState detail={data.errors.news} onRetry={() => void load()} /> : data.news ? <div className="provider-content"><div className="provider-stat"><strong>{data.news.cached_item_count}</strong><span>cached items</span></div><div className="provider-detail"><span>Last successful collection</span><strong>{formatDate(data.news.last_success_at)}</strong>{data.news.result_age_seconds !== null && <small>{ageLabel(data.news.result_age_seconds)}</small>}</div>{data.news.last_error_type && <div className="warning-note"><span>!</span><p>Latest collection reported <strong>{data.news.last_error_type}</strong>. Previously collected items remain available.</p></div>}</div> : <EmptyState title="Provider status unavailable" detail="The API did not return news health information." />}
+        {data.errors.news ? <ErrorState detail={data.errors.news} onRetry={() => void refreshDashboard()} /> : data.news ? <div className="provider-content"><div className="provider-stat"><strong>{data.news.cached_item_count}</strong><span>cached items</span></div><div className="provider-detail"><span>Last successful collection</span><strong>{formatDate(data.news.last_success_at)}</strong>{data.news.result_age_seconds !== null && <small>{ageLabel(data.news.result_age_seconds)}</small>}</div>{data.news.last_error_type && <div className="warning-note"><span>!</span><p>Latest collection reported <strong>{data.news.last_error_type}</strong>. Previously collected items remain available.</p></div>}</div> : <EmptyState title="Provider status unavailable" detail="The API did not return news health information." />}
       </section>
     </div>
     <div className="dashboard-disclaimer"><span className="disclaimer-icon">ⓘ</span><p>Analysis and reference information only. No order execution or exchange account access. Always verify source data and timestamps before making decisions.</p></div>

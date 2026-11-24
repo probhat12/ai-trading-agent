@@ -191,6 +191,17 @@ export const api = {
     if (!Array.isArray(value)) throw new Error('Invalid crypto list');
     return value.map(validateInstrument);
   }, { limit }),
+  cryptoSearch: (query: string, options: RequestOptions = {}) => getJson<Instrument[]>('/instruments/crypto/search', (value) => {
+    if (!Array.isArray(value)) throw new Error('Invalid crypto search results');
+    return value.map(validateInstrument);
+  }, { query }, options.signal),
+  cryptoResolution: (coinId: string, options: RequestOptions = {}) =>
+    getJson<Instrument>(`/instruments/crypto/${encodeURIComponent(coinId)}/resolution`, validateInstrument, undefined, options.signal),
+  cryptoListings: (coinId: string, options: RequestOptions = {}) => getJson<Instrument[]>(
+    `/instruments/crypto/${encodeURIComponent(coinId)}/listings`, (value) => {
+      if (!Array.isArray(value)) throw new Error('Invalid Binance listing results');
+      return value.map(validateInstrument);
+    }, undefined, options.signal),
   latestSignals: (limit = 5) => getJson<Page<SignalRecord>>('/signals/latest',
     (value) => validatePage(value, validateSignal), { limit }),
   signals: (query: SignalQuery = {}, options: RequestOptions = {}) =>
