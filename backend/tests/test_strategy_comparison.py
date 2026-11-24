@@ -55,7 +55,7 @@ def test_registry_separates_versions_and_reserves_slots():
         registry.get("test.strategy")
     with pytest.raises(ValueError, match="already registered"):
         registry.register(v1)
-    reserved = DEFAULT_REGISTRY.get("experiment.a.trend_quality", "0.1.0-reserved")
+    reserved = DEFAULT_REGISTRY.get("experiment.b.momentum_ablation", "0.1.0-reserved")
     assert not reserved.executable
     with pytest.raises(ValueError, match="reserved strategy slots"):
         DEFAULT_REGISTRY.executable([reserved.key])

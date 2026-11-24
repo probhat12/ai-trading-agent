@@ -7,11 +7,11 @@ Stage 3 remains the permanent baseline. Its analysis function, indicator code, r
 `app.strategies.versions.DEFAULT_REGISTRY` initially contains:
 
 - `stage3.baseline@1.0.0`: executable Stage 3 strategy.
-- `experiment.a.trend_quality@0.1.0-reserved`: reserved, not executable.
+- `experiment.a.trend_quality@1.0.0`: Stage 3 rules plus the 1h EMA50/EMA200 separation filter, executable as an independent challenger.
 - `experiment.b.momentum_ablation@0.1.0-reserved`: reserved, not executable.
 - `experiment.c.structural_risk@0.1.0-reserved`: reserved, not executable.
 
-The reserved slots contain no rule changes. Register a future implementation as a new strategy version with its own JSON-serializable `parameters` and analyzer. Do not replace the baseline registration. Strategy analyzers are expected to be stateless functions of their supplied candles, configuration and optional point-in-time context. The engine creates a fresh history, analysis cache, signal list and trade list for each strategy run. Analyzer implementations must be deterministic and stateless; mutable per-run state belongs only in supplied run-local caches.
+Experiments B and C remain reserved and contain no rule changes. Experiment A requires `(1h EMA50 - 1h EMA200) / 1h ATR14 >= +0.25` for LONG and `<= -0.25` for SHORT, using only the validated completed-candle window; missing or invalid values produce WAIT. Its analyzer calls the unchanged Stage 3 analysis first and adds only this eligibility filter. Its parameter set and implementation fingerprint are separate from the canonical baseline. Register future implementations as new strategy versions with their own JSON-serializable `parameters` and analyzer. Do not replace the baseline registration. Strategy analyzers are expected to be stateless functions of their supplied candles, configuration and optional point-in-time context. The engine creates a fresh history, analysis cache, signal list and trade list for each strategy run. Analyzer implementations must be deterministic and stateless; mutable per-run state belongs only in supplied run-local caches.
 
 Each comparison uses the same `BacktestDataset`, date bounds, `BacktestConfig`, costs and shared engine. The evaluator advances over the same completed 15m decision candles for each strategy; its existing close-time filtering, warmup, data validation, fill, gap, stop and target behavior remains in force. Analyzer caches are local to each strategy evaluation, never shared between strategies.
 
@@ -30,7 +30,7 @@ python -m app.backtesting.compare_cli \
   --output-root ../backtest-comparisons
 ```
 
-The CLI compares the executable baseline unless `--strategy strategy_id@version` is supplied. It does not fetch data. Cost and split defaults match Stage 5; all strategies in one run receive the same settings. This command was added as infrastructure and was not run on the six-month historical period as part of this change.
+By default the CLI compares all executable versions (the canonical baseline and Experiment A); `--strategy strategy_id@version` selects specific versions. It does not fetch data. Cost and split defaults match Stage 5; all strategies in one run receive the same settings. This command was added as infrastructure and was not run on the six-month historical period as part of this change.
 
 Each output run contains a `comparison.json` and one envelope under `strategy-reports/` per strategy. Envelopes include the full backtest report plus strategy ID/version, registration time, parameters, effective configuration fingerprint, dataset hash, snapshot filename and runtime. The comparison manifest includes overall, in-sample, out-of-sample and every walk-forward section, and numeric differences versus baseline. It reports win rate separately from summed return, average net R, profit factor and drawdown; it never chooses a winner automatically.
 

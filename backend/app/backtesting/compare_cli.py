@@ -29,7 +29,7 @@ def main() -> None:
     parser.add_argument("--start", required=True, type=_date, help="UTC-aware inclusive timestamp")
     parser.add_argument("--end", required=True, type=_date, help="UTC-aware exclusive timestamp")
     parser.add_argument("--output-root", required=True, help="New comparison runs are written below this directory")
-    parser.add_argument("--strategy", action="append", dest="strategies", help="strategy_id@version; repeatable (default: executable baseline)")
+    parser.add_argument("--strategy", action="append", dest="strategies", help="strategy_id@version; repeatable (default: all executable versions)")
     parser.add_argument("--walk-forward-folds", type=int, default=3)
     parser.add_argument("--in-sample-fraction", type=float, default=0.7)
     parser.add_argument("--use-5m", action="store_true")

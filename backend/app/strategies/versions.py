@@ -17,6 +17,8 @@ import pydantic
 from app.models.market import CandleBatch
 from app.strategies.context import ExternalContext
 from app.strategies.engine import AnalysisResult, StrategyConfig, analyze_market
+from app.strategies.experiment_a import (EXPERIMENT_A_ID, EXPERIMENT_A_PARAMETERS,
+                                         EXPERIMENT_A_VERSION, experiment_a_analyzer)
 
 
 CANONICAL_BASELINE_ID = "stage3.baseline"
@@ -90,6 +92,7 @@ def engine_implementation_fingerprint() -> str:
         "backtesting.engine": app_root / "backtesting" / "engine.py",
         "strategies.engine": app_root / "strategies" / "engine.py",
         "strategies.validation": app_root / "strategies" / "validation.py",
+        "strategies.experiment_a": app_root / "strategies" / "experiment_a.py",
         "indicators.technical": app_root / "indicators" / "technical.py",
         "models.market": app_root / "models" / "market.py",
         "strategies.context": app_root / "strategies" / "context.py",
@@ -234,8 +237,11 @@ def build_default_registry() -> StrategyRegistry:
         strategy_id=CANONICAL_BASELINE_ID, version=CANONICAL_BASELINE_VERSION,
         description="Permanent Stage 3 EMA/RSI/MACD/ATR strategy; unchanged rules.",
         parameters=_CANONICAL_BASELINE_PARAMETERS, analyzer=_baseline_analyzer))
+    registry.register(StrategyVersion.create(
+        strategy_id=EXPERIMENT_A_ID, version=EXPERIMENT_A_VERSION,
+        description="Stage 3 rules plus a completed-1h EMA50/EMA200 separation filter.",
+        parameters=EXPERIMENT_A_PARAMETERS, analyzer=experiment_a_analyzer))
     reserved = (
-        ("experiment.a.trend_quality", "Reserved slot for the 1h trend-quality filter."),
         ("experiment.b.momentum_ablation", "Reserved slot for separate RSI/MACD ablation experiments."),
         ("experiment.c.structural_risk", "Reserved slot for structural-risk eligibility."),
     )
