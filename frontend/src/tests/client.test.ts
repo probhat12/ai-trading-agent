@@ -39,6 +39,21 @@ describe('read-only API client', () => {
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET' });
   });
 
+  it('requests bounded read-only Binance snapshots and validates freshness fields', async () => {
+    const snapshot = { instrument_id: 'coingecko:bitcoin', exchange_symbol: 'BTCUSDT', last_price: 65000,
+      price_change_24h: 100, price_change_percent_24h: 0.15, high_24h: 66000, low_24h: 64000,
+      base_volume_24h: 10, quote_volume_24h: 650000, provider_timestamp: '2026-11-24T00:00:00Z',
+      fetched_at: '2026-11-24T00:00:01Z', status: 'fresh', freshness_seconds: 0, reason: null };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ items: [snapshot] }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const values = await api.marketSnapshots(['coingecko:bitcoin']);
+    expect(values[0]?.last_price).toBe(65000);
+    const url = new URL(fetchMock.mock.calls[0]?.[0] as string);
+    expect(url.pathname).toBe('/api/market/snapshots');
+    expect(url.searchParams.get('instrument_ids')).toBe('coingecko:bitcoin');
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET' });
+  });
+
   it('rejects malformed signal details at runtime', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ signal: {}, events: [] }), { status: 200 })));
     await expect(api.signalDetail('broken')).rejects.toMatchObject({ kind: 'invalid_response' });

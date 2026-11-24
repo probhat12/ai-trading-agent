@@ -1,21 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from '../api/client';
-import type { Instrument, MarketStatusItem, NewsStatus, SignalRecord } from '../api/contracts';
+import type { Instrument, MarketSnapshot, MarketStatusItem, NewsStatus, SignalRecord } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { StatusStrip } from '../components/StatusStrip';
 
 interface DashboardData {
   instruments: Instrument[] | null;
   crypto: Instrument[] | null;
+  snapshots: MarketSnapshot[] | null;
   signals: SignalRecord[] | null;
   market: MarketStatusItem[] | null;
   news: NewsStatus | null;
-  errors: Partial<Record<'instruments' | 'crypto' | 'signals' | 'market' | 'news', string>>;
+  errors: Partial<Record<'instruments' | 'crypto' | 'signals' | 'market' | 'news' | 'snapshots', string>>;
   apiAvailable: boolean | null;
 }
 
 const initialData: DashboardData = {
-  instruments: null, crypto: null, signals: null, market: null, news: null, errors: {}, apiAvailable: null,
+  instruments: null, crypto: null, snapshots: null, signals: null, market: null, news: null, errors: {}, apiAvailable: null,
 };
 
 function errorMessage(error: unknown) {
@@ -33,6 +34,11 @@ function formatDate(value: string | null | undefined) {
 function formatPrice(value: number | null) {
   if (value === null || !Number.isFinite(value)) return '—';
   return new Intl.NumberFormat(undefined, { maximumSignificantDigits: 7 }).format(value);
+}
+
+function formatPercent(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value > 0 ? '+' : ''}${value.toFixed(2)}%`;
 }
 
 function ageLabel(seconds: number | null) {
@@ -95,6 +101,13 @@ export function DashboardPage() {
         if (key === 'news') next.news = result.value as NewsStatus;
       } else next.errors[key] = errorMessage(result.reason);
     });
+    if (next.crypto?.length) {
+      try {
+        next.snapshots = await api.marketSnapshots(next.crypto.slice(0, 6).map((instrument) => instrument.instrument_id));
+      } catch (reason) {
+        next.errors.snapshots = errorMessage(reason);
+      }
+    }
     const fulfilled = results.filter((result) => result.status === 'fulfilled').length;
     next.apiAvailable = fulfilled > 0 ? true : false;
     setData(next);
@@ -131,6 +144,8 @@ export function DashboardPage() {
     return bySymbol;
   }, [data.market]);
 
+  const snapshotsById = useMemo(() => new Map((data.snapshots ?? []).map((snapshot) => [snapshot.instrument_id, snapshot])), [data.snapshots]);
+
   if (loading && !data.apiAvailable) return <section className="page-content"><PageHeading lastUpdated={lastUpdated} onRefresh={load} loading={loading} /><LoadingState label="Connecting to market services" /><DashboardSkeleton /></section>;
 
   const allFailed = data.apiAvailable === false;
@@ -153,15 +168,18 @@ export function DashboardPage() {
         <div className="panel-heading"><div><span className="eyebrow">REFERENCE CATALOGUE</span><h2>Crypto discovery</h2></div><span className="provider-chip">COINGECKO</span></div>
         {data.errors.crypto ? <ErrorState detail={data.errors.crypto} onRetry={() => void load()} /> : data.crypto?.length ? <div className="instrument-list">{data.crypto.slice(0, 6).map((instrument) => {
           const market = latestMarket.get(instrument.provider_symbol ?? instrument.symbol);
+          const snapshot = snapshotsById.get(instrument.instrument_id);
           return <div className="instrument-row" key={instrument.instrument_id}>
             <div className="asset-avatar">{instrument.symbol.slice(0, 1)}</div>
             <div className="instrument-main"><strong>{instrument.name}</strong><span>{instrument.symbol} <i>·</i> {instrument.availability.replaceAll('_', ' ')}</span></div>
-            <div className="instrument-data">
-              {instrument.current_price !== null && instrument.data_status === 'indicative' ? <><strong>{formatPrice(instrument.current_price)}</strong><span className="indicative-label">Indicative discovery</span><span className="instrument-time">{formatDate(instrument.freshness_at ?? instrument.last_reference_refresh)}</span></> : <><strong className="value-muted">No quote</strong><span className="instrument-time">{market ? `${market.availability} · ${ageLabel(market.freshness_seconds)}` : instrument.availability}</span></>}
+            <div className="instrument-data instrument-data-stacked">
+              <div className="reference-quote"><small>COINGECKO · INDICATIVE</small><strong>{instrument.current_price !== null && instrument.data_status === 'indicative' ? formatPrice(instrument.current_price) : 'Unavailable'}</strong><span className="instrument-time">{instrument.current_price !== null ? formatDate(instrument.freshness_at ?? instrument.last_reference_refresh) : instrument.availability}</span></div>
+              <div className="live-quote"><small>BINANCE SPOT · {snapshot?.exchange_symbol ?? 'PAIR UNRESOLVED'}</small>{snapshot?.last_price !== null && snapshot?.last_price !== undefined ? <><strong>{formatPrice(snapshot.last_price)} <span className={`tag snapshot-status snapshot-${snapshot.status}`}>{snapshot.status === 'stale' ? 'STALE CACHE' : snapshot.status.toUpperCase()}</span></strong><span className="snapshot-movement">24h {formatPercent(snapshot.price_change_percent_24h)}{snapshot.price_change_24h === null ? '' : ` · ${formatPrice(snapshot.price_change_24h)}`}</span><span className="instrument-time">{ageLabel(snapshot.freshness_seconds)} · fetched {formatDate(snapshot.fetched_at)}</span></> : <><strong className="value-muted">{snapshot?.status === 'ambiguous' ? 'Pair selection ambiguous' : snapshot?.status === 'unsupported' ? 'Spot pair unsupported' : 'Live snapshot unavailable'}</strong><span className="instrument-time">{snapshot?.reason ?? data.errors.snapshots ?? (market ? `${market.availability} candle status` : 'Awaiting snapshot')}</span></>}</div>
             </div>
           </div>;
         })}</div> : <EmptyState title="Catalogue unavailable" detail="No instrument discovery data is available right now." />}
-        <p className="panel-footnote">Discovery prices are indicative reference data, not verified live market quotes.</p>
+        {data.errors.snapshots && <p className="panel-footnote snapshot-error">Live Binance snapshots unavailable: {data.errors.snapshots}</p>}
+        <p className="panel-footnote">CoinGecko values are indicative discovery references. Binance Spot snapshots are separately labeled with their freshness status and timestamps.</p>
       </section>
       <section className="panel market-panel">
         <div className="panel-heading"><div><span className="eyebrow">DATA QUALITY</span><h2>Market availability</h2></div><span className="panel-icon">⌁</span></div>

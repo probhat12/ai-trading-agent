@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from app.data.instrument_registry import InstrumentRegistry
+from app.data.binance_snapshots import BinanceSpotSnapshots
+from app.data.market_snapshots import MarketSnapshotRepository, MarketSnapshotService, MAX_INSTRUMENTS
 from app.models.instruments import AssetClass
 from app.signals.models import Decision, SignalCreate, SignalStatus
 from app.signals.repository import SignalRepository
@@ -27,6 +29,9 @@ async def lifespan(app: FastAPI):
         news_config_error = "InvalidNewsConfiguration"
     app.state.registry = InstrumentRegistry()
     app.state.signals = SignalRepository()
+    app.state.market_snapshot_repository = MarketSnapshotRepository(app.state.signals.path)
+    app.state.market_snapshot_service = MarketSnapshotService(
+        app.state.registry, app.state.market_snapshot_repository, BinanceSpotSnapshots())
     app.state.news_settings = news_settings
     app.state.news_startup_error = news_config_error
     try:
@@ -65,6 +70,7 @@ async def lifespan(app: FastAPI):
             await app.state.scheduler.stop()
             await app.state.scheduler_task
         await app.state.telegram.aclose()
+        await app.state.market_snapshot_service.aclose()
         await app.state.registry.aclose()
 
 app = FastAPI(title="AI Trading Agent Instrument API", version="1.0", lifespan=lifespan)
@@ -180,6 +186,17 @@ async def invalidate_signal(signal_id: str, payload: InvalidationRequest):
 @app.get("/market/status")
 async def market_status(source: str | None = None, symbol: str | None = None):
     return {"items":app.state.signals.market_status(source=source,symbol=symbol)}
+
+@app.get("/market/snapshots")
+async def market_snapshots(instrument_ids: str = Query(..., min_length=1, max_length=4000)):
+    ids=[item.strip() for item in instrument_ids.split(",")]
+    if not ids or any(not item for item in ids) or len(ids)>MAX_INSTRUMENTS:
+        raise HTTPException(422, f"Provide between 1 and {MAX_INSTRUMENTS} comma-separated instrument IDs.")
+    try:
+        items=await app.state.market_snapshot_service.get_snapshots(ids)
+        return {"items":[item.model_dump(mode="json") for item in items]}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 @app.get("/notifications/settings")
 async def get_notification_settings():

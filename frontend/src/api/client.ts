@@ -1,4 +1,4 @@
-import type { Decision, Instrument, LifecycleEvent, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus } from './contracts';
+import type { Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -64,6 +64,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 const isString = (value: unknown): value is string => typeof value === 'string';
 const isTimestamp = (value: unknown): value is string => isString(value) && Number.isFinite(Date.parse(value));
 const isNullableString = (value: unknown): value is string | null => value === null || isString(value);
+const isNullableTimestamp = (value: unknown): value is string | null => value === null || isTimestamp(value);
 const isNullableNumber = (value: unknown): value is number | null => value === null ||
   (typeof value === 'number' && Number.isFinite(value));
 const isNumberRecord = (value: unknown): value is Record<string, number> => isObject(value) &&
@@ -150,6 +151,23 @@ function validateNewsStatus(value: unknown): NewsStatus {
   return value as unknown as NewsStatus;
 }
 
+function validateMarketSnapshots(value: unknown): MarketSnapshot[] {
+  const statuses: MarketSnapshotStatus[] = ['fresh', 'stale', 'unavailable', 'unsupported', 'ambiguous'];
+  if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid market snapshots');
+  return value.items.map((item): MarketSnapshot => {
+    const numericFields = ['last_price', 'price_change_24h', 'price_change_percent_24h', 'high_24h', 'low_24h', 'base_volume_24h', 'quote_volume_24h', 'freshness_seconds'] as const;
+    if (!isObject(item) || !isString(item.instrument_id) || !isNullableString(item.exchange_symbol) ||
+        !statuses.includes(item.status as MarketSnapshotStatus) || !isNullableTimestamp(item.provider_timestamp) ||
+        !isNullableTimestamp(item.fetched_at) || !isNullableString(item.reason) ||
+        numericFields.some((field) => !isNullableNumber(item[field])) ||
+        (item.last_price !== null && (item.last_price as number) <= 0) ||
+        (item.freshness_seconds !== null && (item.freshness_seconds as number) < 0) ||
+        (['fresh', 'stale'].includes(String(item.status)) && (item.last_price === null || !item.exchange_symbol || !item.fetched_at || !item.provider_timestamp)) ||
+        (!['fresh', 'stale'].includes(String(item.status)) && item.last_price !== null)) throw new Error('Invalid market snapshot');
+    return item as unknown as MarketSnapshot;
+  });
+}
+
 export interface SignalQuery {
   limit?: number;
   offset?: number;
@@ -179,6 +197,9 @@ export const api = {
     getJson<Page<SignalRecord>>('/signals', (value) => validatePage(value, validateSignal), { ...query }, options.signal),
   signalDetail: (signalId: string, options: RequestOptions = {}) =>
     getJson<SignalDetail>(`/signals/${encodeURIComponent(signalId)}`, validateSignalDetail, undefined, options.signal),
+  marketSnapshots: (instrumentIds: string[], options: RequestOptions = {}) =>
+    getJson<MarketSnapshot[]>('/market/snapshots', validateMarketSnapshots,
+      { instrument_ids: instrumentIds.join(',') }, options.signal),
   marketStatus: () => getJson('/market/status', validateMarketStatus),
   newsStatus: () => getJson('/news/status', validateNewsStatus),
 };

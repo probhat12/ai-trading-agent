@@ -79,6 +79,25 @@ export interface Instrument {
   freshness_at: string | null;
 }
 
+export type MarketSnapshotStatus = 'fresh' | 'stale' | 'unavailable' | 'unsupported' | 'ambiguous';
+
+export interface MarketSnapshot {
+  instrument_id: string;
+  exchange_symbol: string | null;
+  last_price: number | null;
+  price_change_24h: number | null;
+  price_change_percent_24h: number | null;
+  high_24h: number | null;
+  low_24h: number | null;
+  base_volume_24h: number | null;
+  quote_volume_24h: number | null;
+  provider_timestamp: string | null;
+  fetched_at: string | null;
+  status: MarketSnapshotStatus;
+  freshness_seconds: number | null;
+  reason: string | null;
+}
+
 // Mirrors SignalRepository.market_status() after computed freshness fields are added.
 export interface MarketStatusItem {
   source: string;

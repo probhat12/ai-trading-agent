@@ -139,6 +139,15 @@ h1, h2, p { margin-top: 0; }
 .instrument-data .value-muted { color: #788595; }
 .indicative-label { color: var(--amber); font: 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .instrument-time { max-width: 145px; overflow: hidden; color: #687788; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.instrument-data-stacked { grid-column: 2 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 10px; margin: 4px 0 3px; text-align: left; }
+.reference-quote, .live-quote { display: flex; min-width: 0; flex-direction: column; align-items: flex-start; gap: 3px; }
+.reference-quote > small, .live-quote > small { color: #718193; font: 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.reference-quote > strong, .live-quote > strong { overflow-wrap: anywhere; }
+.snapshot-movement { color: #9aabba; font: 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.snapshot-status { margin-left: 4px; vertical-align: middle; font-size: 7px; }
+.snapshot-fresh { color: #71d4ae; background: rgba(87, 205, 162, .11); }
+.snapshot-stale { color: #edc16d; background: rgba(230, 179, 92, .11); }
+.snapshot-error { overflow-wrap: anywhere; color: var(--amber); }
 .panel-footnote { margin: 12px 0 0; padding-top: 10px; border-top: 1px solid var(--line-soft); color: #758496; font-size: 9px; line-height: 1.5; }
 .market-table-wrap { overflow-x: auto; }
 .market-table { width: 100%; border-collapse: collapse; text-align: left; }
@@ -190,6 +199,8 @@ h1, h2, p { margin-top: 0; }
 .coming-tag { align-self: flex-start; margin-left: auto; padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px; color: #738292; font: 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .08em; white-space: nowrap; }
 
 @media (min-width: 560px) {
+  .instrument-row { grid-template-columns: 29px minmax(110px, 1fr) minmax(300px, 1.7fr); }
+  .instrument-data-stacked { grid-column: auto; }
   .topbar { padding: 0 28px; }
   .breadcrumb { display: flex; align-items: center; }
   .updated-at { display: block; }

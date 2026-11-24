@@ -50,7 +50,8 @@ class AsyncJSONClient:
                 response = await self.client.get(url, params=params, headers=headers)
                 if response.status_code in (418, 429):
                     if attempt >= self.max_retries:
-                        raise RateLimitError(f"provider rate limited request ({response.status_code})")
+                        retry_after = retry_after_seconds(response.headers.get("Retry-After"), 0.0)
+                        raise RateLimitError(f"provider rate limited request ({response.status_code})", retry_after=retry_after)
                     delay = retry_after_seconds(
                         response.headers.get("Retry-After"),
                         min(self.backoff_cap, 0.5 * 2**attempt) + random.random() * 0.1,
