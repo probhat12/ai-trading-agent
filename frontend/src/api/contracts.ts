@@ -32,6 +32,21 @@ export interface SignalRecord {
   target2_reward_risk: number | null;
 }
 
+// Mirrors app.signals.models.LifecycleEvent.
+export interface LifecycleEvent {
+  event_id: string;
+  signal_id: string;
+  event_type: string;
+  occurred_at: string;
+  candle_key: string | null;
+  details: Record<string, unknown>;
+}
+
+export interface SignalDetail {
+  signal: SignalRecord;
+  events: LifecycleEvent[];
+}
+
 export interface Page<T> {
   items: T[];
   limit: number;

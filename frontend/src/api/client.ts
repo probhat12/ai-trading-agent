@@ -1,10 +1,10 @@
-import type { Instrument, MarketStatusItem, NewsStatus, Page, SignalRecord } from './contracts';
+import type { Decision, Instrument, LifecycleEvent, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
 const REQUEST_TIMEOUT_MS = 8_000;
 
-export type ApiErrorKind = 'offline' | 'timeout' | 'http' | 'invalid_response';
+export type ApiErrorKind = 'offline' | 'timeout' | 'http' | 'invalid_response' | 'aborted';
 
 export class ApiError extends Error {
   constructor(message: string, readonly kind: ApiErrorKind, readonly status?: number) {
@@ -17,15 +17,18 @@ export function buildApiUrl(path: string, params?: Record<string, string | numbe
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const url = new URL(`${API_BASE_URL}${normalizedPath}`, window.location.origin);
   for (const [key, value] of Object.entries(params ?? {})) {
-    if (value !== undefined) url.searchParams.set(key, String(value));
+    if (value !== undefined && value !== '') url.searchParams.set(key, String(value));
   }
   return url.toString();
 }
 
 async function getJson<T>(path: string, validate: (value: unknown) => T,
-  params?: Record<string, string | number | undefined>): Promise<T> {
+  params?: Record<string, string | number | undefined>, externalSignal?: AbortSignal): Promise<T> {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let timedOut = false;
+  const abortFromCaller = () => controller.abort();
+  externalSignal?.addEventListener('abort', abortFromCaller, { once: true });
+  const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(buildApiUrl(path, params), {
       method: 'GET',
@@ -47,20 +50,27 @@ async function getJson<T>(path: string, validate: (value: unknown) => T,
     }
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    if (controller.signal.aborted) throw new ApiError('The API request timed out.', 'timeout');
+    if (externalSignal?.aborted) throw new ApiError('The request was superseded.', 'aborted');
+    if (timedOut) throw new ApiError('The API request timed out.', 'timeout');
     throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline');
   } finally {
     window.clearTimeout(timeout);
+    externalSignal?.removeEventListener('abort', abortFromCaller);
   }
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === 'string';
+const isTimestamp = (value: unknown): value is string => isString(value) && Number.isFinite(Date.parse(value));
 const isNullableString = (value: unknown): value is string | null => value === null || isString(value);
 const isNullableNumber = (value: unknown): value is number | null => value === null ||
   (typeof value === 'number' && Number.isFinite(value));
-const isRecord = (value: unknown): value is Record<string, unknown> => isObject(value);
+const isNumberRecord = (value: unknown): value is Record<string, number> => isObject(value) &&
+  Object.values(value).every((entry) => typeof entry === 'number' && Number.isFinite(entry));
+const isStringRecord = (value: unknown): value is Record<string, string> => isObject(value) &&
+  Object.values(value).every(isString);
+const isUnknownRecord = (value: unknown): value is Record<string, unknown> => isObject(value);
 
 function validateInstrument(value: unknown): Instrument {
   if (!isObject(value) || !isString(value.instrument_id) || !isString(value.asset_class) ||
@@ -74,20 +84,44 @@ function validateInstrument(value: unknown): Instrument {
 }
 
 function validateSignal(value: unknown): SignalRecord {
+  const decisions: Decision[] = ['LONG', 'SHORT', 'WAIT'];
+  const statuses: SignalStatus[] = ['active', 'target_reached', 'stopped_out', 'invalidated', 'expired'];
+  const nullablePrices = ['entry_low', 'entry_high', 'stop_loss', 'target1', 'target2',
+    'risk_per_unit', 'reward_risk', 'target2_reward_risk'] as const;
   if (!isObject(value) || !isString(value.signal_id) || !isString(value.instrument_id) ||
-      !isString(value.symbol) || !['LONG', 'SHORT', 'WAIT'].includes(String(value.direction)) ||
-      !['active', 'target_reached', 'stopped_out', 'invalidated', 'expired'].includes(String(value.status)) ||
-      !isString(value.generated_at) || !isString(value.created_at) || !isString(value.status_updated_at) ||
-      !isString(value.provider) || !isRecord(value.data_sources) || !isRecord(value.data_as_of) ||
-      !isRecord(value.data_age_seconds) || !Array.isArray(value.reasons)) {
+      !isString(value.symbol) || !['crypto', 'forex'].includes(String(value.market_type)) || !decisions.includes(value.direction as Decision) ||
+      !isString(value.strategy_name) || !isTimestamp(value.generated_at) || !isTimestamp(value.created_at) ||
+      !isTimestamp(value.expires_at) || !statuses.includes(value.status as SignalStatus) ||
+      !isTimestamp(value.status_updated_at) || !isString(value.provider) || !isStringRecord(value.data_sources) ||
+      !isString(value.timeframe) || !isObject(value.data_as_of) || !Object.values(value.data_as_of).every(isTimestamp) || !isNumberRecord(value.data_age_seconds) ||
+      !isUnknownRecord(value.indicators) || !Array.isArray(value.reasons) || !value.reasons.every(isString) ||
+      !Array.isArray(value.invalidation_conditions) || !value.invalidation_conditions.every(isString) ||
+      nullablePrices.some((field) => !isNullableNumber(value[field]))) {
     throw new Error('Invalid signal');
   }
   return value as unknown as SignalRecord;
 }
 
+function validateLifecycleEvent(value: unknown): LifecycleEvent {
+  if (!isObject(value) || !isString(value.event_id) || !isString(value.signal_id) ||
+      !isString(value.event_type) || !isTimestamp(value.occurred_at) ||
+      !isNullableString(value.candle_key) || !isUnknownRecord(value.details)) {
+    throw new Error('Invalid lifecycle event');
+  }
+  return value as unknown as LifecycleEvent;
+}
+
+function validateSignalDetail(value: unknown): SignalDetail {
+  if (!isObject(value) || !Array.isArray(value.events)) throw new Error('Invalid signal detail');
+  return { signal: validateSignal(value.signal), events: value.events.map(validateLifecycleEvent) };
+}
+
 function validatePage<T>(value: unknown, validateItem: (item: unknown) => T): Page<T> {
   if (!isObject(value) || !Array.isArray(value.items) || !Number.isInteger(value.limit) ||
-      !Number.isInteger(value.offset) || !Number.isInteger(value.total)) throw new Error('Invalid page');
+      !Number.isInteger(value.offset) || !Number.isInteger(value.total) ||
+      (value.limit as number) < 0 || (value.offset as number) < 0 || (value.total as number) < 0) {
+    throw new Error('Invalid page');
+  }
   return { items: value.items.map(validateItem), limit: value.limit as number,
     offset: value.offset as number, total: value.total as number };
 }
@@ -116,6 +150,19 @@ function validateNewsStatus(value: unknown): NewsStatus {
   return value as unknown as NewsStatus;
 }
 
+export interface SignalQuery {
+  limit?: number;
+  offset?: number;
+  direction?: Decision;
+  status?: SignalStatus;
+  symbol?: string;
+  market_type?: 'crypto' | 'forex';
+  from?: string;
+  until?: string;
+}
+
+export interface RequestOptions { signal?: AbortSignal; }
+
 // All methods are GET-only; mutation endpoints are deliberately absent.
 export const api = {
   instruments: () => getJson('/instruments', (value) => {
@@ -128,6 +175,10 @@ export const api = {
   }, { limit }),
   latestSignals: (limit = 5) => getJson<Page<SignalRecord>>('/signals/latest',
     (value) => validatePage(value, validateSignal), { limit }),
+  signals: (query: SignalQuery = {}, options: RequestOptions = {}) =>
+    getJson<Page<SignalRecord>>('/signals', (value) => validatePage(value, validateSignal), { ...query }, options.signal),
+  signalDetail: (signalId: string, options: RequestOptions = {}) =>
+    getJson<SignalDetail>(`/signals/${encodeURIComponent(signalId)}`, validateSignalDetail, undefined, options.signal),
   marketStatus: () => getJson('/market/status', validateMarketStatus),
   newsStatus: () => getJson('/news/status', validateNewsStatus),
 };

@@ -6,7 +6,7 @@ import { api } from '../api/client';
 
 vi.mock('../api/client', () => ({
   api: {
-    instruments: vi.fn(), cryptoTop: vi.fn(), latestSignals: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(),
+    instruments: vi.fn(), cryptoTop: vi.fn(), latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
 }));
@@ -19,15 +19,17 @@ function renderAt(path = '/') {
 afterEach(() => vi.clearAllMocks());
 
 describe('dashboard foundation routes and states', () => {
-  it('navigates to the placeholder routes from the primary navigation', async () => {
+  it('navigates to the dashboard and placeholder routes from primary navigation', async () => {
     mocks.instruments.mockResolvedValue([]);
     mocks.cryptoTop.mockResolvedValue([]);
     mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
+    mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
     mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
     renderAt();
     fireEvent.click(screen.getAllByRole('link', { name: 'Signals' })[0]!);
     expect(await screen.findByRole('heading', { name: 'Signals' })).toBeInTheDocument();
+    expect(await screen.findByText('No signals match these filters')).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('link', { name: 'News' })[0]!);
     expect(await screen.findByRole('heading', { name: 'News intelligence' })).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('link', { name: 'Analytics' })[0]!);
@@ -38,6 +40,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.instruments.mockResolvedValue([]);
     mocks.cryptoTop.mockResolvedValue([]);
     mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
+    mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
     mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
     renderAt();

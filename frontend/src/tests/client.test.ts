@@ -29,6 +29,21 @@ describe('read-only API client', () => {
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET' });
   });
 
+  it('constructs filtered signal history requests from the actual query contract', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ items: [signal], limit: 25, offset: 50, total: 51 }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await api.signals({ limit: 25, offset: 50, direction: 'SHORT', status: 'active', symbol: 'BTC/USDT', market_type: 'crypto', from: '2026-01-01T00:00:00Z', until: '2026-01-02T00:00:00Z' });
+    const url = new URL(fetchMock.mock.calls[0]?.[0] as string);
+    expect(url.pathname).toBe('/api/signals');
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ limit: '25', offset: '50', direction: 'SHORT', status: 'active', symbol: 'BTC/USDT', market_type: 'crypto', from: '2026-01-01T00:00:00Z', until: '2026-01-02T00:00:00Z' });
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET' });
+  });
+
+  it('rejects malformed signal details at runtime', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ signal: {}, events: [] }), { status: 200 })));
+    await expect(api.signalDetail('broken')).rejects.toMatchObject({ kind: 'invalid_response' });
+  });
+
   it('reports malformed responses consistently', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{broken', { status: 200 })));
     await expect(api.instruments()).rejects.toMatchObject({ kind: 'invalid_response' });

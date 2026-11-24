@@ -11,7 +11,8 @@ A market analysis and notification application for cryptocurrency and forex. It 
 - Stage 4 — signal persistence, lifecycle, API and optional Telegram notifications: implemented.
 - Stage 5 — historical backtesting and strategy performance evaluation: implemented; Android UI is not included.
 - Stage 6 — GDELT-only news intelligence backend MVP: implemented.
-- Stage 7A — responsive read-only web dashboard foundation: implemented; detailed signal/news/analytics workflows remain staged.
+- Stage 7A — responsive read-only web dashboard foundation: implemented.
+- Stage 7B1 — paginated signal history and read-only lifecycle detail workspace: implemented.
 
 ## Market-data providers
 
@@ -211,9 +212,13 @@ Read-only endpoints:
 
 Run locally from `backend/` with `uvicorn app.main:app`. There is no news refresh API, dashboard, signal integration, or news Telegram alert in this MVP. The GDELT feed is an imperfect discovery source; headlines and deterministic rules can be stale, incomplete, ambiguous, or wrong, so analysts should open the cited publisher report before acting.
 
-## Stage 7A: Web dashboard foundation
+## Stage 7: Web dashboard
 
-The browser dashboard lives in `frontend/` and uses React, TypeScript, and Vite. It provides responsive routes at `/`, `/signals`, `/news`, and `/analytics`; the latter three are clearly marked foundation placeholders. The dashboard currently reads instrument discovery, latest stored signals, market availability, and news provider status. Discovery prices are labeled indicative and are not presented as live market quotes.
+The browser dashboard lives in `frontend/` and uses React, TypeScript, and Vite. It provides responsive routes at `/`, `/signals`, `/news`, and `/analytics`. The dashboard reads instrument discovery, latest stored signals, market availability, and news provider status. Discovery prices are labeled indicative and are not presented as live market quotes.
+
+The `/signals` workspace now reads paginated records from `GET /signals` (25 records per request) with direction, lifecycle status, exact symbol, market type, and creation date filters. `GET /signals/{signal_id}` powers a read-only detail route at `/signals/:signalId` with recorded analysis reasons, invalidation conditions, provider/source timestamps, indicators, and chronologically ordered lifecycle events. Filters reset pagination, the client validates response shapes, and superseded requests are aborted. WAIT records display that they have no entry/risk plan when their plan fields are null.
+
+The frontend only uses GET requests for these views. No signal creation, evaluation, invalidation, Telegram dispatch, exchange access, or order execution is exposed. News and analytics routes remain staged placeholders. The API currently has no authentication; keep the service and browser UI bound to a trusted local network.
 
 Run the backend and frontend locally in separate terminals:
 
