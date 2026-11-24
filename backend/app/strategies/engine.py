@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from math import isfinite
-from typing import Mapping
+from typing import Mapping, MutableMapping
 
 from app.indicators.technical import IndicatorSnapshot, analyze_candles
 from app.models.market import CandleBatch, MarketType, OHLCVCandle, timeframe_delta
@@ -235,6 +235,7 @@ def analyze_market(
     five_minute: CandleBatch | None = None,
     config: StrategyConfig | None = None,
     now: datetime | None = None,
+    indicator_cache: MutableMapping[tuple, IndicatorSnapshot] | None = None,
 ) -> AnalysisResult:
     """Return a reproducible LONG/SHORT/WAIT analysis from validated candle batches."""
     cfg = config or StrategyConfig()
@@ -281,9 +282,26 @@ def analyze_market(
         return waiting("1h and 15m data windows are inconsistent.")
 
     indicators: dict[str, IndicatorSnapshot] = {}
+
+    def snapshot(batch: CandleBatch) -> IndicatorSnapshot:
+        # Cache only exact immutable candle windows; validation above still runs
+        # on every call before a cached indicator snapshot can be reused.
+        key=(cfg.minimum_bars,batch.candles)
+        if indicator_cache is not None and key in indicator_cache:
+            return indicator_cache[key]
+        result=analyze_candles(batch,minimum_bars=cfg.minimum_bars)
+        if indicator_cache is not None:
+            # Keep rolling-history keys bounded; recent hourly windows remain
+            # available for reuse while memory stays independent of run length.
+            if len(indicator_cache)>=64:
+                oldest=next(iter(indicator_cache))
+                del indicator_cache[oldest]
+            indicator_cache[key]=result
+        return result
+
     try:
-        indicators["1h"] = analyze_candles(hourly, minimum_bars=cfg.minimum_bars)
-        indicators["15m"] = analyze_candles(fifteen_minute, minimum_bars=cfg.minimum_bars)
+        indicators["1h"] = snapshot(hourly)
+        indicators["15m"] = snapshot(fifteen_minute)
     except ValueError as exc:
         return waiting(f"Indicator input is invalid: {exc}")
 
@@ -296,7 +314,7 @@ def analyze_market(
         if problem:
             return waiting(problem, indicators=indicators)
         try:
-            indicators["5m"] = analyze_candles(five_minute, minimum_bars=cfg.minimum_bars)
+            indicators["5m"] = snapshot(five_minute)
         except ValueError as exc:
             return waiting(f"5m indicator input is invalid: {exc}", indicators=indicators)
         if m15_last.source != five_minute.candles[-1].source:

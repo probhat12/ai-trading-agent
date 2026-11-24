@@ -2,11 +2,12 @@
 from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+from bisect import bisect_left, bisect_right
 from decimal import Decimal
 from enum import StrEnum
 from math import isfinite
 from statistics import fmean
-from typing import Any
+from typing import Any, Callable
 import json
 from hashlib import sha256
 from app.models.market import CandleBatch, MarketType, OHLCVCandle, timeframe_delta
@@ -260,6 +261,42 @@ def _window_batch(original:CandleBatch, candles, decision_at, limit):
     missing=tuple(t for t in original.missing_intervals if first_open<=t<decision_at)
     return CandleBatch(candles=items,duplicate_count=0,missing_intervals=missing)
 
+
+@dataclass(frozen=True)
+class _IndexedCandleBatch:
+    """Historical candle view with simulated receipt times and binary-search windows."""
+    batch: CandleBatch
+    candles: tuple[OHLCVCandle, ...]
+    close_times: tuple[datetime, ...]
+    missing_times: tuple[datetime, ...]
+
+    @classmethod
+    def build(cls, batch: CandleBatch | None):
+        if batch is None:
+            return None
+        candles=tuple(c.model_copy(update={"received_at": c.close_time}) for c in batch.candles)
+        return cls(batch,candles,tuple(c.close_time for c in candles),batch.missing_intervals)
+
+    def at(self, decision_at: datetime, limit: int) -> CandleBatch:
+        right=bisect_right(self.close_times,decision_at)
+        left=max(0,right-limit)
+        items=self.candles[left:right]
+        first_open=items[0].open_time if items else decision_at
+        missing_left=bisect_left(self.missing_times,first_open)
+        missing_right=bisect_left(self.missing_times,decision_at)
+        return CandleBatch(candles=items,duplicate_count=0,missing_intervals=self.missing_times[missing_left:missing_right])
+
+
+class _BacktestHistory:
+    def __init__(self, dataset: BacktestDataset):
+        self.series={"1h":_IndexedCandleBatch.build(dataset.hourly),
+                     "15m":_IndexedCandleBatch.build(dataset.fifteen_minute),
+                     "5m":_IndexedCandleBatch.build(dataset.five_minute)}
+
+    def window(self, timeframe: str, at: datetime, limit: int):
+        indexed=self.series[timeframe]
+        return indexed.at(at,limit) if indexed is not None else None
+
 def _gap_kind(previous,current,market):
     step=timeframe_delta(previous.timeframe); gap=current.open_time-previous.open_time
     if gap==step: return None
@@ -359,19 +396,30 @@ def _compress_insufficient(rows):
         else: groups.append({"start":row["time"],"end":row["time"],"reason":row["reason"],"timeframe":row["timeframe"],"required_bars":row["required_bars"],"first_available_bars":row["available_bars"],"last_available_bars":row["available_bars"],"decisions":1})
     return groups
 
-def _analyze_at(dataset,config,at):
-    h1=_window_batch(dataset.hourly,dataset.hourly.candles,at,config.history_bars)
-    m15=_window_batch(dataset.fifteen_minute,dataset.fifteen_minute.candles,at,config.history_bars)
-    five=_window_batch(dataset.five_minute,dataset.five_minute.candles,at,config.history_bars) if config.strategy.use_5m_entry_refinement and dataset.five_minute else None
-    return analyze_market(hourly=h1,fifteen_minute=m15,five_minute=five,config=config.strategy,now=at)
+def _analyze_at(dataset,config,at,history=None,indicator_cache=None):
+    if history is None:
+        h1=_window_batch(dataset.hourly,dataset.hourly.candles,at,config.history_bars)
+        m15=_window_batch(dataset.fifteen_minute,dataset.fifteen_minute.candles,at,config.history_bars)
+        five=_window_batch(dataset.five_minute,dataset.five_minute.candles,at,config.history_bars) if config.strategy.use_5m_entry_refinement and dataset.five_minute else None
+    else:
+        h1=history.window("1h",at,config.history_bars)
+        m15=history.window("15m",at,config.history_bars)
+        five=history.window("5m",at,config.history_bars) if config.strategy.use_5m_entry_refinement else None
+    return analyze_market(hourly=h1,fifteen_minute=m15,five_minute=five,config=config.strategy,now=at,indicator_cache=indicator_cache)
 
-def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,end:datetime)->RunResult:
+def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,end:datetime,
+                 _history:_BacktestHistory|None=None,_analysis_cache:dict|None=None,
+                 _indicator_cache:dict|None=None,_progress:Callable[[str,int,int],None]|None=None,
+                 _phase:str="run")->RunResult:
     dataset.validate();start=_aware(start,"start");end=_aware(end,"end")
     if start>=end: raise ValueError("start must be before end")
+    history=_history or _BacktestHistory(dataset)
     decision_bars=[c for c in dataset.fifteen_minute.candles if start<=c.close_time<end]
     signals=[];trades=[];insufficient=[];previous_bar=None;costs=config.costs_for(dataset.market_type)
     trade_by_signal={}
-    for bar in decision_bars:
+    total_bars=len(decision_bars);report_stride=max(1,total_bars//10)
+    if _progress: _progress(_phase,0,total_bars)
+    for bar_index,bar in enumerate(decision_bars,1):
         at=bar.close_time
         if previous_bar is not None:
             gap_kind=_gap_kind(previous_bar,bar,dataset.market_type)
@@ -410,7 +458,11 @@ def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,
             elif target_hit:
                 _close_trade(trade,bar,"target_reached",costs)
                 signal.status="target_reached"
-        result=_analyze_at(dataset,config,at)
+        if _analysis_cache is not None and at in _analysis_cache:
+            result=_analysis_cache[at]
+        else:
+            result=_analyze_at(dataset,config,at,history,_indicator_cache)
+            if _analysis_cache is not None: _analysis_cache[at]=result
         signal_id=f"{dataset.symbol}:{at.isoformat()}:{result.direction.value}"
         timeframes=tuple(result.data_as_of.keys())
         plan=asdict(result.plan) if result.plan is not None else None
@@ -429,6 +481,8 @@ def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,
             trade=SimulatedTrade(signal_id,signal_id,dataset.symbol,dataset.market_type.value,"1h+15m+5m" if config.strategy.use_5m_entry_refinement else "1h+15m",next(iter(result.data_sources.values()),"unknown"),result.direction.value,at,at+config.signal_lifetime,result.plan.entry_low,result.plan.entry_high,result.plan.stop_loss,result.plan.target1,result.plan.target2,status="pending_entry")
             trades.append(trade);trade_by_signal[signal_id]=signal
         previous_bar=bar
+        if _progress and (bar_index%report_stride==0 or bar_index==total_bars):
+            _progress(_phase,bar_index,total_bars)
     for trade in trades:
         if trade.status in ("active","pending_entry"):
             trade.status="open_at_end" if trade.status=="active" else "pending_entry"
@@ -438,17 +492,25 @@ def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,
     metrics["by_timeframe"]=_breakdown(signals,trades,"timeframe")
     return RunResult(start,end,signals,trades,metrics,_compress_insufficient(insufficient),_gap_report(dataset,start,end))
 
-def evaluate_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,end:datetime)->BacktestReport:
+def evaluate_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,end:datetime,
+                      progress:Callable[[str,int,int],None]|None=None,cache_analysis:bool=True)->BacktestReport:
     dataset.validate();start=_aware(start,"start");end=_aware(end,"end")
     if start>=end: raise ValueError("start must be before end")
-    overall=run_backtest(dataset,config,start=start,end=end)
+    history=_BacktestHistory(dataset)
+    analysis_cache={} if cache_analysis else None
+    indicator_cache={} if cache_analysis else None
+    def execute(phase,phase_start,phase_end):
+        return run_backtest(dataset,config,start=phase_start,end=phase_end,_history=history,
+                            _analysis_cache=analysis_cache,_indicator_cache=indicator_cache,
+                            _progress=progress,_phase=phase)
+    overall=execute("overall",start,end)
     split=start+(end-start)*config.in_sample_fraction
-    in_sample=run_backtest(dataset,config,start=start,end=split)
-    out_sample=run_backtest(dataset,config,start=split,end=end)
+    in_sample=execute("in-sample",start,split)
+    out_sample=execute("out-of-sample",split,end)
     test_span=end-split;folds=[]
     for index in range(config.walk_forward_folds):
         fold_start=split+test_span*index/config.walk_forward_folds
         fold_end=split+test_span*(index+1)/config.walk_forward_folds
-        if fold_start<fold_end: folds.append(run_backtest(dataset,config,start=fold_start,end=fold_end))
+        if fold_start<fold_end: folds.append(execute(f"walk-forward fold {index+1}/{config.walk_forward_folds}",fold_start,fold_end))
     providers=dataset.providers
     return BacktestReport("1.0",True,"multi_timeframe_trend_confirmation_v1",dataset.instrument_id or f"{dataset.market_type.value}:{dataset.symbol}",dataset.symbol,dataset.market_type.value,providers,{"start":start,"end":end},dataset.metadata(),dataset.digest(),None,{"execution_costs_are_illustrative":True,"costs":asdict(config.costs_for(dataset.market_type)),"strategy_config":config.to_dict(),"signal_lifetime_seconds":config.signal_lifetime.total_seconds(),"signal_at":"15m candle close","historical_receipt_assumption":"candles are available at their actual close time; provider historical files do not include original publication time","entry_assumption":"limit at the adverse edge of the strategy entry zone, filled only when a later candle reaches it; favorable opening gaps execute at the available open","exit_assumption":"stop/target gaps execute at candle open when worse than level; fee/spread/slippage charged on both sides","same_candle_rule":"stop takes precedence if stop and target 1 are both touched; a target touch during the entry candle is not credited","return_basis":"one base unit per trade; net return percentages are summed without compounding; quote-currency PnL is not converted across instruments","profit_factor_basis":"net reward/risk multiples","drawdown_basis":"peak-to-trough percentage-point decline of the un-compounded summed return curve","no_rule_optimization":True},overall,in_sample,out_sample,folds)

@@ -1,8 +1,9 @@
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import math
 import pytest
 from app.backtesting.engine import (BacktestConfig, BacktestDataset, CostModel, SimulatedTrade,
-    _apply_costs, _metrics, evaluate_backtest, run_backtest)
+    _apply_costs, _metrics, _json_value, _window_batch, evaluate_backtest, run_backtest)
 from app.models.market import CandleBatch, MarketType, OHLCVCandle, normalize_candles, timeframe_delta
 from app.strategies.engine import StrategyConfig
 
@@ -110,3 +111,89 @@ def test_dataset_hash_and_candle_snapshot_are_deterministic():
     snapshot=first.snapshot_dict()
     assert snapshot["series"]["15m"][0]["source"]=="binance_spot"
     assert snapshot["series"]["15m"][0]["open_time"]
+
+
+def test_indexed_history_windows_match_original_filtering_at_each_decision():
+    from app.backtesting.engine import _IndexedCandleBatch, _window_batch
+    data=dataset()
+    for original in (data.hourly,data.fifteen_minute):
+        indexed=_IndexedCandleBatch.build(original)
+        for at in (ANCHOR-timedelta(hours=1),ANCHOR,ANCHOR+timedelta(minutes=15),ANCHOR+timedelta(hours=1)):
+            expected=_window_batch(original,original.candles,at,73)
+            assert indexed.at(at,73)==expected
+
+
+def test_cached_evaluation_matches_uncached_signals_trades_and_metrics(monkeypatch):
+    import app.backtesting.engine as engine
+    data=dataset();config=BacktestConfig(walk_forward_folds=2)
+    start=ANCHOR;end=ANCHOR+timedelta(hours=1)
+    original=engine.analyze_market
+    calls=[]
+    def counting_analyze(**kwargs):
+        calls.append(kwargs["now"])
+        return original(**kwargs)
+    monkeypatch.setattr(engine,"analyze_market",counting_analyze)
+    cached=evaluate_backtest(data,config,start=start,end=end,cache_analysis=True)
+    cached_call_count=len(calls)
+    calls.clear()
+    uncached=evaluate_backtest(data,config,start=start,end=end,cache_analysis=False)
+    assert cached.to_dict()==uncached.to_dict()
+    unique_decisions=len({c.close_time for c in data.fifteen_minute.candles if start<=c.close_time<end})
+    assert cached_call_count==unique_decisions
+    assert len(calls)>cached_call_count
+
+    class OriginalHistory:
+        def __init__(self,dataset):
+            self.batches={"1h":dataset.hourly,"15m":dataset.fifteen_minute,"5m":dataset.five_minute}
+        def window(self,timeframe,at,limit):
+            batch=self.batches[timeframe]
+            return _window_batch(batch,batch.candles,at,limit) if batch is not None else None
+    reference_history=OriginalHistory(data)
+    split=start+(end-start)*config.in_sample_fraction
+    reference_runs=[
+        run_backtest(data,config,start=start,end=end,_history=reference_history),
+        run_backtest(data,config,start=start,end=split,_history=reference_history),
+        run_backtest(data,config,start=split,end=end,_history=reference_history),
+    ]
+    span=end-split
+    for index in range(config.walk_forward_folds):
+        fold_start=split+span*index/config.walk_forward_folds
+        fold_end=split+span*(index+1)/config.walk_forward_folds
+        reference_runs.append(run_backtest(data,config,start=fold_start,end=fold_end,_history=reference_history))
+    optimized_runs=[cached.overall,cached.in_sample,cached.out_of_sample,*cached.walk_forward]
+    assert [_json_value(asdict(run)) for run in reference_runs]==[_json_value(asdict(run)) for run in optimized_runs]
+
+
+def test_progress_reports_named_phases_and_fold_numbers():
+    data=dataset();events=[]
+    evaluate_backtest(data,BacktestConfig(walk_forward_folds=2),start=ANCHOR,
+                      end=ANCHOR+timedelta(hours=1),progress=lambda *event:events.append(event))
+    phases={event[0] for event in events}
+    assert phases=={"overall","in-sample","out-of-sample","walk-forward fold 1/2","walk-forward fold 2/2"}
+    for phase in phases:
+        values=[(done,total) for name,done,total in events if name==phase]
+        assert values[0][0]==0 and values[-1][0]==values[-1][1]
+
+
+def test_indicator_snapshots_are_reused_only_for_identical_validated_windows(monkeypatch):
+    import app.strategies.engine as strategy
+    from app.backtesting.engine import _BacktestHistory, _analyze_at
+    data=dataset();history=_BacktestHistory(data);cache={};calls=[]
+    original=strategy.analyze_candles
+    def counting(batch,*,minimum_bars):
+        calls.append(batch.candles[-1].timeframe)
+        return original(batch,minimum_bars=minimum_bars)
+    monkeypatch.setattr(strategy,"analyze_candles",counting)
+    cached_first=_analyze_at(data,BacktestConfig(),ANCHOR,history,cache)
+    cached_second=_analyze_at(data,BacktestConfig(),ANCHOR+timedelta(minutes=15),history,cache)
+    assert len(calls)==3 # hourly window reused, new 15m window still calculated
+    assert cached_first==_analyze_at(data,BacktestConfig(),ANCHOR,history)
+    assert cached_second==_analyze_at(data,BacktestConfig(),ANCHOR+timedelta(minutes=15),history)
+
+
+def test_indicator_cache_has_a_fixed_memory_bound():
+    from app.backtesting.engine import _BacktestHistory, _analyze_at
+    data=dataset();history=_BacktestHistory(data)
+    cache={("old-window",i):None for i in range(64)}
+    _analyze_at(data,BacktestConfig(),ANCHOR,history,cache)
+    assert len(cache)==64
