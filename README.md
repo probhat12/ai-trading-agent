@@ -10,6 +10,7 @@ A market analysis and notification application for cryptocurrency and forex. It 
 - Dynamic instrument registry — backend discovery API implemented.
 - Stage 4 — signal persistence, lifecycle, API and optional Telegram notifications: implemented.
 - Stage 5 — historical backtesting and strategy performance evaluation: implemented; Android UI is not included.
+- Stage 6 — GDELT-only news intelligence backend MVP: implemented; dashboard integration is not included.
 
 ## Market-data providers
 
@@ -182,6 +183,32 @@ Instrument discovery routes from the prior stage remain available. This service 
 Lifecycle evaluation can be triggered explicitly through the evaluation route. An optional built-in asyncio scheduler now supports automatic analysis and lifecycle processing without an additional scheduler dependency. It is disabled by default. Set `SIGNAL_SCHEDULER_ENABLED=true` to start it with the API process; it analyzes the existing four crypto and six forex watchlist instruments from completed, fresh 1h and 15m data, persists the unchanged Stage 3 result, evaluates active LONG/SHORT signals, and dispatches the existing Telegram outbox. WAIT notifications retain their existing preference behavior. Missing, stale, incomplete, gapped, or provider-failed inputs do not create a signal.
 
 Scheduler cycles default to every 300 seconds (`SIGNAL_SCHEDULER_INTERVAL_SECONDS`). A SQLite lease (`SIGNAL_SCHEDULER_LEASE_SECONDS`, default 180 seconds) elects one process when multiple API workers share the same database; the active process renews it between instruments and releases it on shutdown. Use one persistent SQLite database shared by those workers. `SIGTERM`/application shutdown stops the loop cleanly. Repeated processing of the same completed 1h/15m candle window is idempotent across cycles and restarts. Keep the interval and lease compatible with provider quotas and expected request latency. The scheduler does not evaluate historical strategy performance or run backtests.
+
+## Stage 6: News Intelligence
+
+The optional news module collects article metadata from the original [GDELT DOC 2.0 API](https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/) only. It stores headlines, canonical source links, publisher domains, GDELT observation timestamps, local collection timestamps, language/country metadata, deterministic classifications, and conservative asset-match evidence. The DOC 2.0 article-list response reports `seendate` (when GDELT observed the article); publisher publication time is recorded as unavailable because this endpoint does not provide a separate publisher timestamp. Article bodies and excerpts are never stored.
+
+News items cover the initial BTC, ETH, SOL and BNB registry identities. SOL ticker matches require crypto context. Event category, importance, and market-risk level are separate, title-based rule outputs with a rationale; they do not verify an event, estimate price direction, or modify or suppress signals. Exact duplicate IDs/URLs are deduplicated. Likely syndicated coverage is grouped but retained by publisher. Only narrow, explicit title contradictions are marked disputed/conflicting; the module does not decide which report is correct. Stale items remain visible for up to 90 days, and provider failures retain cached items while status reports degraded/unavailable.
+
+The GDELT Project permits free use of its datasets with attribution. The API response and README link to GDELT, and each event links to its original publisher. The product shows headlines and source metadata only, not article text. [GDELT Project terms](https://www.gdeltproject.org/about.html).
+
+News runs independently from signal generation and Telegram notifications. It is disabled by default. Configure these server-side environment variables before starting Uvicorn:
+
+| Variable | Default | Valid range / purpose |
+|---|---:|---|
+| `NEWS_INTELLIGENCE_ENABLED` | `false` | Must be `true` or `false`; only `true` starts polling. |
+| `NEWS_REFRESH_INTERVAL_SECONDS` | `300` | 60–86400 seconds. |
+| `NEWS_LOOKBACK_HOURS` | `24` | 1–72 hours; each query overlaps prior windows and relies on deduplication. |
+| `NEWS_STALE_AFTER_HOURS` | `24` | 1–720 hours; dashboard freshness classification. |
+
+No news provider key or additional dependency is required. The collector makes a bounded DOC 2.0 `ArtList` JSON request (75 results maximum), applies a five-second minimum request spacing, and uses bounded retries/backoff. Its independent SQLite lease is fenced by a monotonically increasing token; a worker whose lease expires cannot write collection results after another worker takes ownership. News tables use additive, transactional migrations in the existing `SIGNAL_DB_PATH` database, under a `news_` namespace. Invalid news configuration fails closed and is reported through `/news/status` without disabling the rest of the API.
+
+Read-only endpoints:
+
+- `GET /news/events?instrument_id=coingecko%3Abitcoin&risk_level=high&limit=50&offset=0` — filter by instrument, category, importance, risk level, freshness, evidence status, or time window. Responses include headline, attribution, source URL/domain, timestamp provenance, classification rationale, freshness/evidence status, and matched asset evidence; no article body.
+- `GET /news/status` — enabled/availability state, last attempt/success, cached item count, result age, safe error type, and any provider retry time. A failed fetch leaves stored news intact and marks the provider degraded when cached data exists.
+
+Run locally from `backend/` with `uvicorn app.main:app`. There is no news refresh API, dashboard, signal integration, or news Telegram alert in this MVP. The GDELT feed is an imperfect discovery source; headlines and deterministic rules can be stale, incomplete, ambiguous, or wrong, so analysts should open the cited publisher report before acting.
 
 ## Stage 5: historical backtesting
 

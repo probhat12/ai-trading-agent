@@ -1,0 +1,12 @@
+{
+  "articles": [
+    {
+      "url": "https://publisher.example/bitcoin-exploit?utm_source=feed",
+      "title": "Bitcoin exchange reports a security exploit",
+      "seendate": "20261124T120000Z",
+      "domain": "publisher.example",
+      "language": "English",
+      "sourcecountry": "US"
+    }
+  ]
+}

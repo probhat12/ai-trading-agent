@@ -12,23 +12,55 @@ from app.signals.repository import SignalRepository
 from app.signals.service import evaluate_latest_market_data
 from app.notifications.telegram import TelegramNotifier
 from app.signals.scheduler import SignalScheduler
+from app.news.api import router as news_router
+from app.news.models import NewsSettings
+from app.news.repository import NewsRepository
+from app.news.scheduler import NewsScheduler
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    news_config_error = None
+    try:
+        news_settings = NewsSettings.from_env()
+    except ValueError:
+        news_settings = NewsSettings()
+        news_config_error = "InvalidNewsConfiguration"
     app.state.registry = InstrumentRegistry()
     app.state.signals = SignalRepository()
+    app.state.news_settings = news_settings
+    app.state.news_startup_error = news_config_error
+    try:
+        app.state.news_repository = NewsRepository(app.state.signals.path)
+    except Exception as exc:
+        app.state.news_repository = None
+        app.state.news_startup_error = type(exc).__name__
     app.state.telegram = TelegramNotifier(app.state.signals)
     await app.state.telegram.dispatch_pending()
     app.state.scheduler = None
     app.state.scheduler_task = None
+    app.state.news_scheduler = None
+    app.state.news_scheduler_task = None
     if os.getenv("SIGNAL_SCHEDULER_ENABLED", "false").casefold() == "true":
         interval = float(os.getenv("SIGNAL_SCHEDULER_INTERVAL_SECONDS", "300"))
         lease = int(os.getenv("SIGNAL_SCHEDULER_LEASE_SECONDS", "180"))
         app.state.scheduler = SignalScheduler(app.state.signals, app.state.telegram, interval_seconds=interval, lease_seconds=lease)
         app.state.scheduler_task = asyncio.create_task(app.state.scheduler.start(), name="signal-scheduler")
+    if news_settings.enabled and app.state.news_repository is not None and app.state.news_startup_error is None:
+        try:
+            app.state.news_scheduler = NewsScheduler(app.state.news_repository, news_settings)
+            app.state.news_scheduler_task = asyncio.create_task(app.state.news_scheduler.start(), name="news-intelligence")
+        except Exception as exc:
+            app.state.news_scheduler = None
+            app.state.news_startup_error = type(exc).__name__
     try:
         yield
     finally:
+        if app.state.news_scheduler is not None:
+            await app.state.news_scheduler.stop()
+            try:
+                await app.state.news_scheduler_task
+            except Exception:
+                pass
         if app.state.scheduler is not None:
             await app.state.scheduler.stop()
             await app.state.scheduler_task
@@ -36,6 +68,7 @@ async def lifespan(app: FastAPI):
         await app.state.registry.aclose()
 
 app = FastAPI(title="AI Trading Agent Instrument API", version="1.0", lifespan=lifespan)
+app.include_router(news_router)
 
 @app.get("/instruments/crypto/top")
 async def crypto_top(limit: int = Query(100, ge=1, le=100)):
