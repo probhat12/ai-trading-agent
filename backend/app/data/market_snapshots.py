@@ -30,7 +30,12 @@ def _dt(value: datetime) -> str:
 
 
 def _parse_dt(value: str | None) -> datetime | None:
-    return datetime.fromisoformat(value).astimezone(timezone.utc) if value else None
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 class MarketSnapshot(BaseModel):

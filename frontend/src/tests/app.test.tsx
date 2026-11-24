@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
@@ -20,7 +20,7 @@ function renderAt(path = '/') {
   return render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
 }
 
-afterEach(() => vi.clearAllMocks());
+afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('dashboard foundation routes and states', () => {
   it('navigates to the dashboard and placeholder routes from primary navigation', async () => {
@@ -91,5 +91,18 @@ describe('dashboard foundation routes and states', () => {
     renderAt();
     expect(await screen.findByText('Live snapshot unavailable')).toBeInTheDocument();
     expect(screen.getByText(/Live Binance snapshots unavailable/)).toBeInTheDocument();
+  });
+
+  it('renders the dashboard while a slow snapshot request is still pending', async () => {
+    mocks.instruments.mockResolvedValue([bitcoin]);
+    mocks.cryptoTop.mockResolvedValue([bitcoin]);
+    mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
+    mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
+    mocks.marketStatus.mockResolvedValue({ items: [] });
+    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+    mocks.marketSnapshots.mockReturnValue(new Promise(() => {}));
+    renderAt();
+    expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
+    expect(screen.getByText('Loading live snapshot…')).toBeInTheDocument();
   });
 });

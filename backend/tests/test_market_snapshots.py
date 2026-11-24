@@ -2,8 +2,10 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import httpx
 from app.data.binance_snapshots import BinanceSpotSnapshots, parse_ticker
 from app.data.errors import ProviderError, RateLimitError
+from app.data.http import AsyncJSONClient
 from app.data.instrument_registry import InstrumentRegistry
 from app.data.market_snapshots import MarketSnapshot, MarketSnapshotRepository, MarketSnapshotService
 from app.models.instruments import AssetClass, Availability, Instrument
@@ -40,6 +42,44 @@ def test_binance_ticker_parsing_and_bounded_batch():
     assert client.calls[0][1]["symbols"] == '["BTCUSDT"]'
     with pytest.raises(ValueError):
         asyncio.run(provider.fetch([f"COIN{i}USDT" for i in range(21)]))
+    with pytest.raises(ValueError):
+        asyncio.run(provider.fetch(["BTC/USDT"]))
+    malformed = BinanceSpotSnapshots(http_client=StubHTTP({"unexpected": "object"}), url="https://fixture.invalid/ticker")
+    with pytest.raises(ProviderError):
+        asyncio.run(malformed.fetch(["BTCUSDT"], now=now))
+    mismatch = BinanceSpotSnapshots(http_client=StubHTTP([ticker("ETHUSDT")]), url="https://fixture.invalid/ticker")
+    with pytest.raises(ProviderError):
+        asyncio.run(mismatch.fetch(["BTCUSDT"], now=now))
+
+
+def test_http_rate_limit_retry_after_server_error_timeout_and_connection_failure():
+    async def request_status(status, headers=None):
+        async def handler(request): return httpx.Response(status, headers=headers, json={"code": -1003})
+        client = AsyncJSONClient(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), max_retries=0)
+        try:
+            await client.get_json("https://fixture.invalid", params={})
+        finally:
+            await client.client.aclose()
+
+    async def request_failure(error_type):
+        async def handler(request): raise error_type("offline", request=request)
+        client = AsyncJSONClient(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), max_retries=0)
+        try:
+            await client.get_json("https://fixture.invalid", params={})
+        finally:
+            await client.client.aclose()
+
+    async def exercise():
+        with pytest.raises(RateLimitError) as rate:
+            await request_status(429, {"Retry-After": "17"})
+        assert rate.value.retry_after == 17
+        with pytest.raises(ProviderError, match="HTTP error 503"):
+            await request_status(503)
+        with pytest.raises(ProviderError, match="request failed"):
+            await request_failure(httpx.ReadTimeout)
+        with pytest.raises(ProviderError, match="request failed"):
+            await request_failure(httpx.ConnectError)
+    asyncio.run(exercise())
 
 
 def resolved(pair="BTC/USDT", state=Availability.SUPPORTED):
@@ -78,6 +118,8 @@ def test_canonical_resolution_distinguishes_unique_unsupported_and_ambiguous(tmp
     assert invalid.status == "fresh" and invalid.exchange_symbol == "BTCUSDT"
     bad_id = asyncio.run(invalid_service.get_snapshots(["forex:EUR-USD"], now=now))[0]
     assert bad_id.status == "unsupported" and bad_id.last_price is None
+    duplicate = asyncio.run(invalid_service.get_snapshots(["coingecko:bitcoin", "coingecko:bitcoin"], now=now))
+    assert len(duplicate) == 1 and duplicate[0].instrument_id == "coingecko:bitcoin"
 
 
 def test_cache_freshness_expiration_and_stale_fallback(tmp_path):
@@ -96,6 +138,36 @@ def test_cache_freshness_expiration_and_stale_fallback(tmp_path):
     assert throttled.status == "stale" and len(provider.calls) == 2
     unavailable = asyncio.run(service.get_snapshots(["coingecko:bitcoin"], now=now + timedelta(minutes=6)))[0]
     assert unavailable.status == "unavailable" and unavailable.last_price is None
+
+
+def test_missing_provider_ticker_and_persisted_retry_cooldown_never_emit_a_price(tmp_path):
+    now = datetime.now(timezone.utc)
+    repository = MarketSnapshotRepository(tmp_path / "missing.sqlite")
+    missing = BinanceSpotSnapshots(http_client=StubHTTP([]), url="https://fixture.invalid/ticker")
+    service = MarketSnapshotService(StubRegistry(resolved()), repository, missing)
+    absent = asyncio.run(service.get_snapshots(["coingecko:bitcoin"], now=now))[0]
+    assert absent.status == "unavailable" and absent.last_price is None
+
+    rate_limited_provider = StubProvider(error=RateLimitError("limited", retry_after=90))
+    rate_limited = MarketSnapshotService(StubRegistry(resolved()), repository, rate_limited_provider)
+    first = asyncio.run(rate_limited.get_snapshots(["coingecko:bitcoin"], now=now + timedelta(minutes=1)))[0]
+    second_worker_provider = StubProvider()
+    second_worker = MarketSnapshotService(StubRegistry(resolved()), MarketSnapshotRepository(tmp_path / "missing.sqlite"), second_worker_provider)
+    cooled = asyncio.run(second_worker.get_snapshots(["coingecko:bitcoin"], now=now + timedelta(minutes=1, seconds=1)))[0]
+    assert first.status == cooled.status == "unavailable"
+    assert first.last_price is cooled.last_price is None
+    assert len(second_worker_provider.calls) == 0
+
+
+def test_corrupt_cached_timestamp_is_treated_as_unavailable_and_refreshed(tmp_path):
+    now = datetime.now(timezone.utc)
+    repository = MarketSnapshotRepository(tmp_path / "corrupt.sqlite")
+    service = MarketSnapshotService(StubRegistry(resolved()), repository, StubProvider())
+    snapshot = asyncio.run(service.get_snapshots(["coingecko:bitcoin"], now=now))[0]
+    with repository._db() as db:
+        db.execute("UPDATE market_snapshot_cache SET fetched_at='bad timestamp' WHERE exchange_symbol='BTCUSDT'")
+    result = asyncio.run(service.get_snapshots(["coingecko:bitcoin"]))[0]
+    assert result.status == "fresh" and result.last_price == snapshot.last_price
 
 
 def test_two_worker_instances_coalesce_same_upstream_batch(tmp_path):

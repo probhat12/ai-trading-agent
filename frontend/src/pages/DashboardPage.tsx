@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { Instrument, MarketSnapshot, MarketStatusItem, NewsStatus, SignalRecord } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
@@ -83,8 +83,10 @@ export function DashboardPage() {
   const [data, setData] = useState(initialData);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const loadVersion = useRef(0);
 
   const load = useCallback(async () => {
+    const version = ++loadVersion.current;
     setLoading(true);
     const results = await Promise.allSettled([
       api.instruments(), api.cryptoTop(8), api.latestSignals(5), api.marketStatus(), api.newsStatus(),
@@ -101,18 +103,20 @@ export function DashboardPage() {
         if (key === 'news') next.news = result.value as NewsStatus;
       } else next.errors[key] = errorMessage(result.reason);
     });
-    if (next.crypto?.length) {
-      try {
-        next.snapshots = await api.marketSnapshots(next.crypto.slice(0, 6).map((instrument) => instrument.instrument_id));
-      } catch (reason) {
-        next.errors.snapshots = errorMessage(reason);
-      }
-    }
     const fulfilled = results.filter((result) => result.status === 'fulfilled').length;
     next.apiAvailable = fulfilled > 0 ? true : false;
+    if (version !== loadVersion.current) return;
     setData(next);
     setLastUpdated(new Date().toISOString());
     setLoading(false);
+    if (next.crypto?.length) {
+      try {
+        const snapshots = await api.marketSnapshots(next.crypto.slice(0, 6).map((instrument) => instrument.instrument_id));
+        if (version === loadVersion.current) setData((current) => ({ ...current, snapshots }));
+      } catch (reason) {
+        if (version === loadVersion.current) setData((current) => ({ ...current, errors: { ...current.errors, snapshots: errorMessage(reason) } }));
+      }
+    }
   }, []);
 
   useEffect(() => { void load(); }, [load]);
@@ -174,7 +178,7 @@ export function DashboardPage() {
             <div className="instrument-main"><strong>{instrument.name}</strong><span>{instrument.symbol} <i>·</i> {instrument.availability.replaceAll('_', ' ')}</span></div>
             <div className="instrument-data instrument-data-stacked">
               <div className="reference-quote"><small>COINGECKO · INDICATIVE</small><strong>{instrument.current_price !== null && instrument.data_status === 'indicative' ? formatPrice(instrument.current_price) : 'Unavailable'}</strong><span className="instrument-time">{instrument.current_price !== null ? formatDate(instrument.freshness_at ?? instrument.last_reference_refresh) : instrument.availability}</span></div>
-              <div className="live-quote"><small>BINANCE SPOT · {snapshot?.exchange_symbol ?? 'PAIR UNRESOLVED'}</small>{snapshot?.last_price !== null && snapshot?.last_price !== undefined ? <><strong>{formatPrice(snapshot.last_price)} <span className={`tag snapshot-status snapshot-${snapshot.status}`}>{snapshot.status === 'stale' ? 'STALE CACHE' : snapshot.status.toUpperCase()}</span></strong><span className="snapshot-movement">24h {formatPercent(snapshot.price_change_percent_24h)}{snapshot.price_change_24h === null ? '' : ` · ${formatPrice(snapshot.price_change_24h)}`}</span><span className="instrument-time">{ageLabel(snapshot.freshness_seconds)} · fetched {formatDate(snapshot.fetched_at)}</span></> : <><strong className="value-muted">{snapshot?.status === 'ambiguous' ? 'Pair selection ambiguous' : snapshot?.status === 'unsupported' ? 'Spot pair unsupported' : 'Live snapshot unavailable'}</strong><span className="instrument-time">{snapshot?.reason ?? data.errors.snapshots ?? (market ? `${market.availability} candle status` : 'Awaiting snapshot')}</span></>}</div>
+              <div className="live-quote"><small>BINANCE SPOT · {snapshot?.exchange_symbol ?? (snapshot ? 'PAIR UNRESOLVED' : data.errors.snapshots ? 'SNAPSHOT UNAVAILABLE' : 'LOADING')}</small>{snapshot?.last_price !== null && snapshot?.last_price !== undefined ? <><strong>{formatPrice(snapshot.last_price)} <span className={`tag snapshot-status snapshot-${snapshot.status}`}>{snapshot.status === 'stale' ? 'STALE CACHE' : snapshot.status.toUpperCase()}</span></strong><span className="snapshot-movement">24h {formatPercent(snapshot.price_change_percent_24h)}{snapshot.price_change_24h === null ? '' : ` · ${formatPrice(snapshot.price_change_24h)}`}</span><span className="instrument-time">{ageLabel(snapshot.freshness_seconds)} · fetched {formatDate(snapshot.fetched_at)}</span></> : <><strong className="value-muted">{snapshot?.status === 'ambiguous' ? 'Pair selection ambiguous' : snapshot?.status === 'unsupported' ? 'Spot pair unsupported' : data.errors.snapshots ? 'Live snapshot unavailable' : 'Loading live snapshot…'}</strong><span className="instrument-time">{snapshot?.reason ?? data.errors.snapshots ?? (market ? `${market.availability} candle status` : 'Awaiting snapshot')}</span></>}</div>
             </div>
           </div>;
         })}</div> : <EmptyState title="Catalogue unavailable" detail="No instrument discovery data is available right now." />}
