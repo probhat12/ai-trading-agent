@@ -27,7 +27,7 @@ const page = (items: SignalRecord[] = [signal], total = items.length) => ({ item
 function history() { return render(<MemoryRouter initialEntries={['/signals']}><SignalsPage /></MemoryRouter>); }
 function detail() { return render(<MemoryRouter initialEntries={['/signals/sig-1']}><Routes><Route path="/signals/:signalId" element={<SignalDetailPage />} /></Routes></MemoryRouter>); }
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('signal history workspace', () => {
   it('requests bounded pages and advances pagination', async () => {
@@ -89,6 +89,7 @@ describe('signal detail workspace', () => {
     detail();
     expect(await screen.findByText('BTC/USDT')).toBeInTheDocument();
     expect(screen.getByText('No entry or risk plan is recorded for this WAIT signal.')).toBeInTheDocument();
+    expect(screen.getByText(/Only events returned by the API appear here/)).toBeInTheDocument();
     const titles = screen.getAllByText(/created|expired/).map((node) => node.textContent);
     expect(titles[0]).toContain('created');
     expect(titles[1]).toContain('expired');
