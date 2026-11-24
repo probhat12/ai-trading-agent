@@ -1,5 +1,7 @@
 """Instrument discovery, signal history, lifecycle and notification API."""
 from contextlib import asynccontextmanager
+import asyncio
+import os
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,6 +11,7 @@ from app.signals.models import Decision, SignalCreate, SignalStatus
 from app.signals.repository import SignalRepository
 from app.signals.service import evaluate_latest_market_data
 from app.notifications.telegram import TelegramNotifier
+from app.signals.scheduler import SignalScheduler
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -16,9 +19,21 @@ async def lifespan(app: FastAPI):
     app.state.signals = SignalRepository()
     app.state.telegram = TelegramNotifier(app.state.signals)
     await app.state.telegram.dispatch_pending()
-    yield
-    await app.state.telegram.aclose()
-    await app.state.registry.aclose()
+    app.state.scheduler = None
+    app.state.scheduler_task = None
+    if os.getenv("SIGNAL_SCHEDULER_ENABLED", "false").casefold() == "true":
+        interval = float(os.getenv("SIGNAL_SCHEDULER_INTERVAL_SECONDS", "300"))
+        lease = int(os.getenv("SIGNAL_SCHEDULER_LEASE_SECONDS", "180"))
+        app.state.scheduler = SignalScheduler(app.state.signals, app.state.telegram, interval_seconds=interval, lease_seconds=lease)
+        app.state.scheduler_task = asyncio.create_task(app.state.scheduler.start(), name="signal-scheduler")
+    try:
+        yield
+    finally:
+        if app.state.scheduler is not None:
+            await app.state.scheduler.stop()
+            await app.state.scheduler_task
+        await app.state.telegram.aclose()
+        await app.state.registry.aclose()
 
 app = FastAPI(title="AI Trading Agent Instrument API", version="1.0", lifespan=lifespan)
 

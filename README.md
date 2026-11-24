@@ -179,7 +179,9 @@ Signals are created with `POST /signals`, normally by converting Stage 3 output 
 
 Instrument discovery routes from the prior stage remain available. This service has no authentication or tenant model yet; keep it bound to loopback or behind an authenticated, tenant-aware gateway before exposing it beyond a trusted local environment. The Android UI is not included. No exchange orders are placed and no profitability is claimed.
 
-Lifecycle evaluation is explicit through the evaluation route so deployments can schedule calls at an appropriate cadence and within provider quotas. No background polling loop or automatic trading is enabled.
+Lifecycle evaluation can be triggered explicitly through the evaluation route. An optional built-in asyncio scheduler now supports automatic analysis and lifecycle processing without an additional scheduler dependency. It is disabled by default. Set `SIGNAL_SCHEDULER_ENABLED=true` to start it with the API process; it analyzes the existing four crypto and six forex watchlist instruments from completed, fresh 1h and 15m data, persists the unchanged Stage 3 result, evaluates active LONG/SHORT signals, and dispatches the existing Telegram outbox. WAIT notifications retain their existing preference behavior. Missing, stale, incomplete, gapped, or provider-failed inputs do not create a signal.
+
+Scheduler cycles default to every 300 seconds (`SIGNAL_SCHEDULER_INTERVAL_SECONDS`). A SQLite lease (`SIGNAL_SCHEDULER_LEASE_SECONDS`, default 180 seconds) elects one process when multiple API workers share the same database; the active process renews it between instruments and releases it on shutdown. Use one persistent SQLite database shared by those workers. `SIGTERM`/application shutdown stops the loop cleanly. Repeated processing of the same completed 1h/15m candle window is idempotent across cycles and restarts. Keep the interval and lease compatible with provider quotas and expected request latency. The scheduler does not evaluate historical strategy performance or run backtests.
 
 ## Stage 5: historical backtesting
 

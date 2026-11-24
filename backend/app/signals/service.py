@@ -27,15 +27,17 @@ def signal_create_from_analysis(result, *, instrument_id: str | None = None):
     return SignalCreate.model_validate(values)
 
 
-async def evaluate_latest_market_data(signal_id: str, repository: SignalRepository, *, now: datetime | None=None):
-    """Fetch the exact provider series; never fall back to another feed."""
+async def evaluate_latest_market_data(signal_id: str, repository: SignalRepository, *, now: datetime | None=None, batch_override=None):
+    """Fetch or reuse the exact provider series; never fall back to another feed."""
     signal=repository.get_signal(signal_id)
     if signal is None: return None
     current=now or datetime.now(timezone.utc)
     source=signal.data_sources.get("15m")
     batch=None; adapter=None
     try:
-        if source=="binance_spot" and signal.market_type==MarketType.CRYPTO:
+        if batch_override is not None:
+            batch=batch_override
+        elif source=="binance_spot" and signal.market_type==MarketType.CRYPTO:
             from app.data.binance import BinanceMarketData
             adapter=BinanceMarketData()
             batch=await adapter.fetch_klines(signal.symbol,"15m",limit=1000,completed_only=True,now=current)
@@ -74,3 +76,38 @@ async def evaluate_latest_market_data(signal_id: str, repository: SignalReposito
         return repository.get_signal(signal_id)
     finally:
         if adapter is not None: await adapter.aclose()
+
+
+async def evaluate_active_market_data(repository: SignalRepository, *, now: datetime | None=None):
+    """Fetch one 15m batch per active provider/symbol group and replay it safely."""
+    current=now or datetime.now(timezone.utc)
+    groups={}
+    for signal in repository.active_signals():
+        if signal.direction.value == "WAIT":
+            continue
+        key=(signal.data_sources.get("15m"),signal.market_type,signal.symbol)
+        groups.setdefault(key,[]).append(signal)
+    for (source,market_type,symbol),signals in groups.items():
+        adapter=None
+        try:
+            if source=="binance_spot" and market_type==MarketType.CRYPTO:
+                from app.data.binance import BinanceMarketData
+                adapter=BinanceMarketData()
+                batch=await adapter.fetch_klines(symbol,"15m",limit=1000,completed_only=True,now=current)
+            elif source=="twelvedata_fx" and market_type==MarketType.FOREX:
+                from app.data.twelvedata import TwelveDataForex
+                adapter=TwelveDataForex()
+                batch=await adapter.fetch_candles(symbol,"15m",outputsize=1000,completed_only=True,now=current)
+            else:
+                batch=None
+            for signal in signals:
+                if batch is None:
+                    repository.record_market_status(source=source or "unknown",symbol=symbol,market_type=market_type,timeframe="15m",availability="unavailable",reason="No matching supported data adapter for the signal's original provider.",now=current)
+                else:
+                    await evaluate_latest_market_data(signal.signal_id,repository,now=current,batch_override=batch)
+        except Exception as exc:
+            for signal in signals:
+                repository.record_market_status(source=source or "unknown",symbol=symbol,market_type=market_type,timeframe="15m",availability="unavailable",reason=type(exc).__name__,now=current)
+        finally:
+            if adapter is not None:
+                await adapter.aclose()

@@ -75,6 +75,12 @@ class SignalRepository:
               availability TEXT NOT NULL,as_of TEXT,received_at TEXT,reason TEXT,updated_at TEXT NOT NULL,
               PRIMARY KEY(source,symbol,market_type,timeframe)
             );
+            CREATE TABLE IF NOT EXISTS signal_generation_keys(
+              dedupe_key TEXT PRIMARY KEY, signal_id TEXT NOT NULL UNIQUE REFERENCES signals(signal_id)
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_leases(
+              lease_name TEXT PRIMARY KEY, owner_id TEXT NOT NULL, expires_at TEXT NOT NULL
+            );
             CREATE TRIGGER IF NOT EXISTS signals_no_update BEFORE UPDATE ON signals BEGIN SELECT RAISE(ABORT,'signal history is immutable'); END;
             CREATE TRIGGER IF NOT EXISTS signals_no_delete BEFORE DELETE ON signals BEGIN SELECT RAISE(ABORT,'signal history is immutable'); END;
             CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON signal_events BEGIN SELECT RAISE(ABORT,'signal events are append-only'); END;
@@ -87,7 +93,7 @@ class SignalRepository:
             # before the response was recorded. Never replay ambiguous sends.
             db.execute("UPDATE notification_outbox SET status='unknown',last_error='delivery outcome unknown after restart' WHERE status='sending'")
 
-    def create_signal(self, request: SignalCreate, *, now: datetime | None=None) -> SignalRecord:
+    def create_signal(self, request: SignalCreate, *, now: datetime | None=None, dedupe_key: str | None=None) -> SignalRecord:
         current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         signal_id=str(uuid.uuid4()); expires=request.expires_at or (request.generated_at+timedelta(days=7))
         sources=request.data_sources
@@ -96,13 +102,40 @@ class SignalRepository:
         values=(signal_id,instrument_id,request.symbol,request.market_type.value,request.direction.value,request.strategy_name,_dt(request.generated_at),_dt(current),_dt(expires),provider,_json(sources),request.timeframe,_json(request.data_as_of),_json(request.data_age_seconds),_json(request.indicators),_json(request.reasons),_json(request.invalidation_conditions),request.entry_low,request.entry_high,request.stop_loss,request.target1,request.target2,request.risk_per_unit,request.reward_risk,request.target2_reward_risk)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if dedupe_key is not None:
+                existing=db.execute("SELECT signal_id FROM signal_generation_keys WHERE dedupe_key=?",(dedupe_key,)).fetchone()
+                if existing:
+                    db.execute("COMMIT")
+                    return self.get_signal(existing["signal_id"])
             db.execute(f"INSERT INTO signals({SIGNAL_COLUMNS}) VALUES({','.join('?' for _ in values)})",values)
+            if dedupe_key is not None:
+                db.execute("INSERT INTO signal_generation_keys VALUES(?,?)",(dedupe_key,signal_id))
             db.execute("INSERT INTO signal_lifecycle VALUES(?,?,?)",(signal_id,SignalStatus.ACTIVE.value,_dt(current)))
             event_id=str(uuid.uuid4())
             db.execute("INSERT INTO signal_events VALUES(?,?,?,?,?,?,?)",(event_id,signal_id,"created",_dt(current),None,"created",_json({"direction":request.direction.value})))
             self._enqueue(db,signal_id,event_id,"created",{},current)
             db.execute("COMMIT")
         return self.get_signal(signal_id)
+
+    def active_signals(self):
+        with self._db() as db:
+            rows=db.execute("SELECT s.* FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE l.status='active' ORDER BY s.created_at").fetchall()
+            return [self._record(db,row) for row in rows]
+
+    def acquire_scheduler_lease(self, owner_id: str, *, now: datetime | None=None, lease_seconds: int=180) -> bool:
+        current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        expires=current+timedelta(seconds=lease_seconds)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT owner_id,expires_at FROM scheduler_leases WHERE lease_name='signal-scheduler'").fetchone()
+            if row and row["owner_id"]!=owner_id and _parse_dt(row["expires_at"])>current:
+                db.execute("COMMIT"); return False
+            db.execute("INSERT INTO scheduler_leases VALUES('signal-scheduler',?,?) ON CONFLICT(lease_name) DO UPDATE SET owner_id=excluded.owner_id,expires_at=excluded.expires_at",(owner_id,_dt(expires)))
+            db.execute("COMMIT"); return True
+
+    def release_scheduler_lease(self, owner_id: str):
+        with self._db() as db:
+            db.execute("DELETE FROM scheduler_leases WHERE lease_name='signal-scheduler' AND owner_id=?",(owner_id,))
 
     def _record(self, db, row):
         status=db.execute("SELECT status,updated_at FROM signal_lifecycle WHERE signal_id=?",(row["signal_id"],)).fetchone()
