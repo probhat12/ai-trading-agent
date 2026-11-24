@@ -3,6 +3,7 @@ import { DashboardPage } from '../pages/DashboardPage';
 import { PlaceholderPage } from '../pages/PlaceholderPage';
 import { SignalsPage } from '../pages/SignalsPage';
 import { SignalDetailPage } from '../pages/SignalDetailPage';
+import { AnalyticsPage } from '../pages/AnalyticsPage';
 import { navigation } from './navigation';
 
 function Glyph({ name }: { name: string }) {
@@ -56,7 +57,7 @@ export function App() {
         <Route path="/signals" element={<SignalsPage />} />
         <Route path="/signals/:signalId" element={<SignalDetailPage />} />
         <Route path="/news" element={<PlaceholderPage title="News intelligence" eyebrow="MARKET CONTEXT" description="News event browsing is planned for Stage 7C. Provider status is available on the dashboard." />} />
-        <Route path="/analytics" element={<PlaceholderPage title="Analytics" eyebrow="PERFORMANCE OVERVIEW" description="Historical signal analytics and charts are planned for Stage 7C." />} />
+        <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <footer className="page-footer"><span>Signals are informational analysis, not trading instructions.</span><span>Market prices may be indicative or delayed.</span></footer>

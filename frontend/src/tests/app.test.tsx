@@ -33,7 +33,7 @@ describe('dashboard foundation routes and states', () => {
     fireEvent.click(screen.getAllByRole('link', { name: 'News' })[0]!);
     expect(await screen.findByRole('heading', { name: 'News intelligence' })).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('link', { name: 'Analytics' })[0]!);
-    expect(await screen.findByRole('heading', { name: 'Analytics' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Signal analytics' })).toBeInTheDocument();
   });
 
   it('shows loading and then an empty signal state', async () => {
