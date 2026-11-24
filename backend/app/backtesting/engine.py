@@ -12,6 +12,9 @@ import json
 from hashlib import sha256
 from app.models.market import CandleBatch, MarketType, OHLCVCandle, timeframe_delta
 from app.strategies.engine import AnalysisResult, DecisionDirection, StrategyConfig, analyze_market
+from app.strategies.context import ContextFeed
+from app.strategies.versions import StrategyVersion
+from app.strategies.validation import validate_shared_inputs, validation_wait_result
 
 
 class BacktestStatus(StrEnum):
@@ -396,7 +399,7 @@ def _compress_insufficient(rows):
         else: groups.append({"start":row["time"],"end":row["time"],"reason":row["reason"],"timeframe":row["timeframe"],"required_bars":row["required_bars"],"first_available_bars":row["available_bars"],"last_available_bars":row["available_bars"],"decisions":1})
     return groups
 
-def _analyze_at(dataset,config,at,history=None,indicator_cache=None):
+def _analyze_at(dataset,config,at,history=None,indicator_cache=None,strategy_version=None,context_feed=None):
     if history is None:
         h1=_window_batch(dataset.hourly,dataset.hourly.candles,at,config.history_bars)
         m15=_window_batch(dataset.fifteen_minute,dataset.fifteen_minute.candles,at,config.history_bars)
@@ -405,12 +408,24 @@ def _analyze_at(dataset,config,at,history=None,indicator_cache=None):
         h1=history.window("1h",at,config.history_bars)
         m15=history.window("15m",at,config.history_bars)
         five=history.window("5m",at,config.history_bars) if config.strategy.use_5m_entry_refinement else None
-    return analyze_market(hourly=h1,fifteen_minute=m15,five_minute=five,config=config.strategy,now=at,indicator_cache=indicator_cache)
+    if strategy_version is None:
+        return analyze_market(hourly=h1,fifteen_minute=m15,five_minute=five,config=config.strategy,now=at,indicator_cache=indicator_cache)
+    problem=validate_shared_inputs(symbol=dataset.symbol,market_type=dataset.market_type,
+                                   hourly=h1,fifteen_minute=m15,five_minute=five,
+                                   config=config.strategy,now=at)
+    context=() if context_feed is None else context_feed.at(at,dataset.symbol)
+    if problem:
+        return validation_wait_result(symbol=dataset.symbol,market_type=dataset.market_type,
+                                      now=at,reason=problem,
+                                      batches={"1h":h1,"15m":m15,"5m":five},
+                                      strategy_name=strategy_version.key)
+    return strategy_version.analyze(hourly=h1,fifteen_minute=m15,five_minute=five,config=config.strategy,now=at,indicator_cache=indicator_cache,external_context=context)
 
 def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,end:datetime,
                  _history:_BacktestHistory|None=None,_analysis_cache:dict|None=None,
                  _indicator_cache:dict|None=None,_progress:Callable[[str,int,int],None]|None=None,
-                 _phase:str="run")->RunResult:
+                 _phase:str="run",strategy_version:StrategyVersion|None=None,
+                 context_feed:ContextFeed|None=None)->RunResult:
     dataset.validate();start=_aware(start,"start");end=_aware(end,"end")
     if start>=end: raise ValueError("start must be before end")
     history=_history or _BacktestHistory(dataset)
@@ -461,7 +476,7 @@ def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,
         if _analysis_cache is not None and at in _analysis_cache:
             result=_analysis_cache[at]
         else:
-            result=_analyze_at(dataset,config,at,history,_indicator_cache)
+            result=_analyze_at(dataset,config,at,history,_indicator_cache,strategy_version,context_feed)
             if _analysis_cache is not None: _analysis_cache[at]=result
         signal_id=f"{dataset.symbol}:{at.isoformat()}:{result.direction.value}"
         timeframes=tuple(result.data_as_of.keys())
@@ -493,7 +508,8 @@ def run_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,
     return RunResult(start,end,signals,trades,metrics,_compress_insufficient(insufficient),_gap_report(dataset,start,end))
 
 def evaluate_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:datetime,end:datetime,
-                      progress:Callable[[str,int,int],None]|None=None,cache_analysis:bool=True)->BacktestReport:
+                      progress:Callable[[str,int,int],None]|None=None,cache_analysis:bool=True,
+                      strategy_version:StrategyVersion|None=None,context_feed:ContextFeed|None=None)->BacktestReport:
     dataset.validate();start=_aware(start,"start");end=_aware(end,"end")
     if start>=end: raise ValueError("start must be before end")
     history=_BacktestHistory(dataset)
@@ -502,7 +518,8 @@ def evaluate_backtest(dataset:BacktestDataset,config:BacktestConfig,*,start:date
     def execute(phase,phase_start,phase_end):
         return run_backtest(dataset,config,start=phase_start,end=phase_end,_history=history,
                             _analysis_cache=analysis_cache,_indicator_cache=indicator_cache,
-                            _progress=progress,_phase=phase)
+                            _progress=progress,_phase=phase,strategy_version=strategy_version,
+                            context_feed=context_feed)
     overall=execute("overall",start,end)
     split=start+(end-start)*config.in_sample_fraction
     in_sample=execute("in-sample",start,split)
