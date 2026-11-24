@@ -28,6 +28,9 @@ htmlcov/
 *.sqlite3
 *.log
 
+# Node / frontend
+node_modules/
+
 # Flutter / Dart
 .dart_tool/
 .packages

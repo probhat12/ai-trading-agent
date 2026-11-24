@@ -10,7 +10,8 @@ A market analysis and notification application for cryptocurrency and forex. It 
 - Dynamic instrument registry — backend discovery API implemented.
 - Stage 4 — signal persistence, lifecycle, API and optional Telegram notifications: implemented.
 - Stage 5 — historical backtesting and strategy performance evaluation: implemented; Android UI is not included.
-- Stage 6 — GDELT-only news intelligence backend MVP: implemented; dashboard integration is not included.
+- Stage 6 — GDELT-only news intelligence backend MVP: implemented.
+- Stage 7A — responsive read-only web dashboard foundation: implemented; detailed signal/news/analytics workflows remain staged.
 
 ## Market-data providers
 
@@ -209,6 +210,27 @@ Read-only endpoints:
 - `GET /news/status` — enabled/availability state, last attempt/success, cached item count, result age, safe error type, and any provider retry time. A failed fetch leaves stored news intact and marks the provider degraded when cached data exists.
 
 Run locally from `backend/` with `uvicorn app.main:app`. There is no news refresh API, dashboard, signal integration, or news Telegram alert in this MVP. The GDELT feed is an imperfect discovery source; headlines and deterministic rules can be stale, incomplete, ambiguous, or wrong, so analysts should open the cited publisher report before acting.
+
+## Stage 7A: Web dashboard foundation
+
+The browser dashboard lives in `frontend/` and uses React, TypeScript, and Vite. It provides responsive routes at `/`, `/signals`, `/news`, and `/analytics`; the latter three are clearly marked foundation placeholders. The dashboard currently reads instrument discovery, latest stored signals, market availability, and news provider status. Discovery prices are labeled indicative and are not presented as live market quotes.
+
+Run the backend and frontend locally in separate terminals:
+
+```sh
+cd backend
+uvicorn app.main:app --host 127.0.0.1
+```
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Vite binds to loopback and proxies `/api` to the local FastAPI service on port 8000. To change the API base, set `VITE_API_BASE_URL` to a public API origin/path; it is a build-time public URL and must never contain provider keys or secrets. Production hosting must use a same-origin reverse proxy or an explicitly configured API origin. The backend has no authentication, so keep it on a trusted local network and do not expose it publicly. The dashboard uses only GET requests and does not manage signals, lifecycle, notifications, or trading.
+
+Frontend verification from `frontend/`: `npm test`, `npm run typecheck`, and `npm run build`.
 
 ## Stage 5: historical backtesting
 

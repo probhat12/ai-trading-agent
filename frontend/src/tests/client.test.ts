@@ -1,0 +1,60 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, api, buildApiUrl } from '../api/client';
+
+const signal = {
+  signal_id: 'signal-1', instrument_id: 'coingecko:bitcoin', symbol: 'BTC/USDT', market_type: 'crypto',
+  direction: 'WAIT', strategy_name: 'baseline', generated_at: '2026-11-24T00:00:00Z',
+  created_at: '2026-11-24T00:00:00Z', expires_at: '2026-12-01T00:00:00Z', status: 'active',
+  status_updated_at: '2026-11-24T00:00:00Z', provider: 'binance_spot', data_sources: {}, data_as_of: {},
+  data_age_seconds: {}, indicators: {}, reasons: ['insufficient data'], invalidation_conditions: [],
+  timeframe: '1h,15m', entry_low: null, entry_high: null, stop_loss: null, target1: null, target2: null,
+  risk_per_unit: null, reward_risk: null, target2_reward_risk: null,
+};
+
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+describe('read-only API client', () => {
+  it('constructs same-origin URLs and encodes query parameters', () => {
+    const url = new URL(buildApiUrl('/signals/latest', { limit: 5, optional: undefined }));
+    expect(url.pathname).toBe('/api/signals/latest');
+    expect(url.searchParams.get('limit')).toBe('5');
+    expect(url.searchParams.has('optional')).toBe(false);
+  });
+
+  it('uses GET and parses a valid paginated signal response', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ items: [signal], limit: 5, offset: 0, total: 1 }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await api.latestSignals(5);
+    expect(result.items[0]?.direction).toBe('WAIT');
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET' });
+  });
+
+  it('reports malformed responses consistently', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{broken', { status: 200 })));
+    await expect(api.instruments()).rejects.toMatchObject({ kind: 'invalid_response' });
+  });
+
+  it('aborts slow requests at the configured timeout', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
+      options.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    })));
+    const pending = api.newsStatus();
+    const assertion = expect(pending).rejects.toMatchObject({ kind: 'timeout' });
+    await vi.advanceTimersByTimeAsync(8_001);
+    await assertion;
+    vi.useRealTimers();
+  });
+
+  it('reports HTTP and network failures with safe error kinds', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 503 })));
+    await expect(api.newsStatus()).rejects.toMatchObject({ kind: 'http', status: 503 });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('network details')));
+    await expect(api.marketStatus()).rejects.toMatchObject({ kind: 'offline' });
+  });
+
+  it('keeps a stable public error shape', () => {
+    const error = new ApiError('unavailable', 'offline');
+    expect(error).toMatchObject({ name: 'ApiError', kind: 'offline', message: 'unavailable' });
+  });
+});
