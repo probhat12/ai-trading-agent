@@ -186,8 +186,22 @@ class MarketSnapshotService:
                 resolved[instrument_id] = (None, "unsupported", "Only canonical CoinGecko crypto instrument IDs are supported.")
                 continue
             coin_id = instrument_id.removeprefix("coingecko:")
+            selected_pair = None
+            if "|" in coin_id:
+                coin_id, pair_key = coin_id.split("|", 1)
+                if not coin_id or not pair_key or not all(part.isalnum() for part in pair_key.split("-")) or pair_key.count("-") != 1:
+                    resolved[instrument_id] = (None, "unsupported", "The selected Binance Spot pair identifier is invalid.")
+                    continue
+                selected_pair = pair_key.replace("-", "/").upper()
             try:
-                instrument = await self.registry.resolve_crypto(coin_id, now=current)
+                if selected_pair:
+                    listings = await self.registry.crypto_listings(coin_id, now=current)
+                    instrument = next((item for item in listings if item.provider_symbol == selected_pair), None)
+                    if instrument is None:
+                        resolved[instrument_id] = (None, "unsupported", "This exact Binance Spot pair is no longer verified as tradable.")
+                        continue
+                else:
+                    instrument = await self.registry.resolve_crypto(coin_id, now=current)
             except Exception:
                 resolved[instrument_id] = (None, "unavailable", "Verified Binance Spot pair resolution is unavailable.")
                 continue

@@ -70,21 +70,13 @@ class InstrumentRegistry:
         data = await self._get(key, CG_SEARCH, params={"query":q}, ttl=timedelta(minutes=15), headers=self._cg_headers(), now=now)
         coins = data.get("coins", []) if isinstance(data, dict) else []
         # Search results retain duplicate symbols and are keyed by CoinGecko id.
-        # Enrich search results with market fields when the markets endpoint has them.
-        market_by_id = {}
-        ids = [str(c["id"]) for c in coins if c.get("id")]
-        if ids:
-            try:
-                market_rows = await self._get("cg:search-markets:" + q.casefold(), CG_MARKETS, params={"vs_currency":"usd", "ids":",".join(ids), "order":"market_cap_desc", "per_page":min(250,len(ids)), "page":1, "sparkline":"false"}, ttl=timedelta(minutes=15), headers=self._cg_headers(), now=now)
-                market_by_id = {item.id: item for item in (CoinMarket.model_validate(row) for row in market_rows)}
-            except Exception:
-                pass  # Search itself remains useful when market enrichment is unavailable.
+        # Search is discovery only. Avoid a second optional markets request here:
+        # enrichment could add multiple provider timeouts to a successful search.
         refreshed = now or datetime.now(timezone.utc)
         results=[]
         for c in coins:
             if not c.get("id"): continue
-            market=market_by_id.get(str(c["id"]))
-            results.append(Instrument(instrument_id=f"coingecko:{c['id']}", asset_class=AssetClass.CRYPTO, name=c.get("name", ""), symbol=c.get("symbol", "").upper(), rank=(market.market_cap_rank if market else c.get("market_cap_rank")), market_cap=market.market_cap if market else None, current_price=market.current_price if market else None, volume_24h=market.total_volume if market else None, change_24h_percent=market.price_change_percentage_24h if market else None, image_url=market.image if market else c.get("large"), provider="coingecko", availability=Availability.DISCOVERABLE, availability_reason="CoinGecko search result; exchange support has not yet been verified.", data_status="indicative" if market and market.current_price is not None else "unavailable", last_reference_refresh=refreshed, freshness_at=refreshed if market else None))
+            results.append(Instrument(instrument_id=f"coingecko:{c['id']}", asset_class=AssetClass.CRYPTO, name=c.get("name", ""), symbol=c.get("symbol", "").upper(), rank=c.get("market_cap_rank"), image_url=c.get("large"), provider="coingecko", availability=Availability.DISCOVERABLE, availability_reason="CoinGecko search result; exchange support has not yet been verified.", data_status="unavailable", last_reference_refresh=refreshed))
         return results
 
     async def resolve_crypto(self, coin_id: str, *, now=None) -> Instrument:

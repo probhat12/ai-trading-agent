@@ -95,15 +95,19 @@ describe('read-only API client', () => {
     await expect(api.instruments()).rejects.toMatchObject({ kind: 'invalid_response' });
   });
 
-  it('aborts slow requests at the configured timeout', async () => {
+  it('uses the standard timeout for status calls and a retry-aware timeout for instrument search', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
       options.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
     })));
-    const pending = api.newsStatus();
-    const assertion = expect(pending).rejects.toMatchObject({ kind: 'timeout' });
+    const statusPending = api.newsStatus();
+    const statusAssertion = expect(statusPending).rejects.toMatchObject({ kind: 'timeout' });
     await vi.advanceTimersByTimeAsync(8_001);
-    await assertion;
+    await statusAssertion;
+    const searchPending = api.cryptoSearch('bitcoin');
+    const searchAssertion = expect(searchPending).rejects.toMatchObject({ kind: 'timeout' });
+    await vi.advanceTimersByTimeAsync(35_001);
+    await searchAssertion;
     vi.useRealTimers();
   });
 

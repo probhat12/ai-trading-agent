@@ -4,7 +4,7 @@ export const WATCHLIST_LIMIT = 20;
 const STORAGE_KEY = 'signal-desk.instrument-watchlist.v1';
 
 function isCanonicalInstrumentId(value: unknown): value is string {
-  return typeof value === 'string' && /^coingecko:[^:/,\s]+$/.test(value);
+  return typeof value === 'string' && /^coingecko:[^:/,|\s]+\|[A-Z0-9]+-[A-Z0-9]+$/.test(value);
 }
 
 function restore(): { ids: string[]; notice: string | null } {
@@ -22,7 +22,7 @@ function restore(): { ids: string[]; notice: string | null } {
     const hadInvalidValues = parsed.length !== ids.length || parsed.some((id) => !isCanonicalInstrumentId(id));
     return {
       ids,
-      notice: hadInvalidValues ? 'Invalid or duplicate saved entries were removed from this browser watchlist.' : null,
+      notice: hadInvalidValues ? 'Invalid, duplicate, or non pair-specific saved entries were removed from this browser watchlist.' : null,
     };
   } catch {
     return { ids: [], notice: 'Saved watchlist data was malformed and has been reset.' };

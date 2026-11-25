@@ -4,14 +4,17 @@ import type { Instrument } from '../api/contracts';
 
 type Verification = {
   status: 'checking' | 'supported' | 'ambiguous' | 'unsupported' | 'error';
+  selectedPair?: string;
   instrument?: Instrument;
   listings?: Instrument[];
   message?: string;
 };
 
 function coinId(instrumentId: string) {
-  return instrumentId.startsWith('coingecko:') ? instrumentId.slice('coingecko:'.length) : '';
+  return instrumentId.startsWith('coingecko:') ? instrumentId.slice('coingecko:'.length).split('|')[0] : '';
 }
+
+function pairId(id: string, pair: string) { return `${id}|${pair.replace('/', '-')}`; }
 
 function verifiedSpot(instrument: Instrument) {
   return instrument.instrument_id.startsWith('coingecko:') && instrument.availability === 'supported' &&
@@ -77,7 +80,7 @@ export function InstrumentSearch({
       const resolution = await api.cryptoResolution(idPart);
       if (requestVersion !== version.current) return;
       if (resolution.instrument_id === id && verifiedSpot(resolution)) {
-        setVerification((current) => ({ ...current, [id]: { status: 'supported', instrument: resolution } }));
+        setVerification((current) => ({ ...current, [id]: { status: 'supported', instrument: resolution, selectedPair: resolution.provider_symbol ?? undefined } }));
         return;
       }
       if (resolution.availability === 'discoverable') {
@@ -119,7 +122,8 @@ export function InstrumentSearch({
     {!!results?.length && <ul className="instrument-search-results">
       {results.map((instrument) => {
         const checked = verification[instrument.instrument_id];
-        const alreadyWatched = watchedIds.includes(instrument.instrument_id);
+        const verifiedPairId = checked?.status === 'supported' ? pairId(instrument.instrument_id, checked.selectedPair ?? checked.instrument?.provider_symbol ?? '') : null;
+        const alreadyWatched = verifiedPairId ? watchedIds.includes(verifiedPairId) : false;
         const statusText = checked?.status === 'supported' ? `Binance Spot supported · ${checked.instrument?.provider_symbol}`
           : checked?.status === 'ambiguous' ? 'Ambiguous Binance Spot listings'
             : checked?.status === 'unsupported' ? 'Binance Spot unsupported'
@@ -132,12 +136,10 @@ export function InstrumentSearch({
             <code>{instrument.instrument_id}</code>
             <span className={`instrument-availability availability-${checked?.status ?? 'discoverable'}`}>{statusText}</span>
             {checked?.message && <small>{checked.message}</small>}
-            {checked?.status === 'ambiguous' && <small>{checked.listings?.length
-              ? `Verified listings: ${checked.listings.map((listing) => listing.provider_symbol ?? listing.symbol).join(', ')}. Pair-specific live quotes are not supported for this ambiguous ID.`
-              : 'Listings could not be loaded; no quote will be shown.'}</small>}
+            {checked?.status === 'ambiguous' && <><small>{checked.listings?.length ? 'Choose an exact pair verified by Binance Spot:' : 'Listings could not be loaded; no pair can be added.'}</small>{checked.listings?.map((listing) => { const pair = listing.provider_symbol ?? ''; const selectedId = pairId(instrument.instrument_id, pair); const pairWatched = watchedIds.includes(selectedId); return <button key={pair} className="button button-subtle pair-choice" disabled={pairWatched || !pair} onClick={() => add(selectedId)}>{pair} · {pairWatched ? 'On watchlist' : 'Verify and add pair'}</button>; })}</>}
           </div>
           {checked?.status === 'supported'
-            ? <button className="button" disabled={alreadyWatched} onClick={() => add(instrument.instrument_id)}>{alreadyWatched ? 'On watchlist' : 'Add to watchlist'}</button>
+            ? <button className="button" disabled={alreadyWatched} onClick={() => add(pairId(instrument.instrument_id, checked.selectedPair ?? checked.instrument?.provider_symbol ?? ''))}>{alreadyWatched ? 'On watchlist' : `Add ${checked.selectedPair} to watchlist`}</button>
             : <button className="button" disabled={checked?.status === 'checking'} onClick={() => void verify(instrument)}>{checked?.status === 'error' ? 'Retry verification' : checked?.status === 'ambiguous' || checked?.status === 'unsupported' ? 'Check again' : 'Verify Binance Spot'}</button>}
         </li>;
       })}

@@ -115,12 +115,22 @@ def test_metals_remain_visible_without_credentials_but_unavailable():
     asyncio.run(run())
 
 
-def test_search_enriches_coin_cap_and_price_when_available():
+def test_search_returns_discovery_data_without_blocking_market_enrichment():
     async def run():
         registry=InstrumentRegistry(http_client=StubJSON({
             "search":{"coins":[{"id":"outside-top","name":"Outside","symbol":"out","market_cap_rank":150}]},
             "coins/markets":[{"id":"outside-top","symbol":"out","name":"Outside","market_cap_rank":150,"market_cap":987,"current_price":2.5}],
         }))
         result=await registry.crypto_search("outside",now=NOW)
-        assert result[0].rank==150 and result[0].market_cap==987 and result[0].current_price==2.5
+        assert result[0].rank == 150 and result[0].market_cap is None and result[0].current_price is None
+    asyncio.run(run())
+
+
+def test_search_does_not_wait_for_optional_market_enrichment():
+    async def run():
+        client = StubJSON({"search": {"coins": [{"id": "bitcoin", "name": "Bitcoin", "symbol": "btc"}]}})
+        results = await InstrumentRegistry(http_client=client).crypto_search("btc", now=NOW)
+        assert len(results) == 1
+        assert results[0].current_price is None and results[0].data_status == "unavailable"
+        assert [call[0] for call in client.calls] == ["https://api.coingecko.com/api/v3/search"]
     asyncio.run(run())

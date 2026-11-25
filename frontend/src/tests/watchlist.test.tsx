@@ -25,33 +25,33 @@ afterEach(() => {
 
 describe('browser-local instrument watchlist', () => {
   it('restores canonical IDs, adds once, removes entries, and persists IDs only', async () => {
-    window.localStorage.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify(['coingecko:bitcoin']));
+    window.localStorage.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify(['coingecko:bitcoin|BTC-USDT']));
     const { result } = renderHook(() => useInstrumentWatchlist());
-    expect(result.current.ids).toEqual(['coingecko:bitcoin']);
+    expect(result.current.ids).toEqual(['coingecko:bitcoin|BTC-USDT']);
     act(() => {
-      expect(result.current.add('coingecko:ethereum')).toBe(true);
-      expect(result.current.add('coingecko:ethereum')).toBe(false);
+      expect(result.current.add('coingecko:ethereum|ETH-USDT')).toBe(true);
+      expect(result.current.add('coingecko:ethereum|ETH-USDT')).toBe(false);
     });
     await waitFor(() => expect(window.localStorage.getItem('signal-desk.instrument-watchlist.v1'))
-      .toBe(JSON.stringify(['coingecko:bitcoin', 'coingecko:ethereum'])));
-    act(() => result.current.remove('coingecko:bitcoin'));
-    expect(result.current.ids).toEqual(['coingecko:ethereum']);
+      .toBe(JSON.stringify(['coingecko:bitcoin|BTC-USDT', 'coingecko:ethereum|ETH-USDT'])));
+    act(() => result.current.remove('coingecko:bitcoin|BTC-USDT'));
+    expect(result.current.ids).toEqual(['coingecko:ethereum|ETH-USDT']);
     await waitFor(() => expect(window.localStorage.getItem('signal-desk.instrument-watchlist.v1'))
-      .toBe(JSON.stringify(['coingecko:ethereum'])));
+      .toBe(JSON.stringify(['coingecko:ethereum|ETH-USDT'])));
   });
 
   it('removes malformed and duplicate saved values and enforces the 20 instrument limit', async () => {
     window.localStorage.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify([
-      'coingecko:bitcoin', 'coingecko:bitcoin', 'forex:EUR-USD', null,
+      'coingecko:bitcoin|BTC-USDT', 'coingecko:bitcoin|BTC-USDT', 'forex:EUR-USD', null,
     ]));
     const { result } = renderHook(() => useInstrumentWatchlist());
-    expect(result.current.ids).toEqual(['coingecko:bitcoin']);
-    expect(result.current.notice).toMatch(/Invalid or duplicate saved entries/);
+    expect(result.current.ids).toEqual(['coingecko:bitcoin|BTC-USDT']);
+    expect(result.current.notice).toMatch(/Invalid, duplicate, or non pair-specific saved entries/);
     act(() => {
-      for (let index = 0; index < WATCHLIST_LIMIT - 1; index += 1) result.current.add(`coingecko:coin-${index}`);
+      for (let index = 0; index < WATCHLIST_LIMIT - 1; index += 1) result.current.add(`coingecko:coin-${index}|COIN-USDT`);
     });
     expect(result.current.ids).toHaveLength(WATCHLIST_LIMIT);
-    act(() => expect(result.current.add('coingecko:coin-over-limit')).toBe(false));
+    act(() => expect(result.current.add('coingecko:coin-over-limit|COIN-USDT')).toBe(false));
     expect(result.current.ids).toHaveLength(WATCHLIST_LIMIT);
     expect(result.current.notice).toContain('limited to 20');
   });
@@ -67,8 +67,8 @@ describe('browser-local instrument watchlist', () => {
     Object.defineProperty(window, 'localStorage', { configurable: true, get: () => { throw new DOMException('blocked', 'SecurityError'); } });
     const unavailable = renderHook(() => useInstrumentWatchlist());
     expect(unavailable.result.current.notice).toMatch(/storage is unavailable/);
-    act(() => expect(unavailable.result.current.add('coingecko:bitcoin')).toBe(true));
-    expect(unavailable.result.current.ids).toEqual(['coingecko:bitcoin']);
+    act(() => expect(unavailable.result.current.add('coingecko:bitcoin|BTC-USDT')).toBe(true));
+    expect(unavailable.result.current.ids).toEqual(['coingecko:bitcoin|BTC-USDT']);
     expect(unavailable.result.current.notice).toMatch(/session only/);
   });
 });

@@ -83,22 +83,19 @@ function DashboardSkeleton() {
 }
 
 async function resolveWatchlistId(instrumentId: string, signal: AbortSignal): Promise<WatchlistResolution> {
-  const coinId = instrumentId.startsWith('coingecko:') ? instrumentId.slice('coingecko:'.length) : '';
-  if (!coinId) return { status: 'unsupported', message: 'Only canonical CoinGecko crypto IDs can be watched.' };
+  const rawId = instrumentId.startsWith('coingecko:') ? instrumentId.slice('coingecko:'.length) : '';
+  const [coinId, pairKey] = rawId.split('|');
+  if (!coinId) return { status: 'unsupported', message: 'Only canonical CoinGecko IDs with an exact pair can be watched.' };
   try {
-    const instrument = await api.cryptoResolution(coinId, { signal });
-    const uniquelySupported = instrument.instrument_id === instrumentId && instrument.availability === 'supported' &&
-      instrument.provider === 'binance_spot' && instrument.market_data_available && Boolean(instrument.provider_symbol);
-    if (uniquelySupported) return { status: 'supported', instrument };
-    if (instrument.availability === 'discoverable') {
-      try {
-        const listings = await api.cryptoListings(coinId, { signal });
-        return { status: 'ambiguous', instrument, listings, message: 'More than one verified Binance Spot listing exists; this canonical ID cannot select a pair for live quotes.' };
-      } catch (error) {
-        return { status: 'ambiguous', instrument, message: error instanceof Error ? error.message : 'Binance listings could not be loaded.' };
-      }
+    if (pairKey) {
+      const listings = await api.cryptoListings(coinId, { signal });
+      const selected = listings.find((item) => item.provider_symbol === pairKey.replace('-', '/'));
+      return selected
+        ? { status: 'supported', instrument: { ...selected, instrument_id: instrumentId }, listings }
+        : { status: 'unsupported', listings, message: `The saved pair ${pairKey.replace('-', '/')} is no longer verified as a Binance Spot listing.` };
     }
-    return { status: 'unsupported', instrument, message: instrument.availability_reason ?? 'No unique verified Binance Spot listing is available.' };
+    const instrument = await api.cryptoResolution(coinId, { signal });
+    return { status: 'unsupported', instrument, message: 'A saved item must include an exact verified Binance pair.' };
   } catch (error) {
     if (signal.aborted) return { status: 'error', message: 'Resolution request was superseded.' };
     return { status: 'error', message: error instanceof Error ? error.message : 'Binance Spot support could not be resolved.' };

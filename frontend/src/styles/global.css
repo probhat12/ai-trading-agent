@@ -416,3 +416,4 @@ h1, h2, p { margin-top: 0; }
   .detail-hero { flex-wrap: wrap; }
   .detail-hero-tags { width: 100%; justify-content: flex-start; padding-left: 53px; }
 }
+.pair-choice { min-height: 40px; justify-self: start; margin-top: 3px; color: #b8c6d4; }

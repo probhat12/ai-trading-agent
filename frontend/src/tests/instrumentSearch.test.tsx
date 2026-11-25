@@ -58,8 +58,8 @@ describe('instrument search and Binance verification', () => {
     expect(screen.getByText(/Discoverable · not yet verified/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Verify Binance Spot' }));
     expect(await screen.findByText('Binance Spot supported · BTC/USDT')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Add to watchlist' }));
-    expect(onAdd).toHaveBeenCalledWith('coingecko:bitcoin');
+    fireEvent.click(screen.getByRole('button', { name: 'Add BTC/USDT to watchlist' }));
+    expect(onAdd).toHaveBeenCalledWith('coingecko:bitcoin|BTC-USDT');
     expect(mocked.cryptoResolution).toHaveBeenCalledWith('bitcoin');
   });
 
@@ -73,9 +73,9 @@ describe('instrument search and Binance verification', () => {
     await screen.findByText('Bitcoin');
     fireEvent.click(screen.getByRole('button', { name: 'Verify Binance Spot' }));
     expect(await screen.findByText('Ambiguous Binance Spot listings')).toBeInTheDocument();
-    expect(screen.getByText(/BTC\/USDT, BTC\/USDC/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Add to watchlist' })).not.toBeInTheDocument();
-    expect(onAdd).not.toHaveBeenCalled();
+    expect(screen.getByText('Choose an exact pair verified by Binance Spot:')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'BTC/USDC · Verify and add pair' }));
+    expect(onAdd).toHaveBeenCalledWith('coingecko:bitcoin|BTC-USDC');
     expect(mocked.cryptoListings).toHaveBeenCalledWith('bitcoin');
   });
 

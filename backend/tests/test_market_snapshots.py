@@ -122,6 +122,26 @@ def test_canonical_resolution_distinguishes_unique_unsupported_and_ambiguous(tmp
     assert len(duplicate) == 1 and duplicate[0].instrument_id == "coingecko:bitcoin"
 
 
+
+def test_exact_selected_pair_is_rechecked_against_verified_listings(tmp_path):
+    now = datetime.now(timezone.utc)
+    class PairRegistry(StubRegistry):
+        async def crypto_listings(self, coin_id, *, now=None):
+            return [resolved("DOGE/USDT"), resolved("DOGE/USDC")]
+    registry = PairRegistry(resolved(state=Availability.DISCOVERABLE))
+    service = MarketSnapshotService(registry, MarketSnapshotRepository(tmp_path / "pair.sqlite"), StubProvider())
+    selected = asyncio.run(service.get_snapshots(["coingecko:dogecoin|DOGE-USDC"], now=now))[0]
+    assert selected.status == "fresh" and selected.exchange_symbol == "DOGEUSDC"
+    malformed = asyncio.run(service.get_snapshots(["coingecko:dogecoin|"], now=now))[0]
+    assert malformed.status == "unsupported" and malformed.last_price is None
+    assert registry.calls == []
+
+    removed = PairRegistry(resolved(state=Availability.DISCOVERABLE))
+    removed.crypto_listings = lambda coin_id, *, now=None: asyncio.sleep(0, result=[resolved("DOGE/USDT")])
+    unavailable = asyncio.run(MarketSnapshotService(removed, MarketSnapshotRepository(tmp_path / "removed.sqlite"), StubProvider())
+                              .get_snapshots(["coingecko:dogecoin|DOGE-USDC"], now=now))[0]
+    assert unavailable.status == "unsupported" and unavailable.last_price is None
+
 def test_cache_freshness_expiration_and_stale_fallback(tmp_path):
     now = datetime.now(timezone.utc)
     repository = MarketSnapshotRepository(tmp_path / "cache.sqlite")

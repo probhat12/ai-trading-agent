@@ -140,32 +140,33 @@ describe('dashboard foundation routes and states', () => {
     const unsupported = { ...dogecoin, availability: 'unsupported', availability_reason: 'No verified listing.' } as Instrument;
     const alternateListing = { ...supported, symbol: 'BTC', provider_symbol: 'BTC/USDC', quote: 'USDC' } as Instrument;
     localStore.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify([
-      'coingecko:bitcoin', 'coingecko:ethereum', 'coingecko:dogecoin',
+      'coingecko:bitcoin|BTC-USDT', 'coingecko:ethereum|ETH-USDT', 'coingecko:dogecoin|DOGE-USDT',
     ]));
     mocks.cryptoResolution.mockImplementation(async (coinId) => coinId === 'bitcoin' ? supported : coinId === 'ethereum' ? ambiguous : unsupported);
-    mocks.cryptoListings.mockResolvedValue([supported, alternateListing]);
-    mocks.marketSnapshots.mockResolvedValue([{ instrument_id: 'coingecko:bitcoin', exchange_symbol: 'BTCUSDT', last_price: 65000,
+    mocks.cryptoListings.mockResolvedValue([supported, alternateListing, { ...supported, instrument_id: 'coingecko:ethereum', provider_symbol: 'ETH/USDT' }, { ...supported, instrument_id: 'coingecko:ethereum', provider_symbol: 'ETH/USDC' }]);
+    mocks.marketSnapshots.mockResolvedValue([{ instrument_id: 'coingecko:bitcoin|BTC-USDT', exchange_symbol: 'BTCUSDT', last_price: 65000,
       price_change_24h: 100, price_change_percent_24h: 0.15, high_24h: 66000, low_24h: 64000, base_volume_24h: 1,
       quote_volume_24h: 65000, provider_timestamp: '2026-11-24T00:00:00Z', fetched_at: '2026-11-24T00:00:01Z',
       status: 'fresh', freshness_seconds: 2, reason: null }]);
     renderAt();
     expect(await screen.findByText('FRESH · 2s old')).toBeInTheDocument();
-    expect(screen.getByText('AMBIGUOUS')).toBeInTheDocument();
-    expect(screen.getByText(/BTC\/USDT, BTC\/USDC/)).toBeInTheDocument();
+    expect(screen.getByText(/BINANCE SPOT VERIFIED · BTC\/USDT/)).toBeInTheDocument();
+    expect(screen.getByText(/BINANCE SPOT VERIFIED · ETH\/USDT/)).toBeInTheDocument();
     expect(screen.getAllByText('UNSUPPORTED').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('No verified listing.')).toBeInTheDocument();
-    expect(mocks.cryptoResolution).toHaveBeenCalledTimes(3);
+    expect(screen.getByText(/saved pair DOGE\/USDT is no longer verified/)).toBeInTheDocument();
+    expect(mocks.cryptoResolution).not.toHaveBeenCalled();
     expect(mocks.cryptoListings).toHaveBeenCalledWith('ethereum', expect.anything());
+    expect(mocks.cryptoListings).toHaveBeenCalledTimes(3);
     expect(mocks.marketSnapshots).toHaveBeenCalledTimes(1);
-    expect(mocks.marketSnapshots).toHaveBeenCalledWith(['coingecko:bitcoin'], expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(mocks.marketSnapshots).toHaveBeenCalledWith(['coingecko:bitcoin|BTC-USDT', 'coingecko:ethereum|ETH-USDT'], expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(JSON.parse(localStore.getItem('signal-desk.instrument-watchlist.v1') ?? 'null')).toEqual([
-      'coingecko:bitcoin', 'coingecko:ethereum', 'coingecko:dogecoin',
+      'coingecko:bitcoin|BTC-USDT', 'coingecko:ethereum|ETH-USDT', 'coingecko:dogecoin|DOGE-USDT',
     ]);
   });
 
   it('shows watchlist snapshot failures without breaking other dashboard panels', async () => {
     setDashboardDefaults();
-    localStore.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify(['coingecko:bitcoin']));
+    localStore.setItem('signal-desk.instrument-watchlist.v1', JSON.stringify(['coingecko:bitcoin|BTC-USDT']));
     const verified = { ...bitcoin, provider: 'binance_spot', provider_symbol: 'BTC/USDT', availability: 'supported', market_data_available: true } as Instrument;
     mocks.cryptoResolution.mockResolvedValue(verified);
     mocks.marketSnapshots.mockRejectedValue(new Error('snapshot service offline'));

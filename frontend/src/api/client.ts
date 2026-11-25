@@ -23,12 +23,12 @@ export function buildApiUrl(path: string, params?: Record<string, string | numbe
 }
 
 async function getJson<T>(path: string, validate: (value: unknown) => T,
-  params?: Record<string, string | number | undefined>, externalSignal?: AbortSignal): Promise<T> {
+  params?: Record<string, string | number | undefined>, externalSignal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController();
   let timedOut = false;
   const abortFromCaller = () => controller.abort();
   externalSignal?.addEventListener('abort', abortFromCaller, { once: true });
-  const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
+  const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   try {
     const response = await fetch(buildApiUrl(path, params), {
       method: 'GET',
@@ -194,7 +194,7 @@ export const api = {
   cryptoSearch: (query: string, options: RequestOptions = {}) => getJson<Instrument[]>('/instruments/crypto/search', (value) => {
     if (!Array.isArray(value)) throw new Error('Invalid crypto search results');
     return value.map(validateInstrument);
-  }, { query }, options.signal),
+  }, { query }, options.signal, 35_000),
   cryptoResolution: (coinId: string, options: RequestOptions = {}) =>
     getJson<Instrument>(`/instruments/crypto/${encodeURIComponent(coinId)}/resolution`, validateInstrument, undefined, options.signal),
   cryptoListings: (coinId: string, options: RequestOptions = {}) => getJson<Instrument[]>(
