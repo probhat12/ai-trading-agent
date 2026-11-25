@@ -346,67 +346,6 @@ class LighterAdapter:
                     entry_price=_number(position.get("avg_entry_price")),mark_price=None,
                     notional_usd=notional if notional>0 else None,observed_at=now,
                     source="Lighter public account position API"))
-            liquidation_cursor = None
-            known_liquidation = cursors.get(f"liquidation:{wallet.address}")
-            latest_liquidation = None
-            found_liquidation_cursor = known_liquidation is None
-            for page_number in range(6):
-                params={"account_index":index,"limit":100}
-                if liquidation_cursor:
-                    params["cursor"]=liquidation_cursor
-                liquidations=await self._get("liquidations",params)
-                liquidation_rows=liquidations.get("liquidations") if isinstance(liquidations,dict) else None
-                if not isinstance(liquidation_rows,list):
-                    raise RuntimeError("IncompleteLighterLiquidationSnapshot")
-                if liquidation_rows and latest_liquidation is None:
-                    first=liquidation_rows[0]
-                    latest_liquidation=str(first.get("id")) if isinstance(first,dict) and first.get("id") is not None else None
-                for item in liquidation_rows:
-                    if not isinstance(item,dict):
-                        raise RuntimeError("IncompleteLighterLiquidationRecord")
-                    reference=item.get("id")
-                    if known_liquidation is not None and reference is not None and str(reference)==known_liquidation:
-                        found_liquidation_cursor=True
-                        break
-                    if found_liquidation_cursor and known_liquidation is not None:
-                        continue
-                    trade=item.get("trade")
-                    info=item.get("info")
-                    if not isinstance(trade,dict) or not isinstance(info,dict) or item.get("market_id") is None:
-                        raise RuntimeError("IncompleteLighterLiquidationRecord")
-                    occurred=_time(item.get("executed_at") or trade.get("transaction_time"))
-                    market_id=item.get("market_id")
-                    symbol=market_symbols.get(int(market_id)) if market_id is not None else None
-                    if occurred is None or not isinstance(symbol,str) or reference is None:
-                        raise RuntimeError("IncompleteLighterLiquidationRecord")
-                    size=_number(trade.get("size")); price=_number(trade.get("price"))
-                    signed_direction=None
-                    reported_positions=info.get("positions",[]) if isinstance(info,dict) else []
-                    if isinstance(reported_positions,list):
-                        position=next((p for p in reported_positions if isinstance(p,dict) and str(p.get("market_id"))==str(market_id)),None)
-                        if position is not None:
-                            sign=_number(position.get("sign")); position_size=_number(position.get("position"))
-                            if sign is not None and position_size is not None and position_size:
-                                signed_direction="long" if sign*position_size>0 else "short"
-                    events.append(_event(event_id=f"lighter:liquidation:{index}:{reference}",exchange=WhaleExchange.LIGHTER,
-                        event_kind=WhaleEventKind.LIQUIDATION,wallet=wallet.address,instrument=symbol,direction=signed_direction,
-                        size=abs(size) if size else None,price=price,notional=abs(size*price) if size is not None and price is not None else None,
-                        occurred_at=occurred,observed_at=now,source="Lighter tracked-account liquidations API",
-                        reference=str(reference),quality=WhaleQuality.EXCHANGE_REPORTED,threshold=settings.large_trade_usd,
-                        details={"liquidation_type":str(item.get("type") or "unknown"),"market_id":int(market_id)}))
-                if found_liquidation_cursor or not liquidation_rows:
-                    break
-                liquidation_cursor=liquidations.get("next_cursor")
-                if not liquidation_cursor:
-                    if len(liquidation_rows)>=100:
-                        raise RuntimeError("LighterLiquidationHistoryIncomplete")
-                    break
-                if page_number==5:
-                    raise RuntimeError("LighterLiquidationHistoryIncomplete")
-            if not found_liquidation_cursor:
-                raise RuntimeError("LighterLiquidationCursorGap")
-            if latest_liquidation:
-                next_cursors[f"liquidation:{wallet.address}"]=latest_liquidation
         return events,positions,complete,next_cursors
 
     async def aclose(self):

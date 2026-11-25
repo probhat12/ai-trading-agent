@@ -117,8 +117,6 @@ class WhaleService:
                         else:
                             cursors = {str(market_id): self.repository.get_cursor(exchange, str(market_id))
                                        for market_id in self.settings.lighter_market_ids}
-                            cursors.update({f"liquidation:{wallet.address}": self.repository.get_cursor(
-                                exchange, f"liquidation:{wallet.address}") for wallet in selected})
                             events, positions, complete, next_cursors = await adapter.poll(
                                 settings=self.settings, wallets=selected, cursors=cursors, now=now)
                         self.repository.save_batch(exchange, events=events, positions=positions, attempted_at=now,
@@ -171,6 +169,6 @@ class WhaleService:
 
 def coverage_notes(settings: WhaleSettings) -> dict[WhaleExchange, str]:
     return {
-        WhaleExchange.HYPERLIQUID: "Continuous public trades WebSocket for configured coins; counterparties are exchange-reported. Current positions and user fills/liquidations are queried only for tracked wallets. Position rankings cover tracked wallets, not all accounts.",
-        WhaleExchange.LIGHTER: "Cursor-paginated public trades for configured market IDs. Public positions and liquidation history are account-index scoped to tracked wallets; rankings are not exchange-wide.",
+        WhaleExchange.HYPERLIQUID: "Continuous public trades WebSocket for configured coins; counterparties are exchange-reported. Current positions and user fills, including explicit liquidation markers when returned, are queried only for tracked wallets. Position rankings cover tracked wallets, not all accounts.",
+        WhaleExchange.LIGHTER: "Cursor-paginated public trades for configured market IDs and public positions for tracked account indexes. Liquidation history is unavailable without an authorization token; no credentials are configured or used. Rankings are not exchange-wide.",
     }

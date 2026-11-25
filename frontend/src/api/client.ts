@@ -249,6 +249,7 @@ function validateWhaleHealth(value: unknown): { enabled: boolean; availability: 
         !isNullableTimestamp(entry.last_success_at) || !isNullableTimestamp(entry.last_event_at) ||
         !Number.isInteger(entry.event_count) || !Number.isInteger(entry.tracked_wallet_count) ||
         !isNullableString(entry.last_error_type) || !isString(entry.coverage_note) ||
+        typeof entry.is_stale !== 'boolean' || !Number.isInteger(entry.stale_after_seconds) ||
         !(entry.public_trade_stream_status === undefined || isString(entry.public_trade_stream_status)) ||
         !(entry.public_trade_stream_last_connected_at === undefined || isNullableTimestamp(entry.public_trade_stream_last_connected_at)) ||
         !(entry.public_trade_stream_error_type === undefined || isNullableString(entry.public_trade_stream_error_type))) throw new Error('Invalid whale health item');

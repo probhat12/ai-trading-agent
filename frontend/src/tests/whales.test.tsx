@@ -13,10 +13,10 @@ const apiMock = vi.mocked(api);
 const health: WhaleHealth[] = [
   { exchange: 'hyperliquid', enabled: true, availability: 'available', last_attempt_at: null,
     last_success_at: '2026-11-24T10:00:00Z', last_event_at: null, event_count: 1, tracked_wallet_count: 1,
-    last_error_type: null, coverage_note: 'Tracked wallets only.', public_trade_stream_status: 'available' },
+    last_error_type: null, coverage_note: 'Tracked wallets only.', is_stale: false, stale_after_seconds: 540, public_trade_stream_status: 'available' },
   { exchange: 'lighter', enabled: true, availability: 'unavailable', last_attempt_at: null,
     last_success_at: null, last_event_at: null, event_count: 0, tracked_wallet_count: 0,
-    last_error_type: 'HTTP503', coverage_note: 'Account-scoped data.' },
+    last_error_type: 'HTTP503', coverage_note: 'Account-scoped data.', is_stale: true, stale_after_seconds: 540 },
 ];
 const event: WhaleEvent = { event_id: 'hl:1', exchange: 'hyperliquid', event_kind: 'trade', wallet: '0xabc',
   instrument: 'BTC', direction: 'buy', executed_size: 2, position_size: null, position_change: null,
@@ -46,6 +46,20 @@ describe('whale intelligence dashboard', () => {
     expect(screen.getByText(/tracked accounts only/)).toBeInTheDocument();
     expect(screen.getByText('available')).toBeInTheDocument();
     expect(screen.getByText('unavailable')).toBeInTheDocument();
+    expect(screen.getByText('Stale data')).toBeInTheDocument();
+  });
+
+  it('shows empty history and provider request errors clearly', async () => {
+    apiMock.whaleHealth.mockResolvedValue({ enabled: false, availability: 'disabled', last_error_type: null, items: [] });
+    apiMock.whaleEvents.mockResolvedValue({ items: [], limit: 100, offset: 0, total: 0 });
+    apiMock.whalePositions.mockResolvedValue({ items: [], coverage: 'tracked accounts only' });
+    apiMock.whaleWallets.mockResolvedValue([]);
+    const first = render(<WhalesPage />);
+    expect(await screen.findByText('No matching activity')).toBeInTheDocument();
+    first.unmount();
+    apiMock.whaleHealth.mockRejectedValue(new Error('Provider status unavailable'));
+    render(<WhalesPage />);
+    expect(await screen.findByText('Provider status unavailable')).toBeInTheDocument();
   });
 
   it('applies event and exchange filters and permits an admin to track a wallet', async () => {
@@ -54,6 +68,8 @@ describe('whale intelligence dashboard', () => {
     fireEvent.change(screen.getByLabelText('Exchange'), { target: { value: 'lighter' } });
     fireEvent.change(screen.getByPlaceholderText('e.g. BTC'), { target: { value: 'ETH' } });
     await waitFor(() => expect(apiMock.whaleEvents).toHaveBeenLastCalledWith(expect.objectContaining({ exchange: 'lighter', instrument: 'ETH', offset: 0 })));
+    fireEvent.change(screen.getByPlaceholderText('Wallet or account ID'), { target: { value: '0xabc' } });
+    await waitFor(() => expect(apiMock.whaleEvents).toHaveBeenLastCalledWith(expect.objectContaining({ wallet: '0xabc' })));
     apiMock.addWhaleWallet.mockResolvedValue(wallet);
     fireEvent.change(screen.getByLabelText('Wallet address'), { target: { value: '0xabc' } });
     fireEvent.click(screen.getByRole('button', { name: 'Track account' }));

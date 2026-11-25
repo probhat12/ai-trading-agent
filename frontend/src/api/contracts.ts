@@ -163,5 +163,5 @@ export interface WhaleHealth {
   exchange: WhaleExchange; enabled: boolean; availability: string; last_attempt_at: string | null;
   last_success_at: string | null; last_event_at: string | null; event_count: number; tracked_wallet_count: number;
   public_trade_stream_status?: string; public_trade_stream_last_connected_at?: string | null; public_trade_stream_error_type?: string | null;
-  last_error_type: string | null; coverage_note: string;
+  last_error_type: string | null; coverage_note: string; is_stale: boolean; stale_after_seconds: number;
 }

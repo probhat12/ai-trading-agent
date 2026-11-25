@@ -108,32 +108,37 @@ def test_lighter_pagination_uses_last_seen_trade_and_reports_gaps():
         assert "Incomplete" in str(exc) or "CursorGap" in str(exc)
 
 
-def test_lighter_liquidation_nested_schema_is_attributed_to_tracked_wallet():
+def test_lighter_live_public_poll_maps_account_positions_without_private_liquidation_auth():
     class FakeLighter(LighterAdapter):
         def __init__(self):
+            self.calls = []
             self.responses = [
-                {"order_book_details": [{"market_id": 7, "symbol": "BTC-USD"}]},
-                {"trades": []},
-                {"accounts": [{"index": 31, "positions": []}]},
-                {"liquidations": [{"id": 99, "market_id": 7, "type": "liquidation",
-                    "executed_at": 1767225600000,
-                    "trade": {"size": "2", "price": "50000", "transaction_time": 1767225600,
-                              "bid_account_id": 31, "ask_account_id": 32},
-                    "info": {"positions": [{"market_id": 7, "sign": 1, "position": "2"}]}}], "next_cursor": None},
+                {"order_book_details": [{"market_id": 7, "symbol": "ETH"}]},
+                {"trades": [{"trade_id": 99, "market_id": 7, "market_symbol": "ETH",
+                    "size": "2", "price": "50000", "timestamp": 1767225600000,
+                    "ask_account_id": 32, "bid_account_id": 31}], "next_cursor": "older"},
+                {"accounts": [{"index": 31, "positions": [{"market_id": 7, "symbol": "ETH",
+                    "sign": -1, "position": "2", "position_value": "100000",
+                    "avg_entry_price": "50000"}]}]},
             ]
-        async def _get(self, path, params): return self.responses.pop(0)
+        async def _get(self, path, params):
+            self.calls.append(path)
+            return self.responses.pop(0)
         async def aclose(self): pass
     from app.whales.models import TrackedWallet
     tracked = TrackedWallet(wallet_id="w31", exchange=WhaleExchange.LIGHTER, address="31", label=None,
         active=True, first_seen_at=NOW, last_seen_at=NOW)
-    events, positions, complete, cursor = asyncio.run(FakeLighter().poll(
+    adapter = FakeLighter()
+    events, positions, complete, cursors = asyncio.run(adapter.poll(
         settings=WhaleSettings(lighter_market_ids=(7,)), wallets=[tracked], cursors={}, now=NOW))
-    liquidation = next(event for event in events if event.event_kind == WhaleEventKind.LIQUIDATION)
-    assert liquidation.wallet == "31" and liquidation.direction == "long"
-    assert liquidation.instrument == "BTC-USD" and liquidation.notional_usd == 100000
-    assert liquidation.source_reference == "99" and "liquidation:31" in cursor
-    assert positions == [] and complete == ["31"]
-
+    trades = [event for event in events if event.event_kind == WhaleEventKind.TRADE]
+    assert len(trades) == 2 and {event.wallet for event in trades} == {"31", "32"}
+    assert {event.instrument for event in trades} == {"ETH"}
+    assert len(positions) == 1 and positions[0].direction == "short"
+    assert positions[0].size == 2 and positions[0].notional_usd == 100000
+    assert positions[0].verified is True and complete == ["31"]
+    assert cursors == {"7": "99"}
+    assert adapter.calls == ["orderBookDetails", "trades", "account"]
 
 def test_scheduler_poll_and_websocket_leases_are_independent_and_fenced(tmp_path):
     repo = WhaleRepository(tmp_path / "leases.sqlite")
@@ -147,6 +152,15 @@ def test_scheduler_poll_and_websocket_leases_are_independent_and_fenced(tmp_path
     repo.release_lease("worker-a", stream_a, lease_name="stream")
     assert repo.acquire_lease("worker-b", now=now + timedelta(seconds=21), seconds=90) is None
     assert repo.acquire_lease("worker-b", now=now + timedelta(seconds=21), seconds=90, lease_name="stream") == 2
+
+
+def test_market_cursor_survives_repository_restart(tmp_path):
+    path = tmp_path / "cursor.sqlite"
+    now = datetime.now(timezone.utc)
+    first = WhaleRepository(path)
+    first.set_cursor(WhaleExchange.LIGHTER, "0", "43006557017", now)
+    reopened = WhaleRepository(path)
+    assert reopened.get_cursor(WhaleExchange.LIGHTER, "0") == "43006557017"
 
 
 def test_event_history_reports_repeated_wallet_activity(tmp_path):
@@ -189,6 +203,52 @@ def test_retry_after_and_retry_budget_on_rate_limit(monkeypatch):
     asyncio.run(client.aclose())
 
 
+def test_collection_recovers_after_provider_downtime_without_losing_cursor(tmp_path):
+    observed = datetime.now(timezone.utc)
+    event = normalize_lighter_trade({"trade_id": 73, "market_symbol": "ETH", "size": 1, "price": 100,
+        "timestamp": int(observed.timestamp()), "ask_account_id": 1, "bid_account_id": 2},
+        observed_at=observed, threshold=1000)[0]
+    class HealthyHyperliquid:
+        async def poll(self, **kwargs): return [], [], [], {}
+        async def aclose(self): pass
+    class RecoveringLighter:
+        def __init__(self): self.attempts = 0
+        async def poll(self, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1: raise RuntimeError("provider unavailable")
+            return [event], [], [], {"0": "73"}
+        async def aclose(self): pass
+    repo = WhaleRepository(tmp_path / "recovery.sqlite")
+    lighter = RecoveringLighter()
+    service = WhaleService(repo, WhaleSettings(enabled=True),
+        hyperliquid=HealthyHyperliquid(), lighter=lighter)
+    asyncio.run(service.collect_once())
+    failed = {row.exchange: row for row in repo.health(enabled=True, notes=coverage_notes(WhaleSettings()))}
+    assert failed[WhaleExchange.LIGHTER].availability == "unavailable"
+    asyncio.run(service.collect_once())
+    recovered = {row.exchange: row for row in repo.health(enabled=True, notes=coverage_notes(WhaleSettings()))}
+    assert recovered[WhaleExchange.LIGHTER].availability == "available"
+    assert recovered[WhaleExchange.LIGHTER].last_success_at is not None
+    assert repo.get_cursor(WhaleExchange.LIGHTER, "0") == "73"
+    assert repo.list_events(exchange="lighter")[1] == 1
+
+
+def test_retry_after_timeout_retries_then_parses_provider_json(monkeypatch):
+    calls = 0
+    async def no_sleep(_): pass
+    monkeypatch.setattr("app.whales.adapters.asyncio.sleep", no_sleep)
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("simulated timeout")
+        return httpx.Response(200, json={"ok": True})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert asyncio.run(_request_json(client, "GET", "https://exchange.test", params={})) == {"ok": True}
+    assert calls == 2
+    asyncio.run(client.aclose())
+
+
 def test_service_isolates_provider_failures_and_reports_limitations(tmp_path):
     class Adapter:
         def __init__(self, fail=False): self.fail, self.closed = fail, False
@@ -215,7 +275,12 @@ def test_whale_routes_require_authentication_and_admin_for_tracking(monkeypatch,
     with TestClient(app, base_url="https://testserver") as client:
         assert client.get("/whales/events").status_code == 401
         login(client)
-        assert client.get("/whales/health").status_code == 200
+        health = client.get("/whales/health")
+        assert health.status_code == 200
+        assert all(item["is_stale"] is False for item in health.json()["items"])
+        client.app.state.whale_settings = WhaleSettings(enabled=True)
+        enabled_health = client.get("/whales/health").json()
+        assert all(item["is_stale"] is True for item in enabled_health["items"])
         assert client.get("/whales/events").json()["items"] == []
         token = client.get("/auth/session").json()["csrf_token"]
         response = client.post("/whales/wallets", json={"exchange": "lighter", "address": "23"},

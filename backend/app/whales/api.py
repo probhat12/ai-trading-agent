@@ -1,5 +1,5 @@
 """Authenticated read-only whale intelligence endpoints."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -37,6 +37,14 @@ async def health(request: Request):
     service = request.app.state.whale_service
     items = [x.model_dump(mode="json") for x in _repository(request).health(
         enabled=enabled, notes=coverage_notes(request.app.state.whale_settings))]
+    stale_after_seconds = request.app.state.whale_settings.refresh_interval_seconds * 3
+    now = utc_now()
+    for item in items:
+        last_success = item["last_success_at"]
+        last_success_at = datetime.fromisoformat(last_success).astimezone(timezone.utc) if last_success else None
+        item["stale_after_seconds"] = stale_after_seconds
+        item["is_stale"] = bool(enabled and (last_success_at is None or
+            last_success_at < now - timedelta(seconds=stale_after_seconds)))
     if service is not None:
         for item in items:
             if item["exchange"] == WhaleExchange.HYPERLIQUID.value:
