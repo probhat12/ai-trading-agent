@@ -92,7 +92,9 @@ async def lifespan(app: FastAPI):
     if os.getenv("SIGNAL_SCHEDULER_ENABLED", "false").casefold() == "true":
         interval = float(os.getenv("SIGNAL_SCHEDULER_INTERVAL_SECONDS", "300"))
         lease = int(os.getenv("SIGNAL_SCHEDULER_LEASE_SECONDS", "180"))
-        app.state.scheduler = SignalScheduler(app.state.signals, app.state.telegram, interval_seconds=interval, lease_seconds=lease)
+        app.state.scheduler = SignalScheduler(app.state.signals, app.state.telegram, interval_seconds=interval, lease_seconds=lease,
+            news_repository=app.state.news_repository, news_settings=app.state.news_settings,
+            whale_repository=app.state.whale_repository, whale_settings=app.state.whale_settings)
         app.state.scheduler_task = asyncio.create_task(app.state.scheduler.start(), name="signal-scheduler")
     if news_settings.enabled and app.state.news_repository is not None and app.state.news_startup_error is None:
         try:

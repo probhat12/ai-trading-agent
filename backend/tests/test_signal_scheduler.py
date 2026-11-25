@@ -119,3 +119,49 @@ def test_scheduler_requires_completed_candles_before_analysis(monkeypatch, tmp_p
     assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "skipped"
     assert repo.list_signals()[1] == 0
     assert repo.market_status(source="binance_spot", symbol="BTC/USDT", now=now)[0]["availability"] == "unavailable"
+
+
+def test_external_context_limits_whales_to_fresh_tracked_unique_executions(tmp_path):
+    from types import SimpleNamespace
+    from app.whales.models import WhaleExchange
+    now = datetime.now(timezone.utc)
+    wallet = "0x" + "a" * 40
+    class WhaleRepo:
+        def list_wallets(self, *, active_only=False):
+            return [SimpleNamespace(exchange=WhaleExchange.HYPERLIQUID, address=wallet)]
+        def list_events(self, **kwargs):
+            def fill(trade_id):
+                return SimpleNamespace(exchange=WhaleExchange.HYPERLIQUID, wallet=wallet,
+                    observed_at=now-timedelta(seconds=20), quality=SimpleNamespace(value="exchange_reported"),
+                    event_kind=SimpleNamespace(value="trade"), source_reference="same-block-reference", details={"trade_id":trade_id},
+                    direction="buy", notional_usd=500000)
+            return [fill("fill-1"), fill("fill-1"), fill("fill-2")], 3
+        def list_positions(self): return []
+    scheduler = SignalScheduler(SignalRepository(tmp_path / "signals.sqlite"), object(),
+        whale_repository=WhaleRepo(), whale_settings=SimpleNamespace(enabled=True, refresh_interval_seconds=180))
+    reasons = scheduler._external_context("BTC/USDT", MarketType.CRYPTO, now)
+    whale = [reason for reason in reasons if reason.startswith("WHALE CONTEXT")]
+    assert len(whale) == 1
+    assert "executed trade" in whale[0] and "trade direction is separate from position state" in whale[0]
+    assert "2 tracked" in whale[0] and "$1,000,000" in whale[0]
+
+
+def test_external_news_context_is_instrument_matched_fresh_and_labeled_not_sentiment(tmp_path):
+    from types import SimpleNamespace
+    now = datetime.now(timezone.utc)
+    class NewsRepo:
+        def list_events(self, **kwargs):
+            assert kwargs["instrument_id"] == "coingecko:bitcoin"
+            assert kwargs["freshness"] == "fresh"
+            assert kwargs["since"] == now-timedelta(hours=6)
+            item = SimpleNamespace(source_published_at=None, gdelt_seen_at=now,
+                timestamp_provenance="GDELT observation time; publisher date unavailable",
+                market_risk="high", title="Bitcoin exchange incident", publisher_domain="source.example")
+            return [item], 1
+    scheduler = SignalScheduler(SignalRepository(tmp_path / "signals.sqlite"), object(),
+        news_repository=NewsRepo(), news_settings=SimpleNamespace(enabled=True, stale_after_hours=24))
+    reasons = scheduler._external_context("BTC/USDT", MarketType.CRYPTO, now)
+    assert len(reasons) == 1
+    assert reasons[0].startswith("NEWS CONTEXT")
+    assert "not sentiment" in reasons[0] and "does not affect signal direction" in reasons[0]
+    assert "publisher date unavailable" in reasons[0]

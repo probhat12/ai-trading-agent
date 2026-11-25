@@ -302,7 +302,7 @@ class NewsRepository:
                                   "evidence":a["evidence"],"rule_confidence":a["rule_confidence"]} for a in asset_rows)))
             return records,total
 
-    def provider_status(self, *, now: datetime, enabled: bool) -> dict[str, Any]:
+    def provider_status(self, *, now: datetime, enabled: bool, stale_after_hours: int = 24) -> dict[str, Any]:
         with self._db() as db:
             row=db.execute("SELECT * FROM news_provider_status WHERE provider='gdelt_doc2'").fetchone()
             count=db.execute("SELECT COUNT(*) FROM news_items").fetchone()[0]
@@ -310,10 +310,14 @@ class NewsRepository:
             return {"provider":"gdelt_doc2","enabled":enabled,
                     "availability":ProviderAvailability.UNAVAILABLE.value if enabled else ProviderAvailability.DISABLED.value,
                     "last_attempt_at":None,"last_success_at":None,"cached_item_count":count,
-                    "result_age_seconds":None,"last_error_type":None,"next_request_at":None}
+                    "result_age_seconds":None,"last_error_type":None,"next_request_at":None,
+                    "is_stale": bool(enabled), "stale_after_seconds": stale_after_hours * 3600}
         success=_parse(row["last_success_at"])
+        age=(now.astimezone(timezone.utc)-success).total_seconds() if success else None
         return {"provider":row["provider"],"enabled":enabled,
                 "availability":row["availability"] if enabled else ProviderAvailability.DISABLED.value,
                 "last_attempt_at":_parse(row["last_attempt_at"]),"last_success_at":success,
-                "cached_item_count":count,"result_age_seconds":(now.astimezone(timezone.utc)-success).total_seconds() if success else None,
-                "last_error_type":row["last_error_type"],"next_request_at":_parse(row["next_request_at"])}
+                "cached_item_count":count,"result_age_seconds":age,
+                "last_error_type":row["last_error_type"],"next_request_at":_parse(row["next_request_at"]),
+                "is_stale": bool(enabled and (age is None or age < 0 or age > stale_after_hours * 3600)),
+                "stale_after_seconds": stale_after_hours * 3600}

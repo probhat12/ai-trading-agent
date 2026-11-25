@@ -1,4 +1,4 @@
-import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleWallet } from './contracts';
+import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsEvent, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleWallet } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -194,12 +194,31 @@ function validateMarketStatus(value: unknown): { items: MarketStatusItem[] } {
   return { items };
 }
 
+function validateNewsEvent(value: unknown): NewsEvent {
+  if (!isObject(value) || !isString(value.news_id) || !isString(value.provider) || !isString(value.attribution) ||
+      !isString(value.title) || !isString(value.original_url) || !isString(value.publisher_domain) ||
+      !isNullableTimestamp(value.source_published_at) || !isString(value.timestamp_provenance) ||
+      !isTimestamp(value.gdelt_seen_at) || !isTimestamp(value.collected_at) ||
+      !isNullableString(value.source_language) || !isNullableString(value.source_country) ||
+      !isString(value.category) || !isString(value.importance) || !isString(value.market_risk) ||
+      !isString(value.rationale) || !isNullableNumber(value.rule_confidence) ||
+      !['fresh', 'stale'].includes(String(value.freshness_status)) || !isString(value.evidence_status) ||
+      !isNullableString(value.event_group_id) || !Array.isArray(value.assets)) throw new Error('Invalid news event');
+  const assets = value.assets.map((entry) => {
+    if (!isObject(entry) || !isString(entry.instrument_id) || !isString(entry.symbol) || !isString(entry.matched_phrase) ||
+        !isString(entry.evidence) || !isNullableNumber(entry.rule_confidence)) throw new Error('Invalid news asset match');
+    return entry;
+  });
+  return { ...value, assets } as unknown as NewsEvent;
+}
+
 function validateNewsStatus(value: unknown): NewsStatus {
   if (!isObject(value) || !isString(value.provider) || typeof value.enabled !== 'boolean' ||
       !isString(value.availability) || !isNullableString(value.last_attempt_at) ||
       !isNullableString(value.last_success_at) || !Number.isInteger(value.cached_item_count) ||
       !isNullableNumber(value.result_age_seconds) || !isNullableString(value.last_error_type) ||
-      !isNullableString(value.next_request_at)) throw new Error('Invalid news status');
+      !isNullableString(value.next_request_at) || typeof value.is_stale !== 'boolean' ||
+      !Number.isInteger(value.stale_after_seconds) || (value.stale_after_seconds as number) < 0) throw new Error('Invalid news status');
   return value as unknown as NewsStatus;
 }
 
@@ -309,6 +328,8 @@ export const api = {
       { instrument_ids: instrumentIds.join(',') }, options.signal),
   marketStatus: () => getJson('/market/status', validateMarketStatus),
   newsStatus: () => getJson('/news/status', validateNewsStatus),
+  newsEvents: (params: { instrument_id?: string; category?: string; risk_level?: string; freshness?: 'fresh' | 'stale'; limit?: number; offset?: number } = {}, options: RequestOptions = {}) =>
+    getJson('/news/events', (value) => validatePage(value, validateNewsEvent), { ...params }, options.signal),
   whaleHealth: () => getJson('/whales/health', validateWhaleHealth),
   whaleEvents: (params: { exchange?: WhaleExchange; event_kind?: WhaleEventKind; wallet?: string; instrument?: string; alerts_only?: boolean; limit?: number; offset?: number } = {}) =>
     getJson('/whales/events', (value) => validatePage(value, validateWhaleEvent), { ...params, alerts_only: params.alerts_only === undefined ? undefined : String(params.alerts_only) }),

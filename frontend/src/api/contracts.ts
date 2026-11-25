@@ -114,6 +114,15 @@ export interface MarketStatusItem {
 }
 
 // Mirrors NewsRepository.provider_status() and /news/status startup fallback.
+export interface NewsAssetMatch { instrument_id: string; symbol: string; matched_phrase: string; evidence: string; rule_confidence: number; }
+export interface NewsEvent {
+  news_id: string; provider: string; attribution: string; title: string; original_url: string;
+  publisher_domain: string; source_published_at: string | null; timestamp_provenance: string;
+  gdelt_seen_at: string; collected_at: string; source_language: string | null; source_country: string | null;
+  category: string; importance: string; market_risk: string; rationale: string; rule_confidence: number;
+  freshness_status: 'fresh' | 'stale'; evidence_status: string; event_group_id: string | null; assets: NewsAssetMatch[];
+}
+
 export interface NewsStatus {
   provider: string;
   enabled: boolean;
@@ -124,6 +133,8 @@ export interface NewsStatus {
   result_age_seconds: number | null;
   last_error_type: string | null;
   next_request_at: string | null;
+  is_stale: boolean;
+  stale_after_seconds: number;
 }
 
 export interface AuthUser {

@@ -160,3 +160,14 @@ def test_stale_items_are_retained_until_ninety_day_metadata_retention(tmp_path):
     repo.persist_collection("worker",token,now=now,items=[stale,expired],groups=[])
     rows,total=repo.list_events(now=now,stale_after_hours=24)
     assert total == 1 and rows[0].freshness_status.value == "stale"
+
+
+def test_provider_status_marks_missing_and_old_success_stale(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    repo = NewsRepository(tmp_path / "news.sqlite")
+    now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    status = repo.provider_status(now=now, enabled=True, stale_after_hours=24)
+    assert status["is_stale"] is True
+    assert status["result_age_seconds"] is None
+    status = repo.provider_status(now=now, enabled=False, stale_after_hours=24)
+    assert status["is_stale"] is False

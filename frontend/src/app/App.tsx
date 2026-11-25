@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { DashboardPage } from '../pages/DashboardPage';
-import { PlaceholderPage } from '../pages/PlaceholderPage';
 import { SignalsPage } from '../pages/SignalsPage';
 import { SignalDetailPage } from '../pages/SignalDetailPage';
 import { AnalyticsPage } from '../pages/AnalyticsPage';
 import { WhalesPage } from '../pages/WhalesPage';
+import { NewsPage } from '../pages/NewsPage';
 import { navigation } from './navigation';
 import { AuthProvider, useAuth } from '../auth/AuthContext';
 import { LoginPage } from '../auth/LoginPage';
@@ -71,7 +71,7 @@ function AuthenticatedApp() {
         <Route path="/" element={<DashboardPage />} />
         <Route path="/signals" element={<SignalsPage />} />
         <Route path="/signals/:signalId" element={<SignalDetailPage />} />
-        <Route path="/news" element={<PlaceholderPage title="News intelligence" eyebrow="MARKET CONTEXT" description="News event browsing is planned for Stage 7C. Provider status is available on the dashboard." />} />
+        <Route path="/news" element={<NewsPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="/whales" element={<WhalesPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />

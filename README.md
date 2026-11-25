@@ -211,7 +211,7 @@ Read-only endpoints:
 - `GET /news/events?instrument_id=coingecko%3Abitcoin&risk_level=high&limit=50&offset=0` — filter by instrument, category, importance, risk level, freshness, evidence status, or time window. Responses include headline, attribution, source URL/domain, timestamp provenance, classification rationale, freshness/evidence status, and matched asset evidence; no article body.
 - `GET /news/status` — enabled/availability state, last attempt/success, cached item count, result age, safe error type, and any provider retry time. A failed fetch leaves stored news intact and marks the provider degraded when cached data exists.
 
-Run locally from `backend/` with `uvicorn app.main:app`. There is no news refresh API, dashboard, signal integration, or news Telegram alert in this MVP. The GDELT feed is an imperfect discovery source; headlines and deterministic rules can be stale, incomplete, ambiguous, or wrong, so analysts should open the cited publisher report before acting.
+Run locally from `backend/` with `uvicorn app.main:app`. The authenticated dashboard displays retained news events, while signal explanations can include only fresh title-matched news and tracked-account context. This context does not alter technical signal direction or the risk plan. The GDELT feed is an imperfect discovery source; headlines and deterministic rules can be stale, incomplete, ambiguous, or wrong, so analysts should open the cited publisher report before acting.
 
 ## Stage 7: Web dashboard
 
@@ -219,7 +219,7 @@ The browser dashboard lives in `frontend/` and uses React, TypeScript, and Vite.
 
 The `/signals` workspace now reads paginated records from `GET /signals` (25 records per request) with direction, lifecycle status, exact symbol, market type, and creation date filters. `GET /signals/{signal_id}` powers a read-only detail route at `/signals/:signalId` with recorded analysis reasons, invalidation conditions, provider/source timestamps, indicators, and chronologically ordered lifecycle events. Filters reset pagination, the client validates response shapes, and superseded requests are aborted. WAIT records display that they have no entry/risk plan when their plan fields are null.
 
-The frontend only uses GET requests for these views. No signal creation, evaluation, invalidation, Telegram dispatch, exchange access, or order execution is exposed. News and analytics routes remain staged placeholders. The browser requires a server-managed authenticated session; keep the service and browser UI on a private network.
+The frontend only uses GET requests for these views. No signal creation, evaluation, invalidation, Telegram dispatch, exchange access, or order execution is exposed. The authenticated news route displays retained GDELT headline events, source links, title-based risk rationale, event freshness, and collection health. Analytics remains a read-only view. The browser requires a server-managed authenticated session; keep the service and browser UI on a private network.
 
 Run the backend and frontend locally in separate terminals:
 
@@ -269,3 +269,7 @@ Use `--market forex --symbol EUR/USD` with server-side `TWELVEDATA_API_KEY`; cho
 ## Stage 7C whale intelligence
 
 The opt-in [Stage 7C whale intelligence service](docs/stage7c-whale-intelligence.md) monitors public Hyperliquid trades and cursor-paginated Lighter trades, plus verified tracked-account positions. Hyperliquid tracked-user fills can identify liquidations; Lighter liquidation history is unavailable without provider authorization and is not collected. It is separate from signal generation and strictly read-only. Collection is disabled unless `WHALE_INTELLIGENCE_ENABLED=true`; source coverage, configuration, limitations, and protected storage requirements are documented in the Stage 7C guide. Position lists are limited to tracked accounts and are not exchange-wide leaderboards.
+
+## Stage 7D Signal & News Reliability
+
+See [the Stage 7D guide](docs/stage7d-signal-news-reliability.md) for signal evidence boundaries, contextual news and tracked-account data, stale-feed meaning, and GDELT limitations. News status reports stale collection separately from provider availability; the news page preserves original source URLs and separates publisher timestamps from GDELT observation timestamps.

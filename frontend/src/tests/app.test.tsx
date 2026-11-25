@@ -9,7 +9,7 @@ vi.mock('../api/client', () => ({
   api: {
     authSession: vi.fn(), authLogin: vi.fn(), authLogout: vi.fn(),
     instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
-    latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), marketSnapshots: vi.fn(),
+    latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), marketSnapshots: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
 }));
@@ -37,6 +37,8 @@ beforeEach(() => {
   Object.defineProperty(window, 'localStorage', { configurable: true, value: localStore });
   mocks.authSession.mockResolvedValue({ user: { user_id: 'admin-1', username: 'test-admin', role: 'admin', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'test-csrf' });
   mocks.authLogout.mockResolvedValue(true);
+  mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
+  mocks.newsEvents.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
 });
 afterEach(() => { cleanup(); localValues.clear(); vi.clearAllMocks(); });
 
@@ -47,7 +49,7 @@ function setDashboardDefaults() {
   mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
   mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
   mocks.marketStatus.mockResolvedValue({ items: [] });
-  mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+  mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
 }
 
 describe('authenticated app shell', () => {
@@ -77,13 +79,13 @@ describe('authenticated app shell', () => {
 });
 
 describe('dashboard foundation routes and states', () => {
-  it('navigates to the dashboard and placeholder routes from primary navigation', async () => {
+  it('navigates to the dashboard and news routes from primary navigation', async () => {
     mocks.instruments.mockResolvedValue([]);
     mocks.cryptoTop.mockResolvedValue([]);
     mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
     mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
-    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
     renderAt();
     await screen.findAllByRole('link', { name: 'Signals' });
     fireEvent.click(screen.getAllByRole('link', { name: 'Signals' })[0]!);
@@ -95,13 +97,28 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByRole('heading', { name: 'Signal analytics' })).toBeInTheDocument();
   }, 15000);
 
+  it('shows a recoverable news API error', async () => {
+    mocks.newsEvents.mockRejectedValue(new Error('News service unavailable'));
+    renderAt('/news');
+    expect(await screen.findByText('News events unavailable')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('shows an honest empty state when no news events are stored', async () => {
+    mocks.newsEvents.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
+    mocks.authSession.mockResolvedValue({ user: { user_id: 'u1', username: 'viewer-a', role: 'viewer', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'csrf-value' });
+    renderAt('/news');
+    expect(await screen.findByRole('heading', { name: 'News intelligence' })).toBeInTheDocument();
+    expect(await screen.findByText('No news events match')).toBeInTheDocument();
+  });
+
   it('shows loading and then an empty signal state', async () => {
     mocks.instruments.mockResolvedValue([]);
     mocks.cryptoTop.mockResolvedValue([]);
     mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
     mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
-    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
     renderAt();
     expect(await screen.findByText('Connecting to market services')).toBeInTheDocument();
     expect(await screen.findByText('No signals recorded yet')).toBeInTheDocument();
@@ -124,7 +141,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
     mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
-    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
     mocks.marketSnapshots.mockResolvedValue([{ instrument_id: bitcoin.instrument_id, exchange_symbol: 'BTCUSDT', last_price: 65000,
       price_change_24h: 200, price_change_percent_24h: 0.31, high_24h: 66000, low_24h: 64000,
       base_volume_24h: 10, quote_volume_24h: 650000, provider_timestamp: '2026-11-24T00:00:00Z',
@@ -141,7 +158,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
     mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
-    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
     mocks.marketSnapshots.mockRejectedValue(new Error('snapshot service offline'));
     renderAt();
     expect(await screen.findByText('Live snapshot unavailable')).toBeInTheDocument();
@@ -154,7 +171,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.latestSignals.mockResolvedValue({ items: [], limit: 5, offset: 0, total: 0 });
     mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
-    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
+    mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
     mocks.marketSnapshots.mockReturnValue(new Promise(() => {}));
     renderAt();
     expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();

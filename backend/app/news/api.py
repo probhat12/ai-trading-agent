@@ -47,9 +47,12 @@ async def news_status(request: Request):
         return {"provider":"gdelt_doc2","enabled":request.app.state.news_settings.enabled,
                 "availability":"unavailable","last_attempt_at":None,"last_success_at":None,
                 "cached_item_count":0,"result_age_seconds":None,
-                "last_error_type":request.app.state.news_startup_error,"next_request_at":None}
+                "last_error_type":request.app.state.news_startup_error,"next_request_at":None,
+                "is_stale":request.app.state.news_settings.enabled,
+                "stale_after_seconds":request.app.state.news_settings.stale_after_hours*3600}
     status=repository.provider_status(now=datetime.now(timezone.utc),
-                                      enabled=request.app.state.news_settings.enabled)
+                                      enabled=request.app.state.news_settings.enabled,
+                                      stale_after_hours=request.app.state.news_settings.stale_after_hours)
     if request.app.state.news_startup_error:
         status["availability"]="unavailable"
         status["last_error_type"]=request.app.state.news_startup_error
