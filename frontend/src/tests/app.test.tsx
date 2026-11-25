@@ -9,7 +9,7 @@ vi.mock('../api/client', () => ({
   api: {
     authSession: vi.fn(), authLogin: vi.fn(), authLogout: vi.fn(),
     instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
-    latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), marketSnapshots: vi.fn(),
+    latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
 }));
@@ -37,6 +37,13 @@ beforeEach(() => {
   Object.defineProperty(window, 'localStorage', { configurable: true, value: localStore });
   mocks.authSession.mockResolvedValue({ user: { user_id: 'admin-1', username: 'test-admin', role: 'admin', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'test-csrf' });
   mocks.authLogout.mockResolvedValue(true);
+  mocks.operationalHealth.mockResolvedValue({ checked_at: '2026-01-01T00:00:00Z', backend: { status: 'healthy' },
+    databases: { authentication: 'available', signals: 'available', market_snapshots: 'available', news: 'available', whales: 'available' },
+    jobs: { signals: { enabled: false, running: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, last_completed_at: null, last_signal_generation_at: null, last_error_type: null, cycle_count: 0, failed_instrument_count: 0, notification_failure_count: 0, last_cycle: null },
+      news: { enabled: false, running: false, scheduler_status: 'disabled', availability: 'disabled', last_success_at: null, result_age_seconds: null, is_stale: false, last_error_type: null },
+      whales: { enabled: false, running: false, availability: 'disabled', last_error_type: null, exchanges: [] },
+      market_snapshots: { mode: 'on_demand', status: 'never_successful', last_success_at: null, last_attempt_at: null, result_age_seconds: null, cached_symbol_count: 0, symbols_with_last_error: 0 } },
+    market_data: { source_status_counts: { available: 0, stale: 0, unavailable: 0 } } });
   mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
   mocks.newsEvents.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
 });
@@ -97,11 +104,35 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByRole('heading', { name: 'Signal analytics' })).toBeInTheDocument();
   }, 15000);
 
+  it('shows backend health separately from disabled data jobs', async () => {
+    setDashboardDefaults();
+    renderAt();
+    expect(await screen.findByRole('heading', { name: 'Application and provider health' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(screen.getByText('never successful')).toBeInTheDocument();
+    expect(screen.getByText('signals: available')).toBeInTheDocument();
+  });
+
   it('shows a recoverable news API error', async () => {
     mocks.newsEvents.mockRejectedValue(new Error('News service unavailable'));
     renderAt('/news');
     expect(await screen.findByText('News events unavailable')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('renders news attribution, timestamps, rule labels, and the original source link', async () => {
+    mocks.newsEvents.mockResolvedValue({ items: [{ news_id: 'news-1', provider: 'gdelt_doc2', attribution: 'GDELT Project',
+      title: 'Bitcoin exchange reports incident', original_url: 'https://publisher.example/report', publisher_domain: 'publisher.example',
+      source_published_at: null, timestamp_provenance: 'GDELT observation time; publisher date unavailable',
+      gdelt_seen_at: '2026-01-01T00:00:00Z', collected_at: '2026-01-01T00:01:00Z', source_language: 'English', source_country: null,
+      category: 'exchange_disruption', importance: 'notable', market_risk: 'elevated', rationale: 'Title includes exchange incident language.',
+      rule_confidence: 0.8, freshness_status: 'fresh', evidence_status: 'single_source', event_group_id: null,
+      assets: [{ instrument_id: 'coingecko:bitcoin', symbol: 'BTC', matched_phrase: 'Bitcoin', evidence: 'exact_asset_name', rule_confidence: 0.98 }] }], limit: 25, offset: 0, total: 1 });
+    renderAt('/news');
+    const source = await screen.findByRole('link', { name: /Bitcoin exchange reports incident/ }, { timeout: 5000 });
+    expect(source).toHaveAttribute('href', 'https://publisher.example/report');
+    expect(await screen.findByText(/GDELT observation time; publisher date unavailable/)).toBeInTheDocument();
+    expect(screen.getByText(/BTC \(exact asset name\)/)).toBeInTheDocument();
+    expect(screen.getByText(/measured sentiment/i)).toBeInTheDocument();
   });
 
   it('shows an honest empty state when no news events are stored', async () => {
@@ -130,6 +161,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.latestSignals.mockRejectedValue(new Error('offline'));
     mocks.marketStatus.mockRejectedValue(new Error('offline'));
     mocks.newsStatus.mockRejectedValue(new Error('offline'));
+    mocks.operationalHealth.mockRejectedValue(new Error('offline'));
     renderAt();
     expect(await screen.findByText('Dashboard is offline')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();

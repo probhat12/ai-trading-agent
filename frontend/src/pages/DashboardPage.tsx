@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
-import type { Instrument, MarketSnapshot, MarketStatusItem, NewsStatus, SignalRecord } from '../api/contracts';
+import type { Instrument, MarketSnapshot, MarketStatusItem, NewsStatus, OperationalHealth, SignalRecord } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { InstrumentSearch } from '../components/InstrumentSearch';
 import { InstrumentWatchlist, type WatchlistResolution } from '../components/InstrumentWatchlist';
@@ -14,12 +14,13 @@ interface DashboardData {
   signals: SignalRecord[] | null;
   market: MarketStatusItem[] | null;
   news: NewsStatus | null;
-  errors: Partial<Record<'instruments' | 'crypto' | 'signals' | 'market' | 'news' | 'snapshots', string>>;
+  health: OperationalHealth | null;
+  errors: Partial<Record<'instruments' | 'crypto' | 'signals' | 'market' | 'news' | 'health' | 'snapshots', string>>;
   apiAvailable: boolean | null;
 }
 
 const initialData: DashboardData = {
-  instruments: null, crypto: null, snapshots: null, signals: null, market: null, news: null, errors: {}, apiAvailable: null,
+  instruments: null, crypto: null, snapshots: null, signals: null, market: null, news: null, health: null, errors: {}, apiAvailable: null,
 };
 
 function errorMessage(error: unknown) {
@@ -118,10 +119,10 @@ export function DashboardPage() {
     const version = ++loadVersion.current;
     setLoading(true);
     const results = await Promise.allSettled([
-      api.instruments(), api.cryptoTop(8), api.latestSignals(5), api.marketStatus(), api.newsStatus(),
+      api.instruments(), api.cryptoTop(8), api.latestSignals(5), api.marketStatus(), api.newsStatus(), api.operationalHealth(),
     ] as const);
     const next: DashboardData = { ...initialData, errors: {} };
-    const keyNames = ['instruments', 'crypto', 'signals', 'market', 'news'] as const;
+    const keyNames = ['instruments', 'crypto', 'signals', 'market', 'news', 'health'] as const;
     results.forEach((result, index) => {
       const key = keyNames[index];
       if (result.status === 'fulfilled') {
@@ -130,6 +131,7 @@ export function DashboardPage() {
         if (key === 'signals') next.signals = (result.value as { items: SignalRecord[] }).items;
         if (key === 'market') next.market = (result.value as { items: MarketStatusItem[] }).items;
         if (key === 'news') next.news = result.value as NewsStatus;
+        if (key === 'health') next.health = result.value as OperationalHealth;
       } else next.errors[key] = errorMessage(result.reason);
     });
     const fulfilled = results.filter((result) => result.status === 'fulfilled').length;
@@ -270,6 +272,16 @@ export function DashboardPage() {
       <section className="panel provider-panel">
         <div className="panel-heading"><div><span className="eyebrow">PROVIDER HEALTH</span><h2>News intelligence</h2></div><span className={`tag ${statusTone(data.news?.availability ?? 'unavailable')}`}>{data.news?.is_stale ? 'stale' : data.news?.enabled ? data.news.availability : 'disabled'}</span></div>
         {data.errors.news ? <ErrorState detail={data.errors.news} onRetry={() => void refreshDashboard()} /> : data.news ? <div className="provider-content"><div className="provider-stat"><strong>{data.news.cached_item_count}</strong><span>cached items</span></div><div className="provider-detail"><span>Last successful collection</span><strong>{formatDate(data.news.last_success_at)}</strong>{data.news.result_age_seconds !== null && <small>{ageLabel(data.news.result_age_seconds)}</small>}{data.news.is_stale && <small className="tone-short-text">Collection is stale or has not succeeded yet.</small>}</div>{data.news.last_error_type && <div className="warning-note"><span>!</span><p>Latest collection reported <strong>{data.news.last_error_type}</strong>. Previously collected items remain available.</p></div>}</div> : <EmptyState title="Provider status unavailable" detail="The API did not return news health information." />}
+      </section>
+      <section className="panel operational-panel">
+        <div className="panel-heading"><div><span className="eyebrow">INTEGRATION MONITORING</span><h2>Application and provider health</h2></div><span className={`tag ${statusTone(data.health?.backend.status ?? 'unavailable')}`}>{data.health?.backend.status ?? 'unknown'}</span></div>
+        {data.errors.health ? <ErrorState detail={data.errors.health} onRetry={() => void refreshDashboard()} /> : data.health ? <div className="operational-grid">
+          <div><strong>Signal scheduler</strong><span className={`tag ${statusTone(data.health.jobs.signals.availability)}`}>{data.health.jobs.signals.availability}</span><small>Last complete cycle: {formatDate(data.health.jobs.signals.last_success_at)}</small><small>Latest stored signal: {formatDate(data.health.jobs.signals.last_signal_generation_at)}</small>{data.health.jobs.signals.failed_instrument_count > 0 && <small className="tone-short-text">{data.health.jobs.signals.failed_instrument_count} instrument update failures observed</small>}{data.health.jobs.signals.last_error_type && <small className="tone-short-text">Latest scheduler error: {data.health.jobs.signals.last_error_type}</small>}</div>
+          <div><strong>News · GDELT</strong><span className={`tag ${statusTone(data.health.jobs.news.is_stale ? 'stale' : data.health.jobs.news.availability)}`}>{data.health.jobs.news.is_stale ? 'stale' : data.health.jobs.news.availability}</span><small>Last success: {formatDate(data.health.jobs.news.last_success_at)}</small>{data.health.jobs.news.last_error_type && <small className="tone-short-text">Latest provider error: {data.health.jobs.news.last_error_type}</small>}</div>
+          {data.health.jobs.whales.exchanges.map((exchange) => <div key={exchange.exchange}><strong>{exchange.exchange === 'hyperliquid' ? 'Hyperliquid' : 'Lighter'}</strong><span className={`tag ${statusTone(exchange.is_stale ? 'stale' : exchange.availability)}`}>{exchange.is_stale ? 'stale' : exchange.availability}</span><small>Last success: {formatDate(exchange.last_success_at)}</small>{exchange.last_error_type && <small className="tone-short-text">Latest provider error: {exchange.last_error_type}</small>}{exchange.exchange === 'hyperliquid' && data.health?.jobs.whales.hyperliquid_stream_status && <small>Public trade stream: {data.health?.jobs.whales.hyperliquid_stream_status}</small>}</div>)}
+          <div><strong>Binance snapshots</strong><span className={`tag ${statusTone(data.health.jobs.market_snapshots.status)}`}>{data.health.jobs.market_snapshots.status.replaceAll('_', ' ')}</span><small>On-demand · last success: {formatDate(data.health.jobs.market_snapshots.last_success_at)}</small>{data.health.jobs.market_snapshots.symbols_with_last_error > 0 && <small className="tone-short-text">{data.health.jobs.market_snapshots.symbols_with_last_error} cached symbols have a latest refresh error</small>}</div>
+          <div className="operational-databases"><strong>Storage checks</strong>{Object.entries(data.health.databases).map(([name, state]) => <span key={name}><i className={`status-dot ${state === 'available' ? 'dot-good' : 'dot-muted'}`} />{name.replaceAll('_', ' ')}: {state}</span>)}</div>
+        </div> : <EmptyState title="Health status unavailable" detail="The application could not retrieve component health details." />}
       </section>
     </div>
     <div className="dashboard-disclaimer"><span className="disclaimer-icon">ⓘ</span><p>Analysis and reference information only. No order execution or exchange account access. Always verify source data and timestamps before making decisions.</p></div>

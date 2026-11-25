@@ -233,3 +233,22 @@ def test_read_only_api_batch_contract_and_limit(monkeypatch, tmp_path):
         oversized = ",".join(f"coingecko:coin-{i}" for i in range(21))
         assert client.get("/market/snapshots", params={"instrument_ids": oversized}).status_code == 422
         assert client.post("/market/snapshots", json={}).status_code == 405
+
+
+def test_snapshot_health_summary_distinguishes_never_successful_and_stale(tmp_path):
+    from app.data.binance_snapshots import BinanceTickerSnapshot
+    repo = MarketSnapshotRepository(tmp_path / "signals.sqlite")
+    now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    assert repo.health_summary(now=now)["status"] == "never_successful"
+    repo.fail("BTCUSDT", "ProviderError", now=now)
+    failed = repo.health_summary(now=now)
+    assert failed["last_attempt_at"] is not None
+    assert failed["symbols_with_last_error"] == 1
+    snapshot = BinanceTickerSnapshot("BTCUSDT", 50000, None, None, None, None, None, None,
+                                     now, now)
+    repo.save("BTCUSDT", snapshot)
+    fresh = repo.health_summary(now=now + timedelta(seconds=10))
+    assert fresh["status"] == "available"
+    assert fresh["symbols_with_last_error"] == 0
+    stale = repo.health_summary(now=now + timedelta(minutes=6))
+    assert stale["status"] == "stale"

@@ -1,4 +1,4 @@
-import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsEvent, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleWallet } from './contracts';
+import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsEvent, NewsStatus, OperationalHealth, Page, SignalDetail, SignalRecord, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleWallet } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -194,6 +194,41 @@ function validateMarketStatus(value: unknown): { items: MarketStatusItem[] } {
   return { items };
 }
 
+function validateOperationalHealth(value: unknown): OperationalHealth {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !isObject(value.backend) || !isString(value.backend.status) ||
+      !isObject(value.databases) || !Object.values(value.databases).every(isString) || !isObject(value.jobs) ||
+      !isObject(value.jobs.signals) || !isObject(value.jobs.news) || !isObject(value.jobs.whales) ||
+      !isObject(value.jobs.market_snapshots) || !isObject(value.market_data) || !isObject(value.market_data.source_status_counts)) {
+    throw new Error('Invalid operational health');
+  }
+  const signal = value.jobs.signals;
+  if (typeof signal.enabled !== 'boolean' || typeof signal.running !== 'boolean' || !isString(signal.availability) ||
+      !isNullableTimestamp(signal.last_attempt_at) || !isNullableTimestamp(signal.last_success_at) ||
+      !isNullableTimestamp(signal.last_completed_at) || !isNullableTimestamp(signal.last_signal_generation_at) ||
+      !isNullableString(signal.last_error_type) || !Number.isInteger(signal.cycle_count) ||
+      !Number.isInteger(signal.failed_instrument_count) || !Number.isInteger(signal.notification_failure_count) || !(signal.last_cycle === null || isUnknownRecord(signal.last_cycle))) {
+    throw new Error('Invalid signal scheduler health');
+  }
+  const news = value.jobs.news;
+  if (typeof news.enabled !== 'boolean' || typeof news.running !== 'boolean' || !isString(news.scheduler_status) ||
+      !isString(news.availability) || !isNullableTimestamp(news.last_success_at) ||
+      !isNullableNumber(news.result_age_seconds) || typeof news.is_stale !== 'boolean' || !isNullableString(news.last_error_type)) {
+    throw new Error('Invalid news health');
+  }
+  const whales = value.jobs.whales;
+  if (typeof whales.enabled !== 'boolean' || typeof whales.running !== 'boolean' || !isString(whales.availability) ||
+      !isNullableString(whales.last_error_type) || !Array.isArray(whales.exchanges)) throw new Error('Invalid whale health');
+  const snapshot = value.jobs.market_snapshots;
+  if (!isString(snapshot.mode) || !isString(snapshot.status) || !isNullableTimestamp(snapshot.last_success_at) ||
+      !isNullableTimestamp(snapshot.last_attempt_at) || !isNullableNumber(snapshot.result_age_seconds) ||
+      !Number.isInteger(snapshot.cached_symbol_count) || !Number.isInteger(snapshot.symbols_with_last_error)) {
+    throw new Error('Invalid snapshot health');
+  }
+  const exchanges = whales.exchanges.map((entry) => validateWhaleHealth({ enabled: whales.enabled,
+    availability: whales.availability, last_error_type: whales.last_error_type, items: [entry] }).items[0]!);
+  return { ...value, jobs: { ...value.jobs, whales: { ...whales, exchanges } } } as unknown as OperationalHealth;
+}
+
 function validateNewsEvent(value: unknown): NewsEvent {
   if (!isObject(value) || !isString(value.news_id) || !isString(value.provider) || !isString(value.attribution) ||
       !isString(value.title) || !isString(value.original_url) || !isString(value.publisher_domain) ||
@@ -327,6 +362,7 @@ export const api = {
     getJson<MarketSnapshot[]>('/market/snapshots', validateMarketSnapshots,
       { instrument_ids: instrumentIds.join(',') }, options.signal),
   marketStatus: () => getJson('/market/status', validateMarketStatus),
+  operationalHealth: () => getJson<OperationalHealth>('/health', validateOperationalHealth),
   newsStatus: () => getJson('/news/status', validateNewsStatus),
   newsEvents: (params: { instrument_id?: string; category?: string; risk_level?: string; freshness?: 'fresh' | 'stale'; limit?: number; offset?: number } = {}, options: RequestOptions = {}) =>
     getJson('/news/events', (value) => validatePage(value, validateNewsEvent), { ...params }, options.signal),

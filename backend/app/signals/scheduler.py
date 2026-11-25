@@ -31,6 +31,14 @@ class SignalScheduler:
         self.owner_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4()}"
         self._cycle_lock = asyncio.Lock()
         self._stop = asyncio.Event()
+        self.last_attempt_at: datetime | None = None
+        self.last_success_at: datetime | None = None
+        self.last_completed_at: datetime | None = None
+        self.last_error_type: str | None = None
+        self.cycle_count = 0
+        self.failed_instrument_count = 0
+        self.notification_failure_count = 0
+        self.last_cycle: dict[str, int | str] | None = None
 
     async def start(self):
         """Run cycles until stopped; first cycle starts immediately."""
@@ -38,9 +46,10 @@ class SignalScheduler:
             while not self._stop.is_set():
                 try:
                     await self.run_once()
-                except Exception:
-                    # A failed cycle must not terminate future scheduling.
-                    pass
+                except Exception as exc:
+                    self.last_error_type = type(exc).__name__
+                    self.failed_instrument_count += 1
+                    logger.warning("Signal scheduler cycle failed: %s", type(exc).__name__)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=self.interval_seconds)
                 except asyncio.TimeoutError:
@@ -57,6 +66,7 @@ class SignalScheduler:
             return {"status": "overlap_skipped"}
         async with self._cycle_lock:
             now = datetime.now(timezone.utc)
+            self.last_attempt_at = now
             if not self.repository.acquire_scheduler_lease(self.owner_id, now=now, lease_seconds=self.lease_seconds):
                 return {"status": "owned_elsewhere"}
             generated = skipped = failed = 0
@@ -78,9 +88,39 @@ class SignalScheduler:
             except Exception:
                 # Keep the next scheduler cycle moving if lifecycle storage fails.
                 pass
-            await self.notifier.dispatch_pending()
+            notification_error = None
+            try:
+                await self.notifier.dispatch_pending()
+            except Exception as exc:
+                notification_error = type(exc).__name__
+                self.notification_failure_count += 1
+                logger.warning("Signal notification dispatch failed: %s", notification_error)
             self.repository.expire_due()
+            completed = datetime.now(timezone.utc)
+            self.last_completed_at = completed
+            self.cycle_count += 1
+            self.failed_instrument_count += failed
+            has_errors = bool(failed or notification_error)
+            self.last_cycle = {"status": "completed_with_errors" if has_errors else "completed",
+                               "generated": generated, "skipped": skipped, "failed": failed,
+                               "notification_failed": int(notification_error is not None)}
+            if failed or notification_error:
+                self.last_error_type = "InstrumentUpdateFailed" if failed else notification_error
+            else:
+                self.last_success_at = completed
+                self.last_error_type = None
             return {"status": "completed", "generated": generated, "skipped": skipped, "failed": failed}
+
+    def monitoring_status(self) -> dict[str, object]:
+        stamp = lambda value: value.isoformat() if value else None
+        return {"last_attempt_at": stamp(self.last_attempt_at),
+                "last_success_at": stamp(self.last_success_at),
+                "last_completed_at": stamp(self.last_completed_at),
+                "last_error_type": self.last_error_type,
+                "cycle_count": self.cycle_count,
+                "failed_instrument_count": self.failed_instrument_count,
+                "notification_failure_count": self.notification_failure_count,
+                "last_cycle": self.last_cycle}
 
     def _external_context(self, symbol: str, market_type: MarketType, now: datetime) -> tuple[str, ...]:
         """Append bounded, fresh context. This data never changes the rule decision or plan."""

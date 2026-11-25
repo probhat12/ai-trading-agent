@@ -137,6 +137,19 @@ export interface NewsStatus {
   stale_after_seconds: number;
 }
 
+export interface OperationalHealth {
+  checked_at: string;
+  backend: { status: string };
+  databases: Record<string, string>;
+  jobs: {
+    signals: { enabled: boolean; running: boolean; availability: string; last_attempt_at: string | null; last_success_at: string | null; last_completed_at: string | null; last_signal_generation_at: string | null; last_error_type: string | null; cycle_count: number; failed_instrument_count: number; notification_failure_count: number; last_cycle: Record<string, string | number> | null };
+    news: { enabled: boolean; running: boolean; scheduler_status: string; availability: string; last_success_at: string | null; result_age_seconds: number | null; is_stale: boolean; last_error_type: string | null };
+    whales: { enabled: boolean; running: boolean; availability: string; last_error_type: string | null; exchanges: WhaleHealth[]; hyperliquid_stream_status?: string; hyperliquid_stream_last_connected_at?: string | null };
+    market_snapshots: { mode: string; status: string; last_success_at: string | null; last_attempt_at: string | null; result_age_seconds: number | null; cached_symbol_count: number; symbols_with_last_error: number };
+  };
+  market_data: { source_status_counts: Record<string, number> };
+}
+
 export interface AuthUser {
   user_id: string;
   username: string;

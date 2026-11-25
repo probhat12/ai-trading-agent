@@ -84,6 +84,10 @@ def test_scheduler_skips_overlapping_cycles():
         await first
         return second
     assert asyncio.run(scenario()) == {"status": "overlap_skipped"}
+    status = scheduler.monitoring_status()
+    assert status["cycle_count"] == 1
+    assert status["last_completed_at"] is not None and status["last_success_at"] is not None
+    assert status["last_cycle"]["status"] == "completed"
 
 
 def test_scheduler_requires_completed_candles_before_analysis(monkeypatch, tmp_path):
@@ -165,3 +169,48 @@ def test_external_news_context_is_instrument_matched_fresh_and_labeled_not_senti
     assert reasons[0].startswith("NEWS CONTEXT")
     assert "not sentiment" in reasons[0] and "does not affect signal direction" in reasons[0]
     assert "publisher date unavailable" in reasons[0]
+
+
+def test_valid_fresh_candles_flow_through_scheduler_to_deduplicated_storage(monkeypatch, tmp_path):
+    from app.data import binance
+    from app.signals import scheduler as scheduler_module
+    from app.strategies.engine import AnalysisResult, DecisionDirection
+    now = datetime.now(timezone.utc)
+    hour_end = now.replace(minute=0, second=0, microsecond=0)
+    minute = now.minute // 15 * 15
+    quarter_end = now.replace(minute=minute, second=0, microsecond=0)
+
+    def batch(timeframe, end, count, step):
+        bars = []
+        first = end - step * count
+        for index in range(count):
+            opened = first + step * index
+            bars.append(OHLCVCandle(symbol="BTC/USDT", market_type=MarketType.CRYPTO,
+                timeframe=timeframe, open_time=opened, close_time=opened+step, received_at=now,
+                source="binance_spot", open=100, high=101, low=99, close=100, volume=1, is_closed=True))
+        return CandleBatch(candles=tuple(bars))
+
+    hourly = batch("1h", hour_end, 200, timedelta(hours=1))
+    fifteen = batch("15m", quarter_end, 200, timedelta(minutes=15))
+    class FakeBinance:
+        async def fetch_klines(self, symbol, timeframe, **kwargs):
+            return hourly if timeframe == "1h" else fifteen
+        async def aclose(self): pass
+    monkeypatch.setattr(binance, "BinanceMarketData", FakeBinance)
+    def analysis(*, hourly, fifteen_minute, now):
+        return AnalysisResult(symbol="BTC/USDT", market_type=MarketType.CRYPTO,
+            direction=DecisionDirection.WAIT, strategy_name="fixture-rule", generated_at=now,
+            trend_1h="neutral", indicators={}, data_sources={"1h":"binance_spot","15m":"binance_spot"},
+            data_as_of={"1h":hourly.candles[-1].close_time,"15m":fifteen_minute.candles[-1].close_time},
+            data_age_seconds={"1h":1,"15m":1}, reasons=("fixture analysis evidence",),
+            invalidation_conditions=("No trade plan exists while the decision is WAIT.",))
+    monkeypatch.setattr(scheduler_module, "analyze_market", analysis)
+    repo = SignalRepository(tmp_path / "signals.sqlite")
+    scheduler = SignalScheduler(repo, object())
+    assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "generated"
+    first = repo.list_signals(limit=10)[0][0]
+    assert first.direction.value == "WAIT"
+    assert "fixture analysis evidence" in first.reasons
+    assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "generated"
+    records, total = repo.list_signals(limit=10)
+    assert total == 1 and records[0].signal_id == first.signal_id

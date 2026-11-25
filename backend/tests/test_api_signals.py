@@ -27,3 +27,23 @@ def test_signal_api_create_list_detail_settings_and_market_status(monkeypatch,tm
         assert client.get("/notifications/settings").json()["wait_enabled"] is False
         assert client.get("/market/status").json()=={"items":[]}
         assert client.get("/signals/not-a-uuid").status_code==404
+
+
+def test_operational_health_is_protected_and_reports_independent_components(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "api.sqlite"))
+    monkeypatch.delenv("SIGNAL_SCHEDULER_ENABLED", raising=False)
+    monkeypatch.delenv("NEWS_INTELLIGENCE_ENABLED", raising=False)
+    monkeypatch.delenv("WHALE_INTELLIGENCE_ENABLED", raising=False)
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get("/health").status_code == 401
+        login(client)
+        response = client.get("/health")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["backend"]["status"] == "healthy"
+        assert body["databases"]["authentication"] == "available"
+        assert body["jobs"]["signals"]["availability"] == "disabled"
+        assert body["jobs"]["news"]["availability"] == "disabled"
+        assert body["jobs"]["whales"]["availability"] == "disabled"
+        assert body["jobs"]["market_snapshots"]["mode"] == "on_demand"
+        assert "path" not in str(body).lower()

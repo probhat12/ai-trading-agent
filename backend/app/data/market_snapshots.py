@@ -96,6 +96,24 @@ class MarketSnapshotRepository:
                 );
             """)
 
+    def health_summary(self, *, now: datetime | None = None) -> dict[str, Any]:
+        current = now or datetime.now(timezone.utc)
+        with self._db() as db:
+            rows = db.execute("SELECT fetched_at,last_error_at,last_error_type FROM market_snapshot_cache").fetchall()
+        successes = [_parse_dt(row["fetched_at"]) for row in rows if row["fetched_at"]]
+        attempts = [_parse_dt(row["last_error_at"] or row["fetched_at"]) for row in rows
+                    if row["last_error_at"] or row["fetched_at"]]
+        successes = [value for value in successes if value is not None]
+        attempts = [value for value in attempts if value is not None]
+        last_success = max(successes) if successes else None
+        age = (current - last_success).total_seconds() if last_success else None
+        return {"mode": "on_demand", "status": "never_successful" if age is None else
+                ("stale" if age < 0 or age > STALE_FOR.total_seconds() else "available"),
+                "last_success_at": _dt(last_success) if last_success else None,
+                "last_attempt_at": _dt(max(attempts)) if attempts else None,
+                "result_age_seconds": age, "cached_symbol_count": len(rows),
+                "symbols_with_last_error": sum(1 for row in rows if row["last_error_type"])}
+
     def get(self, symbol: str) -> dict[str, Any] | None:
         with self._db() as db:
             row = db.execute("SELECT * FROM market_snapshot_cache WHERE exchange_symbol=?", (symbol,)).fetchone()

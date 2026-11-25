@@ -14,6 +14,9 @@ A market analysis and notification application for cryptocurrency and forex. It 
 - Stage 7A — responsive read-only web dashboard foundation: implemented.
 - Stage 7B1 — paginated signal history and read-only lifecycle detail workspace: implemented.
 - Stage 7B5 — authentication and deployment security hardening: implemented; use the deployment checklist below.
+- Stage 7C/7C1 — read-only multi-exchange whale intelligence and live provider reliability: implemented with documented exchange coverage limits.
+- Stage 7D — signal/news reliability and contextual evidence: implemented; no calibrated confidence or profitability claims.
+- Stage 7E — end-to-end integration monitoring: implemented; use the authenticated health endpoint and final Android checklist for local verification.
 
 ## Market-data providers
 
@@ -273,3 +276,8 @@ The opt-in [Stage 7C whale intelligence service](docs/stage7c-whale-intelligence
 ## Stage 7D Signal & News Reliability
 
 See [the Stage 7D guide](docs/stage7d-signal-news-reliability.md) for signal evidence boundaries, contextual news and tracked-account data, stale-feed meaning, and GDELT limitations. News status reports stale collection separately from provider availability; the news page preserves original source URLs and separates publisher timestamps from GDELT observation timestamps.
+
+
+## Stage 7E End-to-End Integration & Monitoring
+
+The authenticated `GET /health` response summarizes backend/database liveness separately from signal, GDELT, whale-exchange, and on-demand Binance snapshot status. See [the Stage 7E integration and Android local-server guide](docs/stage7e-integration-monitoring.md) for the data-flow map, scheduler recovery boundaries, persistent storage requirements, monitoring semantics, and final Android checklist. The health endpoint is session-protected; it is not an unauthenticated container probe.

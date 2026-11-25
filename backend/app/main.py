@@ -29,7 +29,7 @@ from app.news.scheduler import NewsScheduler
 from app.whales.api import router as whales_router
 from app.whales.models import WhaleSettings
 from app.whales.repository import WhaleRepository
-from app.whales.service import WhaleService
+from app.whales.service import WhaleService, coverage_notes
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -159,6 +159,117 @@ if CORS_ORIGINS:
 app.include_router(auth_router)
 app.include_router(news_router)
 app.include_router(whales_router)
+
+@app.get("/health")
+def operational_health():
+    """Authenticated component status. Provider failures never make backend liveness ambiguous."""
+    now = datetime.now(timezone.utc)
+
+    def database_status(repository):
+        if repository is None:
+            return "unavailable"
+        try:
+            with repository._db() as db:
+                db.execute("SELECT 1").fetchone()
+            return "available"
+        except Exception:
+            return "unavailable"
+
+    databases = {
+        "authentication": database_status(getattr(app.state, "auth", None)),
+        "signals": database_status(getattr(app.state, "signals", None)),
+        "market_snapshots": database_status(getattr(app.state, "market_snapshot_repository", None)),
+        "news": database_status(getattr(app.state, "news_repository", None)),
+        "whales": database_status(getattr(app.state, "whale_repository", None)),
+    }
+    backend_status = "healthy" if databases["authentication"] == "available" and databases["signals"] == "available" else "degraded"
+
+    def task_running(task):
+        return bool(task is not None and not task.done())
+
+    signal_scheduler = getattr(app.state, "scheduler", None)
+    signal_enabled = signal_scheduler is not None
+    signal_job = {"enabled": signal_enabled,
+                  "running": task_running(getattr(app.state, "scheduler_task", None)),
+                  "availability": "disabled" if not signal_enabled else "running" if task_running(getattr(app.state, "scheduler_task", None)) else "unavailable",
+                  **(signal_scheduler.monitoring_status() if signal_scheduler else
+                     {"last_attempt_at": None, "last_success_at": None, "last_completed_at": None,
+                      "last_error_type": None, "cycle_count": 0, "failed_instrument_count": 0,
+                      "notification_failure_count": 0, "last_cycle": None})}
+    try:
+        latest_signals, _ = app.state.signals.list_signals(limit=1)
+        last_signal_generation = latest_signals[0].generated_at.isoformat() if latest_signals else None
+    except Exception:
+        last_signal_generation = None
+
+    news_settings = getattr(app.state, "news_settings", None)
+    news_repository = getattr(app.state, "news_repository", None)
+    news_task = getattr(app.state, "news_scheduler_task", None)
+    if news_repository is not None and news_settings is not None:
+        try:
+            news_job = news_repository.provider_status(now=now, enabled=news_settings.enabled,
+                                                       stale_after_hours=news_settings.stale_after_hours)
+        except Exception:
+            news_job = {"enabled": news_settings.enabled, "availability": "unavailable",
+                        "last_success_at": None, "result_age_seconds": None, "is_stale": True,
+                        "last_error_type": "StatusUnavailable"}
+    else:
+        news_job = {"enabled": bool(news_settings and news_settings.enabled), "availability": "unavailable",
+                    "last_success_at": None, "result_age_seconds": None,
+                    "is_stale": bool(news_settings and news_settings.enabled),
+                    "last_error_type": getattr(app.state, "news_startup_error", None) or "StorageUnavailable"}
+    news_job["running"] = task_running(news_task)
+    news_job["scheduler_status"] = "disabled" if not news_job["enabled"] else "running" if news_job["running"] else "unavailable"
+    if getattr(app.state, "news_startup_error", None):
+        news_job["availability"] = "unavailable"
+        news_job["last_error_type"] = app.state.news_startup_error
+
+    whale_settings = getattr(app.state, "whale_settings", None)
+    whale_repository = getattr(app.state, "whale_repository", None)
+    whale_task = getattr(app.state, "whale_task", None)
+    if whale_repository is not None and whale_settings is not None:
+        try:
+            exchanges = [item.model_dump(mode="json") for item in whale_repository.health(
+                enabled=whale_settings.enabled,
+                notes=coverage_notes(whale_settings))]
+            stale_after = whale_settings.refresh_interval_seconds * 3
+            for item in exchanges:
+                last = datetime.fromisoformat(item["last_success_at"]).astimezone(timezone.utc) if item["last_success_at"] else None
+                item["stale_after_seconds"] = stale_after
+                item["is_stale"] = bool(whale_settings.enabled and (last is None or (now-last).total_seconds() < 0 or (now-last).total_seconds() > stale_after))
+            whale_job = {"enabled": whale_settings.enabled, "running": task_running(whale_task),
+                         "scheduler_status": "disabled" if not whale_settings.enabled else "running" if task_running(whale_task) else "unavailable",
+                         "availability": "unavailable" if getattr(app.state, "whale_startup_error", None) else "available" if whale_settings.enabled else "disabled",
+                         "last_error_type": getattr(app.state, "whale_startup_error", None), "exchanges": exchanges}
+            if getattr(app.state, "whale_service", None) is not None:
+                whale_job["hyperliquid_stream_status"] = app.state.whale_service.stream_status
+                whale_job["hyperliquid_stream_last_connected_at"] = (app.state.whale_service.stream_last_connected_at.isoformat()
+                    if app.state.whale_service.stream_last_connected_at else None)
+        except Exception:
+            whale_job = {"enabled": bool(whale_settings and whale_settings.enabled), "running": task_running(whale_task),
+                         "availability": "unavailable", "last_error_type": "StatusUnavailable", "exchanges": []}
+    else:
+        whale_job = {"enabled": bool(whale_settings and whale_settings.enabled), "running": False,
+                     "availability": "unavailable", "last_error_type": getattr(app.state, "whale_startup_error", None) or "StorageUnavailable", "exchanges": []}
+
+    try:
+        snapshot_job = app.state.market_snapshot_repository.health_summary(now=now)
+    except Exception:
+        snapshot_job = {"mode": "on_demand", "status": "unavailable", "last_success_at": None,
+                        "last_attempt_at": None, "result_age_seconds": None, "cached_symbol_count": 0,
+                        "symbols_with_last_error": 0}
+    try:
+        market_rows = app.state.signals.market_status(now=now)
+        availability = {state: sum(1 for row in market_rows if row["availability"] == state)
+                        for state in ("available", "stale", "unavailable")}
+    except Exception:
+        availability = {"available": 0, "stale": 0, "unavailable": 0}
+
+    return {"checked_at": now.isoformat(), "backend": {"status": backend_status},
+            "databases": databases,
+            "jobs": {"signals": {**signal_job, "last_signal_generation_at": last_signal_generation},
+                     "news": news_job, "whales": whale_job, "market_snapshots": snapshot_job},
+            "market_data": {"source_status_counts": availability}}
 
 @app.get("/instruments/crypto/top")
 async def crypto_top(limit: int = Query(100, ge=1, le=100)):
