@@ -111,6 +111,26 @@ describe('read-only API client', () => {
     vi.useRealTimers();
   });
 
+  it('uses cookie sessions, carries CSRF tokens, and reports protected-session expiry', async () => {
+    const authUser = { user_id: 'u1', username: 'viewer-a', role: 'viewer', active: true, created_at: '2026-11-24T00:00:00Z' };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ user: authUser, csrf_token: 'csrf-value' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ user: authUser, csrf_token: 'csrf-value', expires_at: '2026-11-24T08:00:00Z' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'expired' }), { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await api.authSession()).user?.username).toBe('viewer-a');
+    expect((await api.authLogin('viewer-a', 'strong password')).csrf_token).toBe('csrf-value');
+    await api.authLogout('csrf-value');
+    const expired = vi.fn();
+    window.addEventListener('auth:expired', expired);
+    await expect(api.latestSignals()).rejects.toMatchObject({ status: 401 });
+    expect(expired).toHaveBeenCalledTimes(1);
+    window.removeEventListener('auth:expired', expired);
+    expect(fetchMock.mock.calls.every(([, options]) => (options as RequestInit).credentials === 'same-origin')).toBe(true);
+    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({ method: 'POST', headers: expect.objectContaining({ 'X-CSRF-Token': 'csrf-value' }) });
+  });
+
   it('reports HTTP and network failures with safe error kinds', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 503 })));
     await expect(api.newsStatus()).rejects.toMatchObject({ kind: 'http', status: 503 });

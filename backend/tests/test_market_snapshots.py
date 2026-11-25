@@ -11,6 +11,7 @@ from app.data.market_snapshots import MarketSnapshot, MarketSnapshotRepository, 
 from app.models.instruments import AssetClass, Availability, Instrument
 from fastapi.testclient import TestClient
 from app.main import app
+from conftest import login
 
 
 def ticker(symbol="BTCUSDT", *, close_time=None):
@@ -223,7 +224,8 @@ def test_read_only_api_batch_contract_and_limit(monkeypatch, tmp_path):
                                    fetched_at=datetime.now(timezone.utc), freshness_seconds=0) for item in ids]
         async def aclose(self): pass
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
         app.state.market_snapshot_service = FixedService()
         response = client.get("/market/snapshots", params={"instrument_ids": "coingecko:bitcoin"})
         assert response.status_code == 200

@@ -7,6 +7,7 @@ import type { Instrument } from '../api/contracts';
 
 vi.mock('../api/client', () => ({
   api: {
+    authSession: vi.fn(), authLogin: vi.fn(), authLogout: vi.fn(),
     instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
     latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), marketSnapshots: vi.fn(),
   },
@@ -34,6 +35,8 @@ function renderAt(path = '/') {
 beforeEach(() => {
   localValues.clear();
   Object.defineProperty(window, 'localStorage', { configurable: true, value: localStore });
+  mocks.authSession.mockResolvedValue({ user: { user_id: 'admin-1', username: 'test-admin', role: 'admin', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'test-csrf' });
+  mocks.authLogout.mockResolvedValue(true);
 });
 afterEach(() => { cleanup(); localValues.clear(); vi.clearAllMocks(); });
 
@@ -47,6 +50,32 @@ function setDashboardDefaults() {
   mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
 }
 
+describe('authenticated app shell', () => {
+  it('signs in, shows protected pages, and signs out', async () => {
+    mocks.authSession.mockResolvedValue({ user: null, csrf_token: null });
+    mocks.authLogin.mockResolvedValue({ user: { user_id: 'u1', username: 'viewer-a', role: 'viewer', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'csrf-value' });
+    setDashboardDefaults();
+    renderAt();
+    expect(await screen.findByRole('heading', { name: 'Sign in to Signal Desk' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'viewer-a' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'strong password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByRole('heading', { name: 'Sign in to Signal Desk' })).toBeInTheDocument();
+    expect(mocks.authLogout).toHaveBeenCalledWith('csrf-value');
+  });
+
+  it('returns to the login screen when a protected request reports an expired session', async () => {
+    mocks.authSession.mockResolvedValue({ user: { user_id: 'u1', username: 'viewer-a', role: 'viewer', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'csrf-value' });
+    setDashboardDefaults();
+    renderAt();
+    expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
+    window.dispatchEvent(new Event('auth:expired'));
+    expect(await screen.findByRole('heading', { name: 'Sign in to Signal Desk' })).toBeInTheDocument();
+  });
+});
+
 describe('dashboard foundation routes and states', () => {
   it('navigates to the dashboard and placeholder routes from primary navigation', async () => {
     mocks.instruments.mockResolvedValue([]);
@@ -56,6 +85,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.marketStatus.mockResolvedValue({ items: [] });
     mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
     renderAt();
+    await screen.findAllByRole('link', { name: 'Signals' });
     fireEvent.click(screen.getAllByRole('link', { name: 'Signals' })[0]!);
     expect(await screen.findByRole('heading', { name: 'Signals' })).toBeInTheDocument();
     expect(await screen.findByText('No signals match these filters')).toBeInTheDocument();
@@ -73,7 +103,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.marketStatus.mockResolvedValue({ items: [] });
     mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null });
     renderAt();
-    expect(screen.getByText('Connecting to market services')).toBeInTheDocument();
+    expect(await screen.findByText('Connecting to market services')).toBeInTheDocument();
     expect(await screen.findByText('No signals recorded yet')).toBeInTheDocument();
   });
 

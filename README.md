@@ -13,6 +13,7 @@ A market analysis and notification application for cryptocurrency and forex. It 
 - Stage 6 — GDELT-only news intelligence backend MVP: implemented.
 - Stage 7A — responsive read-only web dashboard foundation: implemented.
 - Stage 7B1 — paginated signal history and read-only lifecycle detail workspace: implemented.
+- Stage 7B5 — authentication and deployment security hardening: implemented; use the deployment checklist below.
 
 ## Market-data providers
 
@@ -180,7 +181,7 @@ Signals are created with `POST /signals`, normally by converting Stage 3 output 
 | `POST /notifications/dispatch?limit=20` | Dispatch pending outbox messages. |
 | `GET /notifications/outbox?status=&limit=&offset=` | Inspect delivery state without exposing credentials. |
 
-Instrument discovery routes from the prior stage remain available. This service has no authentication or tenant model yet; keep it bound to loopback or behind an authenticated, tenant-aware gateway before exposing it beyond a trusted local environment. The Android UI is not included. No exchange orders are placed and no profitability is claimed.
+Instrument discovery routes from the prior stage remain available. Stage 7B5 adds local account authentication and role-based operation controls; it does not provide tenant isolation. Keep this service private and do not expose it directly to the public internet. The Android UI is not included. No exchange orders are placed and no profitability is claimed.
 
 Lifecycle evaluation can be triggered explicitly through the evaluation route. An optional built-in asyncio scheduler now supports automatic analysis and lifecycle processing without an additional scheduler dependency. It is disabled by default. Set `SIGNAL_SCHEDULER_ENABLED=true` to start it with the API process; it analyzes the existing four crypto and six forex watchlist instruments from completed, fresh 1h and 15m data, persists the unchanged Stage 3 result, evaluates active LONG/SHORT signals, and dispatches the existing Telegram outbox. WAIT notifications retain their existing preference behavior. Missing, stale, incomplete, gapped, or provider-failed inputs do not create a signal.
 
@@ -218,7 +219,7 @@ The browser dashboard lives in `frontend/` and uses React, TypeScript, and Vite.
 
 The `/signals` workspace now reads paginated records from `GET /signals` (25 records per request) with direction, lifecycle status, exact symbol, market type, and creation date filters. `GET /signals/{signal_id}` powers a read-only detail route at `/signals/:signalId` with recorded analysis reasons, invalidation conditions, provider/source timestamps, indicators, and chronologically ordered lifecycle events. Filters reset pagination, the client validates response shapes, and superseded requests are aborted. WAIT records display that they have no entry/risk plan when their plan fields are null.
 
-The frontend only uses GET requests for these views. No signal creation, evaluation, invalidation, Telegram dispatch, exchange access, or order execution is exposed. News and analytics routes remain staged placeholders. The API currently has no authentication; keep the service and browser UI bound to a trusted local network.
+The frontend only uses GET requests for these views. No signal creation, evaluation, invalidation, Telegram dispatch, exchange access, or order execution is exposed. News and analytics routes remain staged placeholders. The browser requires a server-managed authenticated session; keep the service and browser UI on a private network.
 
 Run the backend and frontend locally in separate terminals:
 
@@ -233,9 +234,23 @@ npm ci
 npm run dev
 ```
 
-Vite binds to loopback and proxies `/api` to the local FastAPI service on port 8000. To change the API base, set `VITE_API_BASE_URL` to a public API origin/path; it is a build-time public URL and must never contain provider keys or secrets. Production hosting must use a same-origin reverse proxy or an explicitly configured API origin. The backend has no authentication, so keep it on a trusted local network and do not expose it publicly. The dashboard uses only GET requests and does not manage signals, lifecycle, notifications, or trading.
+Vite binds to loopback and proxies `/api` to the local FastAPI service on port 8000. To change the API base, set `VITE_API_BASE_URL` to a public API origin/path; it is a build-time public URL and must never contain provider keys or secrets. Production hosting must use a same-origin reverse proxy or an explicitly configured API origin. The backend requires authentication and should remain on a private network. Do not expose it directly to the public internet. The dashboard does not manage signals, lifecycle, notifications, or trading.
 
 Frontend verification from `frontend/`: `npm test`, `npm run typecheck`, and `npm run build`.
+
+## Stage 7B5: authentication and deployment security
+
+Application requests require a signed-in user except `POST /auth/login` and `GET /auth/session`; CORS preflight `OPTIONS` requests are handled by the configured origin allowlist. Sessions use opaque random tokens in an HttpOnly, SameSite=Strict cookie; only a SHA-256 verifier is stored in SQLite. Passwords use bcrypt hashes. Authenticated state-changing requests require the session CSRF token and an accepted request origin. Admins can create users, change roles, deactivate accounts, and use operational mutation endpoints; viewers can read shared analysis data and change their own password. This is a single shared workspace, not tenant isolation.
+
+On first startup, configure `AUTH_BOOTSTRAP_USERNAME` and `AUTH_BOOTSTRAP_PASSWORD`. The username must be 3–64 permitted characters, and the password must be 12–72 UTF-8 bytes. Once an active administrator exists, bootstrap values do not replace it. If the database contains users but no active administrator, startup fails so an operator can restore administrator access deliberately. Provision additional accounts through the authenticated `POST /auth/users` endpoint; never put passwords in source control or deployment logs.
+
+Use persistent, private storage for both SQLite databases. `AUTH_DB_PATH` selects the authentication database; by default it is `SIGNAL_DB_PATH` plus `.auth.sqlite3`. The auth database must not share the signal database path. The process creates the auth database with restrictive file permissions, but deployment operators must also restrict the containing volume and protect backups. Losing this database revokes all sessions and removes account records.
+
+Production startup requires `APP_ENV=production`, `APP_ALLOWED_ORIGINS`, and `APP_TRUSTED_HOSTS`. Set the origin list to exact HTTPS origins (comma-separated) and the trusted host list to exact hostnames (comma-separated, no wildcards). `AUTH_COOKIE_SECURE` defaults to `true` and must remain true in production. Set `CORS_ALLOWED_ORIGINS` only when a separate browser origin is required; it accepts exact origins and production entries must use HTTPS. A same-origin reverse proxy can leave CORS disabled. Terminate TLS at a trusted reverse proxy, forward only expected host/protocol values, and restrict network access to that proxy. Development may set `AUTH_COOKIE_SECURE=false` for local HTTP only.
+
+Authentication attempts are rate-limited per normalized username and client address; five failures within the active window trigger a 15-minute lock. Do not configure untrusted proxy forwarding that would let clients choose their recorded address. Session lifetime is eight hours; logout, password changes, account deactivation, and expiry revoke server-side sessions. Protect logs and avoid recording request bodies, credentials, cookies, or CSRF tokens. Security headers are set by the API.
+
+The API disables interactive documentation and OpenAPI routes in this deployment profile. Verify auth behavior with `cd backend && python -m pytest -q tests/test_auth_security.py`; run the relevant regression suite and frontend checks with the commands above before deploying. This release is not a substitute for external TLS, host firewalling, secure secret injection, backup protection, monitoring, or a security review. Keep the service private; no automatic trading or order execution is implemented.
 
 ## Stage 5: historical backtesting
 

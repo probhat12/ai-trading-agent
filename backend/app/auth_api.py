@@ -1,0 +1,249 @@
+"""Authentication endpoints and request-level authorization guards."""
+from __future__ import annotations
+
+import asyncio
+import os
+import secrets
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.responses import JSONResponse
+
+from app.auth import AuthenticationRepository, AuthUser, SESSION_HOURS, normalize_username, validate_password
+
+COOKIE_NAME = "__Host-signal_session"
+DEV_COOKIE_NAME = "signal_session"
+router = APIRouter(prefix="/auth", tags=["authentication"])
+
+
+def auth_database_path() -> str:
+    configured = os.getenv("AUTH_DB_PATH", "").strip()
+    if configured:
+        return configured
+    signal_path = os.getenv("SIGNAL_DB_PATH", "data/signals.sqlite3")
+    if signal_path == ":memory:":
+        raise RuntimeError("Set AUTH_DB_PATH to a persistent file when SIGNAL_DB_PATH is :memory:.")
+    return f"{signal_path}.auth.sqlite3"
+
+
+def cookie_name() -> str:
+    return COOKIE_NAME if os.getenv("AUTH_COOKIE_SECURE", "true").casefold() == "true" else DEV_COOKIE_NAME
+
+
+def _origin_list(variable: str) -> set[str]:
+    return {item.strip().rstrip("/") for item in os.getenv(variable, "").split(",") if item.strip()}
+
+
+def allowed_origins() -> set[str]:
+    return _origin_list("CORS_ALLOWED_ORIGINS") | _origin_list("APP_ALLOWED_ORIGINS")
+
+
+def _validate_origin_list(origins: set[str], variable: str, *, production: bool) -> None:
+    for origin in origins:
+        parsed = urlsplit(origin)
+        if origin == "*" or parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
+            raise RuntimeError(f"{variable} must contain exact HTTP(S) origins; wildcards and paths are forbidden.")
+        if production and parsed.scheme != "https":
+            raise RuntimeError(f"Production {variable} origins must use HTTPS.")
+
+
+def validate_origin_configuration() -> tuple[str, ...]:
+    origins = _origin_list("CORS_ALLOWED_ORIGINS")
+    app_origins = _origin_list("APP_ALLOWED_ORIGINS")
+    environment = os.getenv("APP_ENV", "development").casefold()
+    if environment not in {"development", "staging", "production"}:
+        raise RuntimeError("APP_ENV must be development, staging, or production.")
+    production = environment == "production"
+    secure = os.getenv("AUTH_COOKIE_SECURE", "true").casefold()
+    if secure not in {"true", "false"}:
+        raise RuntimeError("AUTH_COOKIE_SECURE must be true or false.")
+    if production and secure != "true":
+        raise RuntimeError("Production requires AUTH_COOKIE_SECURE=true.")
+    if secure == "false" and environment != "development":
+        raise RuntimeError("AUTH_COOKIE_SECURE=false is allowed only in development.")
+    _validate_origin_list(origins, "CORS_ALLOWED_ORIGINS", production=production)
+    _validate_origin_list(app_origins, "APP_ALLOWED_ORIGINS", production=production)
+    if production and (not os.getenv("APP_ALLOWED_ORIGINS") or not os.getenv("APP_TRUSTED_HOSTS")):
+        raise RuntimeError("Production requires explicit APP_ALLOWED_ORIGINS and APP_TRUSTED_HOSTS.")
+    return tuple(sorted(origins))
+
+
+class LoginPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class UserCreatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=12, max_length=72)
+    role: str = Field(pattern="^(admin|viewer)$")
+
+
+class UserUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str | None = Field(None, pattern="^(admin|viewer)$")
+    active: bool | None = None
+
+
+class PasswordChangePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=72)
+
+
+def user_from_request(request: Request) -> AuthUser:
+    user = getattr(request.state, "auth_user", None)
+    if user is None:
+        raise HTTPException(401, "Authentication required.")
+    return user
+
+
+def require_admin(request: Request) -> AuthUser:
+    user = user_from_request(request)
+    if user.role != "admin":
+        raise HTTPException(403, "Administrator access is required.")
+    return user
+
+
+def _request_origin(request: Request) -> str:
+    host = request.headers.get("host", "")
+    return f"{request.url.scheme}://{host}".rstrip("/")
+
+
+def _origin_is_allowed(request: Request) -> bool:
+    origin = request.headers.get("origin")
+    if not origin:
+        return False
+    normalized = origin.rstrip("/")
+    return secrets.compare_digest(normalized, _request_origin(request)) or normalized in allowed_origins()
+
+
+def _csrf_ok(request: Request, csrf_token: str) -> bool:
+    sent = request.headers.get("x-csrf-token", "")
+    return bool(sent and len(sent) <= 128 and secrets.compare_digest(sent, csrf_token))
+
+
+class AuthenticationMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
+        path = request.url.path
+        if path in {"/auth/login", "/auth/session"} or request.method == "OPTIONS":
+            return await call_next(request)
+        repository: AuthenticationRepository | None = getattr(request.app.state, "auth", None)
+        if repository is None:
+            return JSONResponse({"detail": "Authentication service unavailable."}, status_code=503)
+        token = request.cookies.get(cookie_name())
+        session = await asyncio.to_thread(repository.session_user, token)
+        if session is None:
+            return JSONResponse({"detail": "Authentication required."}, status_code=401)
+        user, csrf_token = session
+        request.state.auth_user = user
+        request.state.auth_csrf_token = csrf_token
+        if request.method not in {"GET", "HEAD"}:
+            if not _origin_is_allowed(request) or not _csrf_ok(request, csrf_token):
+                return JSONResponse({"detail": "Request origin or CSRF token was not accepted."}, status_code=403)
+            if path not in {"/auth/logout", "/auth/password"} and user.role != "admin":
+                return JSONResponse({"detail": "Administrator access is required."}, status_code=403)
+        return await call_next(request)
+
+
+def _set_session_cookie(response: Response, token: str, expires_at) -> None:
+    secure = os.getenv("AUTH_COOKIE_SECURE", "true").casefold() == "true"
+    response.set_cookie(cookie_name(), token, max_age=SESSION_HOURS * 3600,
+                        expires=expires_at, path="/", secure=secure,
+                        httponly=True, samesite="strict")
+
+
+@router.post("/login")
+async def login(payload: LoginPayload, request: Request, response: Response):
+    if request.headers.get("origin") and not _origin_is_allowed(request):
+        raise HTTPException(403, "Request origin was not accepted.")
+    address = request.client.host if request.client else "unknown"
+    repository: AuthenticationRepository = request.app.state.auth
+    user = await asyncio.to_thread(repository.authenticate, payload.username, payload.password, address)
+    if user is None:
+        normalized = payload.username.strip().casefold()[:64]
+        retry_after = repository.login_retry_after(normalized, address)
+        if retry_after is not None:
+            response.headers["Retry-After"] = str(retry_after)
+            raise HTTPException(429, "Too many sign-in attempts. Try again later.", headers={"Retry-After": str(retry_after)})
+        raise HTTPException(401, "Invalid username or password.")
+    token, csrf_token, expires_at = await asyncio.to_thread(repository.create_session, user.user_id)
+    _set_session_cookie(response, token, expires_at)
+    return {"user": user.public(), "csrf_token": csrf_token, "expires_at": expires_at.isoformat()}
+
+
+@router.get("/session")
+async def current_session(request: Request):
+    repository: AuthenticationRepository = request.app.state.auth
+    token = request.cookies.get(cookie_name())
+    session = await asyncio.to_thread(repository.session_user, token)
+    if session is None:
+        return {"user": None, "csrf_token": None, "expires_at": None}
+    user, csrf_token = session
+    return {"user": user.public(), "csrf_token": csrf_token}
+
+
+@router.post("/logout")
+async def logout(request: Request, response: Response):
+    repository: AuthenticationRepository = request.app.state.auth
+    await asyncio.to_thread(repository.revoke_session, request.cookies.get(cookie_name()))
+    response.delete_cookie(cookie_name(), path="/", secure=cookie_name() == COOKIE_NAME,
+                           httponly=True, samesite="strict")
+    return {"ok": True}
+
+
+@router.post("/password")
+async def change_password(payload: PasswordChangePayload, request: Request, response: Response):
+    user = user_from_request(request)
+    try:
+        validate_password(payload.new_password)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    repository: AuthenticationRepository = request.app.state.auth
+    session = await asyncio.to_thread(repository.change_password, user.user_id,
+                                      payload.current_password, payload.new_password)
+    if session is None:
+        raise HTTPException(401, "Current password was not accepted.")
+    token, csrf_token, expires_at = session
+    _set_session_cookie(response, token, expires_at)
+    return {"user": user.public(), "csrf_token": csrf_token, "expires_at": expires_at.isoformat()}
+
+
+@router.get("/users")
+async def list_users(request: Request):
+    require_admin(request)
+    users = await asyncio.to_thread(request.app.state.auth.list_users)
+    return {"items": [user.public() for user in users]}
+
+
+@router.post("/users", status_code=201)
+async def create_user(payload: UserCreatePayload, request: Request):
+    require_admin(request)
+    repository: AuthenticationRepository = request.app.state.auth
+    try:
+        user = await asyncio.to_thread(repository.create_user, payload.username,
+                                       payload.password, payload.role)
+    except ValueError as exc:
+        raise HTTPException(409 if "already exists" in str(exc) else 422, str(exc)) from exc
+    return user.public()
+
+
+@router.patch("/users/{user_id}")
+async def update_user(user_id: str, payload: UserUpdatePayload, request: Request):
+    actor = require_admin(request)
+    if user_id == actor.user_id:
+        raise HTTPException(400, "Administrators cannot change their own role or active state here.")
+    repository: AuthenticationRepository = request.app.state.auth
+    try:
+        user = await asyncio.to_thread(repository.update_user, user_id,
+                                       role=payload.role, active=payload.active)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if user is None:
+        raise HTTPException(404, "User not found.")
+    return user.public()

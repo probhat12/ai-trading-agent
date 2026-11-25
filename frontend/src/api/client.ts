@@ -1,4 +1,4 @@
-import type { Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus } from './contracts';
+import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -36,6 +36,7 @@ async function getJson<T>(path: string, validate: (value: unknown) => T,
       signal: controller.signal,
       credentials: 'same-origin',
     });
+    if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('auth:expired'));
     if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
     let payload: unknown;
     try {
@@ -57,6 +58,44 @@ async function getJson<T>(path: string, validate: (value: unknown) => T,
     window.clearTimeout(timeout);
     externalSignal?.removeEventListener('abort', abortFromCaller);
   }
+}
+
+async function postJson<T>(path: string, body: unknown, validate: (value: unknown) => T,
+  csrfToken?: string): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(buildApiUrl(path), {
+      method: 'POST', credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}) },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline');
+  }
+  if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
+  let payload: unknown;
+  try { payload = await response.json(); } catch { throw new ApiError('The API response was not valid JSON.', 'invalid_response'); }
+  try { return validate(payload); } catch { throw new ApiError('The API response did not match the expected schema.', 'invalid_response'); }
+}
+
+function validateAuthSession(value: unknown): AuthSession {
+  if (!isObject(value) || !(value.user === null || isObject(value.user)) ||
+      !(value.csrf_token === null || isString(value.csrf_token)) ||
+      !(value.expires_at === undefined || value.expires_at === null || isTimestamp(value.expires_at))) {
+    throw new Error('Invalid authentication session');
+  }
+  if (value.user !== null) {
+    const user = value.user;
+    if (!isString(user.user_id) || !isString(user.username) || !['admin', 'viewer'].includes(String(user.role)) ||
+        typeof user.active !== 'boolean' || !isTimestamp(user.created_at)) throw new Error('Invalid authenticated user');
+  }
+  return value as unknown as AuthSession;
+}
+
+function validateAuthLogin(value: unknown): AuthSession {
+  const parsed = validateAuthSession(value);
+  if (!parsed.user || !parsed.csrf_token) throw new Error('Invalid login response');
+  return parsed;
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -183,6 +222,12 @@ export interface RequestOptions { signal?: AbortSignal; }
 
 // All methods are GET-only; mutation endpoints are deliberately absent.
 export const api = {
+  authSession: () => getJson<AuthSession>('/auth/session', validateAuthSession),
+  authLogin: (username: string, password: string) => postJson('/auth/login', { username, password }, validateAuthLogin),
+  authLogout: (csrfToken: string) => postJson('/auth/logout', {}, (value) => {
+    if (!isObject(value) || value.ok !== true) throw new Error('Invalid logout response');
+    return true;
+  }, csrfToken),
   instruments: () => getJson('/instruments', (value) => {
     if (!Array.isArray(value)) throw new Error('Invalid instrument list');
     return value.map(validateInstrument);

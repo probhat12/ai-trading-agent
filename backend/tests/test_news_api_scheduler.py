@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 
 from app.main import app
+from conftest import login
 from app.news.classifier import classify_title
 from app.news.gdelt_doc import FetchResult
 from app.news.matching import match_title
@@ -25,7 +26,8 @@ def test_news_disabled_by_default_and_status_route(monkeypatch,tmp_path):
     monkeypatch.setenv("SIGNAL_DB_PATH",str(tmp_path/"api.sqlite"))
     monkeypatch.delenv("NEWS_INTELLIGENCE_ENABLED",raising=False)
     monkeypatch.delenv("SIGNAL_SCHEDULER_ENABLED",raising=False)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
         status=client.get("/news/status")
         assert status.status_code == 200
         assert status.json()["enabled"] is False
@@ -38,7 +40,8 @@ def test_news_api_filters_pagination_and_never_returns_article_body(monkeypatch,
     monkeypatch.setenv("SIGNAL_DB_PATH",str(tmp_path/"api.sqlite"))
     monkeypatch.delenv("NEWS_INTELLIGENCE_ENABLED",raising=False)
     monkeypatch.delenv("SIGNAL_SCHEDULER_ENABLED",raising=False)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
         now=datetime.now(timezone.utc)
         repo=app.state.news_repository
         token=repo.acquire_lease("fixture",now=now,lease_seconds=30)
@@ -64,7 +67,8 @@ def test_bad_news_configuration_fails_closed_without_blocking_app(monkeypatch,tm
     monkeypatch.setenv("SIGNAL_DB_PATH",str(tmp_path/"api.sqlite"))
     monkeypatch.setenv("NEWS_INTELLIGENCE_ENABLED","yes")
     monkeypatch.delenv("SIGNAL_SCHEDULER_ENABLED",raising=False)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
         status=client.get("/news/status").json()
         assert status["enabled"] is False
         assert status["availability"] == "unavailable"

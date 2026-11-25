@@ -125,3 +125,17 @@ export interface NewsStatus {
   last_error_type: string | null;
   next_request_at: string | null;
 }
+
+export interface AuthUser {
+  user_id: string;
+  username: string;
+  role: 'admin' | 'viewer';
+  active: boolean;
+  created_at: string;
+}
+
+export interface AuthSession {
+  user: AuthUser | null;
+  csrf_token: string | null;
+  expires_at?: string | null;
+}

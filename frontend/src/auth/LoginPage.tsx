@@ -1,0 +1,45 @@
+import { useState, type FormEvent } from 'react';
+import { ApiError } from '../api/client';
+import { useAuth } from './AuthContext';
+
+export function LoginPage() {
+  const { login } = useAuth();
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    setError(null);
+    try { await login(username, password); }
+    catch (reason) {
+      if (reason instanceof ApiError && reason.status === 401) setError('Username or password was not accepted.');
+      else if (reason instanceof ApiError && reason.status === 429) setError('Too many sign-in attempts. Wait before trying again.');
+      else setError(reason instanceof Error ? reason.message : 'Sign-in failed. Try again.');
+    } finally { setPending(false); setPassword(''); }
+  };
+
+  return <main className="auth-page">
+    <section className="auth-card" aria-labelledby="login-heading">
+      <span className="eyebrow">PRIVATE WORKSPACE</span>
+      <h1 id="login-heading">Sign in to Signal Desk</h1>
+      <p>Use an account provisioned by your workspace administrator.</p>
+      <form onSubmit={(event) => void submit(event)}>
+        <label htmlFor="login-username">Username</label>
+        <input id="login-username" autoComplete="username" required maxLength={64}
+          value={username} onChange={(event) => setUsername(event.target.value)} />
+        <label htmlFor="login-password">Password</label>
+        <input id="login-password" type="password" autoComplete="current-password" required maxLength={72}
+          value={password} onChange={(event) => setPassword(event.target.value)} />
+        {error && <p className="auth-error" role="alert">{error}</p>}
+        <button className="button auth-submit" type="submit" disabled={pending}>
+          {pending ? 'Signing in…' : 'Sign in'}
+        </button>
+      </form>
+      <small>Analysis workspace only · no account or order access</small>
+    </section>
+  </main>;
+}

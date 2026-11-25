@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 from app.main import app
+from conftest import login
 
 
 def payload(direction="LONG",symbol="BTC/USDT"):
@@ -10,7 +11,8 @@ def payload(direction="LONG",symbol="BTC/USDT"):
 
 def test_signal_api_create_list_detail_settings_and_market_status(monkeypatch,tmp_path):
     monkeypatch.setenv("SIGNAL_DB_PATH",str(tmp_path/"api.sqlite"))
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
         created=client.post("/signals",json=payload())
         assert created.status_code==201
         signal=created.json()["signal"]

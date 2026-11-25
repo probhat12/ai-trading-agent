@@ -4,7 +4,15 @@ import asyncio
 import os
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Query
+from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
+from app.auth import AuthenticationRepository
+from app.auth_api import (AuthenticationMiddleware, auth_database_path, router as auth_router,
+                          validate_origin_configuration)
 from app.data.instrument_registry import InstrumentRegistry
 from app.data.binance_snapshots import BinanceSpotSnapshots
 from app.data.market_snapshots import MarketSnapshotRepository, MarketSnapshotService, MAX_INSTRUMENTS
@@ -27,6 +35,13 @@ async def lifespan(app: FastAPI):
     except ValueError:
         news_settings = NewsSettings()
         news_config_error = "InvalidNewsConfiguration"
+    auth_path = auth_database_path()
+    signal_path = os.getenv("SIGNAL_DB_PATH", "data/signals.sqlite3")
+    if os.path.abspath(auth_path) == os.path.abspath(signal_path):
+        raise RuntimeError("AUTH_DB_PATH must be separate from SIGNAL_DB_PATH.")
+    app.state.auth = AuthenticationRepository(auth_path)
+    app.state.auth.ensure_bootstrap_admin(os.getenv("AUTH_BOOTSTRAP_USERNAME"),
+                                         os.getenv("AUTH_BOOTSTRAP_PASSWORD"))
     app.state.registry = InstrumentRegistry()
     app.state.signals = SignalRepository()
     app.state.market_snapshot_repository = MarketSnapshotRepository(app.state.signals.path)
@@ -73,7 +88,38 @@ async def lifespan(app: FastAPI):
         await app.state.market_snapshot_service.aclose()
         await app.state.registry.aclose()
 
-app = FastAPI(title="AI Trading Agent Instrument API", version="1.0", lifespan=lifespan)
+def _trusted_hosts() -> list[str]:
+    hosts = [item.strip() for item in os.getenv(
+        "APP_TRUSTED_HOSTS", "127.0.0.1,localhost,testserver").split(",") if item.strip()]
+    if not hosts or any("*" in host for host in hosts):
+        raise RuntimeError("APP_TRUSTED_HOSTS must list exact hostnames; wildcards are forbidden.")
+    return hosts
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        if request.url.scheme == "https":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return response
+
+
+CORS_ORIGINS = validate_origin_configuration()
+app = FastAPI(title="AI Trading Agent Instrument API", version="1.0", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(AuthenticationMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_trusted_hosts())
+if CORS_ORIGINS:
+    app.add_middleware(CORSMiddleware, allow_origins=list(CORS_ORIGINS), allow_credentials=True,
+                       allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+                       allow_headers=["Content-Type", "X-CSRF-Token"], max_age=600)
+app.include_router(auth_router)
 app.include_router(news_router)
 
 @app.get("/instruments/crypto/top")

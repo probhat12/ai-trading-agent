@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { DashboardPage } from '../pages/DashboardPage';
 import { PlaceholderPage } from '../pages/PlaceholderPage';
@@ -5,6 +6,8 @@ import { SignalsPage } from '../pages/SignalsPage';
 import { SignalDetailPage } from '../pages/SignalDetailPage';
 import { AnalyticsPage } from '../pages/AnalyticsPage';
 import { navigation } from './navigation';
+import { AuthProvider, useAuth } from '../auth/AuthContext';
+import { LoginPage } from '../auth/LoginPage';
 
 function Glyph({ name }: { name: string }) {
   const paths: Record<string, string> = {
@@ -30,8 +33,17 @@ function pageTitle(path: string) {
 }
 
 export function App() {
+  return <AuthProvider><AuthenticatedApp /></AuthProvider>;
+}
+
+function AuthenticatedApp() {
   const location = useLocation();
   const title = pageTitle(location.pathname);
+  const auth = useAuth();
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  if (auth.checking) return <main className="auth-page"><p role="status">Checking secure session…</p></main>;
+  if (auth.unavailable) return <main className="auth-page"><section className="auth-card"><h1>Sign-in service unavailable</h1><p>{auth.unavailable}</p><button className="button" onClick={auth.refresh}>Retry</button></section></main>;
+  if (!auth.user) return <LoginPage />;
   return <div className="app-frame">
     <aside className="sidebar">
       <a className="brand" href="/" aria-label="Signal Desk home">
@@ -49,9 +61,10 @@ export function App() {
       <header className="topbar">
         <div className="mobile-brand"><span className="brand-mark" aria-hidden="true"><span /><span /><span /></span><strong>Signal Desk</strong></div>
         <div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-sep">/</span><strong>{title}</strong></div>
-        <div className="topbar-right"><span className="local-badge"><span className="status-dot" />Local workspace</span><span className="analysis-badge">READ ONLY</span></div>
+        <div className="topbar-right"><span className="local-badge"><span className="status-dot" />{auth.user.username}</span><span className="analysis-badge">READ ONLY</span><button className="button button-subtle auth-logout" onClick={() => { setLogoutError(null); void auth.logout().catch((error: unknown) => setLogoutError(error instanceof Error ? error.message : 'Sign-out failed.')); }}>Sign out</button></div>
       </header>
       <div className="mobile-nav"><SidebarNav /></div>
+      {logoutError && <p className="auth-inline-error" role="alert">{logoutError}</p>}
       <Routes>
         <Route path="/" element={<DashboardPage />} />
         <Route path="/signals" element={<SignalsPage />} />

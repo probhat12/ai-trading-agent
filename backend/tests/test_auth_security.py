@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import bcrypt
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.auth_api import validate_origin_configuration
+from conftest import login
+
+
+def test_protected_apis_reject_anonymous_requests_and_session_probe_is_safe():
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get("/auth/session").json() == {"user": None, "csrf_token": None, "expires_at": None}
+        for path in ("/signals/latest", "/market/status", "/market/snapshots?instrument_ids=coingecko%3Abitcoin",
+                     "/news/status", "/notifications/settings"):
+            response = client.get(path)
+            assert response.status_code == 401, (path, response.text)
+        assert client.post("/signals", json={}).status_code == 401
+        assert client.get("/docs").status_code == 401
+        assert client.get("/openapi.json").status_code == 401
+
+
+def test_login_uses_private_cookie_and_logout_revokes_session():
+    with TestClient(app, base_url="https://testserver") as client:
+        response = login(client)
+        cookie = response.headers["set-cookie"]
+        assert "__Host-signal_session=" in cookie
+        assert "HttpOnly" in cookie and "Secure" in cookie and "SameSite=strict" in cookie
+        body = response.json()
+        assert body["user"]["role"] == "admin"
+        assert "correct horse battery staple 42" not in response.text
+        assert "password_hash" not in response.text and "session_token" not in response.text
+        assert client.get("/auth/session").json()["user"]["username"] == "workspace-admin"
+        with app.state.auth._db() as db:
+            password_hash = bytes(db.execute("SELECT password_hash FROM auth_users").fetchone()[0])
+        assert password_hash != b"correct horse battery staple 42"
+        assert bcrypt.checkpw(b"correct horse battery staple 42", password_hash)
+        assert client.get("/signals/latest").status_code == 200
+        logged_out = client.post("/auth/logout", json={})
+        assert logged_out.status_code == 200
+        assert client.get("/signals/latest").status_code == 401
+
+
+def test_csrf_role_authorization_and_user_deactivation_revoke_sessions():
+    with TestClient(app, base_url="https://testserver") as admin:
+        login(admin)
+        no_token = admin.post("/signals", json={}, headers={"Origin": "https://testserver", "X-CSRF-Token": ""})
+        assert no_token.status_code == 403
+        assert admin.post("/signals", json={}, headers={"Origin": "https://attacker.invalid"}).status_code == 403
+
+        created = admin.post("/auth/users", json={"username": "analyst-one",
+            "password": "a different strong password 97", "role": "viewer"})
+        assert created.status_code == 201
+        viewer_id = created.json()["user_id"]
+        assert "password" not in created.json() and "password_hash" not in created.json()
+        assert admin.get("/auth/users").status_code == 200
+        assert admin.patch(f"/auth/users/{admin.get('/auth/session').json()['user']['user_id']}",
+                           json={"active": False}).status_code == 400
+
+        with TestClient(app, base_url="https://testserver") as viewer:
+            login(viewer, "analyst-one", "a different strong password 97")
+            assert viewer.get("/signals/latest").status_code == 200  # shared workspace feed
+            assert viewer.get("/auth/users").status_code == 403
+            blocked = viewer.post("/notifications/dispatch", json={})
+            assert blocked.status_code == 403
+
+        disabled = admin.patch(f"/auth/users/{viewer_id}", json={"active": False})
+        assert disabled.status_code == 200
+        assert viewer.get("/signals/latest").status_code == 401
+
+
+def test_login_rate_limit_is_persistent_and_errors_do_not_disclose_account_state():
+    with TestClient(app, base_url="https://testserver") as client:
+        for _ in range(4):
+            response = client.post("/auth/login", json={"username": "workspace-admin", "password": "wrong password"})
+            assert response.status_code == 401
+            assert response.json()["detail"] == "Invalid username or password."
+        limited = client.post("/auth/login", json={"username": "workspace-admin", "password": "wrong password"})
+        assert limited.status_code == 429
+        assert int(limited.headers["retry-after"]) > 0
+
+
+def test_password_change_rotates_session_and_requires_csrf():
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
+        old_token = client.cookies.get("__Host-signal_session")
+        denied = client.post("/auth/password", json={"current_password": "correct horse battery staple 42",
+                              "new_password": "another secure phrase 55"},
+                             headers={"Origin": "https://testserver", "X-CSRF-Token": ""})
+        assert denied.status_code == 403
+        changed = client.post("/auth/password", json={"current_password": "correct horse battery staple 42",
+                                "new_password": "another secure phrase 55"})
+        assert changed.status_code == 200
+        assert client.cookies.get("__Host-signal_session") != old_token
+        assert client.get("/signals/latest").status_code == 200
+
+
+def test_expired_sessions_are_rejected_and_removed():
+    with TestClient(app, base_url="https://testserver") as client:
+        user = app.state.auth.list_users()[0]
+        token, _, expires_at = app.state.auth.create_session(
+            user.user_id, now=datetime.now(timezone.utc) - timedelta(hours=9))
+        client.cookies.set("__Host-signal_session", token, domain="testserver", path="/")
+        assert client.get("/signals/latest").status_code == 401
+        assert app.state.auth.session_user(token) is None
+        with app.state.auth._db() as db:
+            assert db.execute("SELECT 1 FROM auth_sessions").fetchone() is None
+        assert expires_at < datetime.now(timezone.utc)
+
+
+def test_production_rejects_insecure_or_wildcard_origin_configuration(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("AUTH_COOKIE_SECURE", "true")
+    monkeypatch.delenv("APP_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("APP_TRUSTED_HOSTS", raising=False)
+    with pytest.raises(RuntimeError, match="requires explicit"):
+        validate_origin_configuration()
+    monkeypatch.setenv("APP_ALLOWED_ORIGINS", "https://dashboard.example.com")
+    monkeypatch.setenv("APP_TRUSTED_HOSTS", "api.example.com")
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "*")
+    with pytest.raises(RuntimeError, match="wildcards"):
+        validate_origin_configuration()
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "http://dashboard.example.com")
+    with pytest.raises(RuntimeError, match="HTTPS"):
+        validate_origin_configuration()
+
+
+def test_first_startup_fails_closed_without_bootstrap_credentials(monkeypatch):
+    monkeypatch.delenv("AUTH_BOOTSTRAP_USERNAME", raising=False)
+    monkeypatch.delenv("AUTH_BOOTSTRAP_PASSWORD", raising=False)
+    with pytest.raises(RuntimeError, match="AUTH_BOOTSTRAP_USERNAME"):
+        with TestClient(app, base_url="https://testserver"):
+            pass
