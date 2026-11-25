@@ -26,6 +26,10 @@ from app.news.api import router as news_router
 from app.news.models import NewsSettings
 from app.news.repository import NewsRepository
 from app.news.scheduler import NewsScheduler
+from app.whales.api import router as whales_router
+from app.whales.models import WhaleSettings
+from app.whales.repository import WhaleRepository
+from app.whales.service import WhaleService
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -35,9 +39,15 @@ async def lifespan(app: FastAPI):
     except ValueError:
         news_settings = NewsSettings()
         news_config_error = "InvalidNewsConfiguration"
+    whale_config_error = None
+    try:
+        whale_settings = WhaleSettings.from_env()
+    except ValueError:
+        whale_settings = WhaleSettings()
+        whale_config_error = "InvalidWhaleConfiguration"
     auth_path = auth_database_path()
     signal_path = os.getenv("SIGNAL_DB_PATH", "data/signals.sqlite3")
-    if os.path.abspath(auth_path) == os.path.abspath(signal_path):
+    if os.path.realpath(auth_path) == os.path.realpath(signal_path):
         raise RuntimeError("AUTH_DB_PATH must be separate from SIGNAL_DB_PATH.")
     app.state.auth = AuthenticationRepository(auth_path)
     app.state.auth.ensure_bootstrap_admin(os.getenv("AUTH_BOOTSTRAP_USERNAME"),
@@ -54,6 +64,25 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         app.state.news_repository = None
         app.state.news_startup_error = type(exc).__name__
+    whale_path = os.getenv("WHALE_DB_PATH", "data/whales.sqlite3")
+    if os.path.realpath(whale_path) in {os.path.realpath(auth_path), os.path.realpath(signal_path)}:
+        raise RuntimeError("WHALE_DB_PATH must be separate from authentication and signal databases.")
+    app.state.whale_settings = whale_settings
+    app.state.whale_startup_error = whale_config_error
+    try:
+        app.state.whale_repository = WhaleRepository(whale_path)
+    except Exception as exc:
+        app.state.whale_repository = None
+        app.state.whale_startup_error = type(exc).__name__
+    app.state.whale_service = None
+    app.state.whale_task = None
+    if whale_settings.enabled and app.state.whale_repository is not None and app.state.whale_startup_error is None:
+        try:
+            app.state.whale_service = WhaleService(app.state.whale_repository, whale_settings)
+            app.state.whale_task = asyncio.create_task(app.state.whale_service.start(), name="whale-intelligence")
+        except Exception as exc:
+            app.state.whale_service = None
+            app.state.whale_startup_error = type(exc).__name__
     app.state.telegram = TelegramNotifier(app.state.signals)
     await app.state.telegram.dispatch_pending()
     app.state.scheduler = None
@@ -75,6 +104,12 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if app.state.whale_service is not None:
+            await app.state.whale_service.stop()
+            try:
+                await app.state.whale_task
+            except Exception:
+                pass
         if app.state.news_scheduler is not None:
             await app.state.news_scheduler.stop()
             try:
@@ -121,6 +156,7 @@ if CORS_ORIGINS:
                        allow_headers=["Content-Type", "X-CSRF-Token"], max_age=600)
 app.include_router(auth_router)
 app.include_router(news_router)
+app.include_router(whales_router)
 
 @app.get("/instruments/crypto/top")
 async def crypto_top(limit: int = Query(100, ge=1, le=100)):

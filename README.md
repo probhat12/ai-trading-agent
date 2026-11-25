@@ -265,3 +265,7 @@ python -m app.backtesting.cli --market crypto --symbol BTC/USDT \
 ```
 
 Use `--market forex --symbol EUR/USD` with server-side `TWELVEDATA_API_KEY`; choose costs explicitly when account-specific values are available. Default costs are documented illustrative assumptions, not observed spreads or actual account fees. Twelve Data range requests may be limited to 5,000 rows and current Basic quota is 8 credits/minute and 800/day; historical intraday availability is provider/account-dependent. Binance paging uses public IP rate limits and returns only Binance Spot history. See [docs/backtesting.md](docs/backtesting.md) for assumptions, dataset/closure limits, metrics, split design, CLI cost flags, and provider references.
+
+## Stage 7C whale intelligence
+
+The opt-in [Stage 7C whale intelligence service](docs/stage7c-whale-intelligence.md) monitors public Hyperliquid trades and cursor-paginated Lighter trades, plus exchange-reported positions and tracked-account liquidation data where available. It is separate from signal generation and strictly read-only. Collection is disabled unless `WHALE_INTELLIGENCE_ENABLED=true`; source coverage, configuration, limitations, and protected storage requirements are documented in the Stage 7C guide. Position lists are limited to tracked accounts and are not exchange-wide leaderboards.

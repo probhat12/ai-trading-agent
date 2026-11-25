@@ -5,6 +5,7 @@ import { PlaceholderPage } from '../pages/PlaceholderPage';
 import { SignalsPage } from '../pages/SignalsPage';
 import { SignalDetailPage } from '../pages/SignalDetailPage';
 import { AnalyticsPage } from '../pages/AnalyticsPage';
+import { WhalesPage } from '../pages/WhalesPage';
 import { navigation } from './navigation';
 import { AuthProvider, useAuth } from '../auth/AuthContext';
 import { LoginPage } from '../auth/LoginPage';
@@ -15,6 +16,7 @@ function Glyph({ name }: { name: string }) {
     pulse: 'M3 12h4l3-7 4 14 3-7h4',
     news: 'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5',
     chart: 'M4 19V5 M4 19h17 M8 15l3-4 3 2 5-7',
+    whale: 'M3 12c0-4 3-7 8-7 4 0 7 2 8 5l2-2v6l-3-1c-1 4-4 7-8 7-4 0-7-3-7-8z M8 10h.01 M14 10h.01 M6 18l-2 2 M17 18l2 2',
   };
   return <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name] ?? paths.grid} /></svg>;
 }
@@ -71,6 +73,7 @@ function AuthenticatedApp() {
         <Route path="/signals/:signalId" element={<SignalDetailPage />} />
         <Route path="/news" element={<PlaceholderPage title="News intelligence" eyebrow="MARKET CONTEXT" description="News event browsing is planned for Stage 7C. Provider status is available on the dashboard." />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/whales" element={<WhalesPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <footer className="page-footer"><span>Signals are informational analysis, not trading instructions.</span><span>Market prices may be indicative or delayed.</span></footer>

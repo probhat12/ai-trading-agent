@@ -139,3 +139,29 @@ export interface AuthSession {
   csrf_token: string | null;
   expires_at?: string | null;
 }
+
+export type WhaleExchange = 'hyperliquid' | 'lighter';
+export type WhaleEventKind = 'trade' | 'position_increase' | 'position_reduction' | 'liquidation';
+export interface WhaleEvent {
+  event_id: string; exchange: WhaleExchange; event_kind: WhaleEventKind; wallet: string | null;
+  instrument: string; direction: 'long' | 'short' | 'buy' | 'sell' | null; executed_size: number | null;
+  position_size: number | null; position_change: number | null; price: number | null; notional_usd: number | null;
+  occurred_at: string; observed_at: string; source: string; source_reference: string | null;
+  quality: string; alert: boolean; alert_reason: string | null; repeat_count: number;
+  details: Record<string, string | number | boolean | null>;
+}
+export interface WhalePosition {
+  exchange: WhaleExchange; wallet: string; instrument: string; direction: 'long' | 'short'; size: number;
+  entry_price: number | null; mark_price: number | null; notional_usd: number | null; observed_at: string;
+  source: string; verified: true;
+}
+export interface WhaleWallet {
+  wallet_id: string; exchange: WhaleExchange; address: string; label: string | null; active: boolean;
+  first_seen_at: string; last_seen_at: string;
+}
+export interface WhaleHealth {
+  exchange: WhaleExchange; enabled: boolean; availability: string; last_attempt_at: string | null;
+  last_success_at: string | null; last_event_at: string | null; event_count: number; tracked_wallet_count: number;
+  public_trade_stream_status?: string; public_trade_stream_last_connected_at?: string | null; public_trade_stream_error_type?: string | null;
+  last_error_type: string | null; coverage_note: string;
+}

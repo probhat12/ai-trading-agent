@@ -1,4 +1,4 @@
-import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus } from './contracts';
+import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsStatus, Page, SignalDetail, SignalRecord, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleWallet } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -72,6 +72,19 @@ async function postJson<T>(path: string, body: unknown, validate: (value: unknow
   } catch {
     throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline');
   }
+  if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('auth:expired'));
+  if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
+  let payload: unknown;
+  try { payload = await response.json(); } catch { throw new ApiError('The API response was not valid JSON.', 'invalid_response'); }
+  try { return validate(payload); } catch { throw new ApiError('The API response did not match the expected schema.', 'invalid_response'); }
+}
+
+async function patchJson<T>(path: string, body: unknown, validate: (value: unknown) => T, csrfToken: string): Promise<T> {
+  let response: Response;
+  try { response = await fetch(buildApiUrl(path), { method: 'PATCH', credentials: 'same-origin',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); }
+  catch { throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline'); }
+  if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('auth:expired'));
   if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
   let payload: unknown;
   try { payload = await response.json(); } catch { throw new ApiError('The API response was not valid JSON.', 'invalid_response'); }
@@ -207,6 +220,43 @@ function validateMarketSnapshots(value: unknown): MarketSnapshot[] {
   });
 }
 
+function validateWhaleEvent(value: unknown): WhaleEvent {
+  if (!isObject(value) || !isString(value.event_id) || !['hyperliquid', 'lighter'].includes(String(value.exchange)) ||
+      !['trade', 'position_increase', 'position_reduction', 'liquidation'].includes(String(value.event_kind)) ||
+      !isNullableString(value.wallet) || !isString(value.instrument) || !isNullableTimestamp(value.occurred_at) ||
+      !isTimestamp(value.observed_at) || !isString(value.source) || !isString(value.quality) ||
+      typeof value.alert !== 'boolean' || !Number.isInteger(value.repeat_count) || !isObject(value.details)) throw new Error('Invalid whale event');
+  return value as unknown as WhaleEvent;
+}
+function validateWhalePosition(value: unknown): WhalePosition {
+  if (!isObject(value) || !['hyperliquid', 'lighter'].includes(String(value.exchange)) || !isString(value.wallet) ||
+      !isString(value.instrument) || !['long', 'short'].includes(String(value.direction)) || !isNumberRecord({size: value.size}) ||
+      !isTimestamp(value.observed_at) || !isString(value.source) || value.verified !== true) throw new Error('Invalid whale position');
+  return value as unknown as WhalePosition;
+}
+function validateWhaleWallet(value: unknown): WhaleWallet {
+  if (!isObject(value) || !isString(value.wallet_id) || !['hyperliquid', 'lighter'].includes(String(value.exchange)) ||
+      !isString(value.address) || !isNullableString(value.label) || typeof value.active !== 'boolean' ||
+      !isTimestamp(value.first_seen_at) || !isTimestamp(value.last_seen_at)) throw new Error('Invalid tracked wallet');
+  return value as unknown as WhaleWallet;
+}
+function validateWhaleHealth(value: unknown): { enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[] } {
+  if (!isObject(value) || typeof value.enabled !== 'boolean' || !isString(value.availability) ||
+      !isNullableString(value.last_error_type) || !Array.isArray(value.items)) throw new Error('Invalid whale health');
+  const items = value.items.map((entry): WhaleHealth => {
+    if (!isObject(entry) || !['hyperliquid', 'lighter'].includes(String(entry.exchange)) ||
+        typeof entry.enabled !== 'boolean' || !isString(entry.availability) || !isNullableTimestamp(entry.last_attempt_at) ||
+        !isNullableTimestamp(entry.last_success_at) || !isNullableTimestamp(entry.last_event_at) ||
+        !Number.isInteger(entry.event_count) || !Number.isInteger(entry.tracked_wallet_count) ||
+        !isNullableString(entry.last_error_type) || !isString(entry.coverage_note) ||
+        !(entry.public_trade_stream_status === undefined || isString(entry.public_trade_stream_status)) ||
+        !(entry.public_trade_stream_last_connected_at === undefined || isNullableTimestamp(entry.public_trade_stream_last_connected_at)) ||
+        !(entry.public_trade_stream_error_type === undefined || isNullableString(entry.public_trade_stream_error_type))) throw new Error('Invalid whale health item');
+    return entry as unknown as WhaleHealth;
+  });
+  return {...value, items} as unknown as { enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[] };
+}
+
 export interface SignalQuery {
   limit?: number;
   offset?: number;
@@ -258,4 +308,19 @@ export const api = {
       { instrument_ids: instrumentIds.join(',') }, options.signal),
   marketStatus: () => getJson('/market/status', validateMarketStatus),
   newsStatus: () => getJson('/news/status', validateNewsStatus),
+  whaleHealth: () => getJson('/whales/health', validateWhaleHealth),
+  whaleEvents: (params: { exchange?: WhaleExchange; event_kind?: WhaleEventKind; wallet?: string; instrument?: string; alerts_only?: boolean; limit?: number; offset?: number } = {}) =>
+    getJson('/whales/events', (value) => validatePage(value, validateWhaleEvent), { ...params, alerts_only: params.alerts_only === undefined ? undefined : String(params.alerts_only) }),
+  whalePositions: () => getJson('/whales/positions', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items) || !isString(value.coverage)) throw new Error('Invalid whale positions');
+    return { items: value.items.map(validateWhalePosition), coverage: value.coverage };
+  }),
+  whaleWallets: () => getJson('/whales/wallets', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid tracked wallets');
+    return value.items.map(validateWhaleWallet);
+  }),
+  addWhaleWallet: (body: { exchange: WhaleExchange; address: string; label?: string }, csrfToken: string) =>
+    postJson('/whales/wallets', body, validateWhaleWallet, csrfToken),
+  setWhaleWalletActive: (walletId: string, active: boolean, csrfToken: string) =>
+    patchJson(`/whales/wallets/${encodeURIComponent(walletId)}`, { active }, validateWhaleWallet, csrfToken),
 };

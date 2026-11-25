@@ -432,3 +432,46 @@ h1, h2, p { margin-top: 0; }
 .auth-logout { min-height: 36px; padding: 0 9px; font-size: 9px; }
 .auth-inline-error { padding: 0 20px; }
 @media (max-width: 430px) { .auth-card { padding: 21px; } .auth-logout { min-width: 0; } }
+
+/* Stage 7C read-only whale intelligence */
+.whale-status-grid { display: grid; grid-template-columns: 1fr; gap: 10px; margin-bottom: 14px; }
+.whale-health p, .whale-subnote, .whale-muted { color: #8190a0; font-size: 10px; line-height: 1.55; }
+.whale-health-title, .whale-event-head, .whale-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 9px; }
+.whale-health-title strong, .whale-panel-heading h2, .whale-section-title { color: #e2eaf1; font-size: 13px; font-weight: 600; }
+.whale-panel-heading h2 { margin: 0; }
+.whale-health-meta { display: flex; flex-wrap: wrap; gap: 7px 14px; color: #728293; font-size: 9px; }
+.whale-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 18px; }
+.whale-main, .whale-side { min-width: 0; }
+.whale-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+.whale-filters label, .whale-wallet-form { display: flex; min-width: 0; flex-direction: column; gap: 6px; color: #8a99a9; font: 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.whale-filters input:not([type=checkbox]), .whale-filters select, .whale-wallet-form input, .whale-wallet-form select { width: 100%; min-height: 40px; padding: 0 9px; border: 1px solid #263341; border-radius: 7px; background: #0c131a; color: #d8e2ea; font: 10px Inter, ui-sans-serif, system-ui, sans-serif; color-scheme: dark; }
+.whale-filters .whale-check { flex-direction: row; align-items: center; }
+.whale-section-title { margin: 0 0 10px; }
+.whale-event-list, .whale-position-list, .whale-wallet-list { display: flex; flex-direction: column; gap: 8px; }
+.whale-event { padding: 13px; }
+.whale-event-head > div { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px; }
+.whale-event-head > div > strong { color: #e7eef4; font-size: 13px; }
+.whale-event-head time { color: #748496; font-size: 9px; text-align: right; }
+.whale-event-values { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin-top: 13px; color: #cad4dd; font-size: 10px; }
+.whale-event-values > span { display: flex; min-width: 0; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.whale-event-values small, .whale-position small { color: #718193; font: 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.whale-event-values code, .whale-event-foot code, .whale-wallet code { overflow-wrap: anywhere; color: #91a2b3; font: 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.whale-event-foot { display: flex; justify-content: space-between; gap: 8px; margin-top: 12px; color: #718193; font-size: 8px; }
+.whale-note { margin: 12px 2px; color: #748394; font-size: 9px; line-height: 1.6; }
+.whale-position, .whale-wallet { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 0; border-top: 1px solid var(--line-soft); }
+.whale-position > div, .whale-wallet > div { display: flex; min-width: 0; flex-direction: column; gap: 5px; }
+.whale-position strong, .whale-wallet strong { color: #dce5ed; font-size: 10px; }
+.whale-position > span { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: #dce5ed; font-size: 9px; white-space: nowrap; }
+.whale-position i { padding: 2px 4px; border-radius: 3px; color: #8eddbd; background: rgba(76,214,162,.08); font: normal 7px ui-monospace, monospace; text-transform: uppercase; }
+.whale-position i.short { color: #f08c91; background: rgba(240,128,131,.08); }
+.whale-wallet > div { flex: 1; }
+.whale-wallet .button { min-height: 32px; padding: 0 7px; font-size: 8px; }
+.whale-wallet-form { margin: 12px 0; }
+.whale-wallet-form [role=alert] { margin: 0; }
+.tone-good-text { color: var(--mint); font-size: 9px; }
+@media (min-width: 700px) {
+  .whale-status-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .whale-layout { grid-template-columns: minmax(0,1.5fr) minmax(280px,.8fr); align-items: start; }
+  .whale-filters { grid-template-columns: repeat(5,minmax(0,1fr)); }
+  .whale-event-values { grid-template-columns: minmax(0,1.5fr) repeat(5,minmax(0,1fr)); }
+}
