@@ -6,6 +6,7 @@ import { WhalesPage } from '../pages/WhalesPage';
 
 vi.mock('../api/client', () => ({ api: {
   whaleHealth: vi.fn(), whaleEvents: vi.fn(), whalePositions: vi.fn(), whaleWallets: vi.fn(),
+  whaleStorage: vi.fn(), whaleSummaries: vi.fn(),
   addWhaleWallet: vi.fn(), setWhaleWalletActive: vi.fn(),
 } }));
 vi.mock('../auth/AuthContext', () => ({ useAuth: () => ({ user: { role: 'admin' }, csrfToken: 'csrf-test' }) }));
@@ -24,7 +25,10 @@ const event: WhaleEvent = { event_id: 'hl:1', exchange: 'hyperliquid', event_kin
   source: 'public trades websocket', source_reference: '0xhash', quality: 'exchange_reported', alert: false,
   alert_reason: null, repeat_count: 3, details: {} };
 const position: WhalePosition = { exchange: 'hyperliquid', wallet: '0xabc', instrument: 'BTC', direction: 'long', size: 2,
-  entry_price: 40000, mark_price: null, notional_usd: 100000, observed_at: '2026-11-24T10:01:00Z',
+  entry_price: 40000, mark_price: null, notional_usd: 100000,
+      leverage: 5,
+      estimated_margin_usd: 20000,
+      observed_at: '2026-11-24T10:01:00Z',
   source: 'clearinghouseState', verified: true };
 const wallet: WhaleWallet = { wallet_id: 'w1', exchange: 'hyperliquid', address: '0xabc', label: null, active: true,
   first_seen_at: '2026-11-24T10:00:00Z', last_seen_at: '2026-11-24T10:00:00Z' };
@@ -33,6 +37,8 @@ function setup() {
   apiMock.whaleEvents.mockResolvedValue({ items: [event], limit: 100, offset: 0, total: 1 });
   apiMock.whalePositions.mockResolvedValue({ items: [position], coverage: 'tracked accounts only' });
   apiMock.whaleWallets.mockResolvedValue([wallet]);
+  apiMock.whaleStorage.mockResolvedValue({ status: { database_bytes: 1000000, wal_bytes: 0, shared_memory_bytes: 0, total_bytes: 1000000, archive_bytes: 0, archive_files: 0, event_count: 1, oldest_event_at: null, newest_event_at: null, summary_buckets: 1, oldest_summary_at: null, retention_days: 2, max_database_mb: 2048, over_cap: false, bytes_per_event: 1000 }, cleanup_plan: { retention_days: 2, cutoff: '2026-01-01T00:00:00Z', events_eligible: 0, summaries_eligible: 0, newest_event_at: null, archive_dir: 'data/whale-archive', delete_performed: false }, retention: { days: 2, auto_prune: false, min_trade_usd: 100000, archive_dir: 'data/whale-archive', note: 'manual' } });
+  apiMock.whaleSummaries.mockResolvedValue([]);
   return render(<WhalesPage />);
 }
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
@@ -54,6 +60,8 @@ describe('whale intelligence dashboard', () => {
     apiMock.whaleEvents.mockResolvedValue({ items: [], limit: 100, offset: 0, total: 0 });
     apiMock.whalePositions.mockResolvedValue({ items: [], coverage: 'tracked accounts only' });
     apiMock.whaleWallets.mockResolvedValue([]);
+    apiMock.whaleStorage.mockResolvedValue({ status: { database_bytes: 0, wal_bytes: 0, shared_memory_bytes: 0, total_bytes: 0, archive_bytes: 0, archive_files: 0, event_count: 0, oldest_event_at: null, newest_event_at: null, summary_buckets: 0, oldest_summary_at: null, retention_days: 2, max_database_mb: 2048, over_cap: false, bytes_per_event: null }, cleanup_plan: { retention_days: 2, cutoff: '2026-01-01T00:00:00Z', events_eligible: 0, summaries_eligible: 0, newest_event_at: null, archive_dir: 'data/whale-archive', delete_performed: false }, retention: { days: 2, auto_prune: false, min_trade_usd: 100000, archive_dir: 'data/whale-archive', note: 'manual' } });
+    apiMock.whaleSummaries.mockResolvedValue([]);
     const first = render(<WhalesPage />);
     expect(await screen.findByText('No matching activity')).toBeInTheDocument();
     first.unmount();

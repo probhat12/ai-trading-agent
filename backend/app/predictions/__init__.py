@@ -1,0 +1,1 @@
+"""Live market prediction helpers. Predictions are analysis, not trading signals."""

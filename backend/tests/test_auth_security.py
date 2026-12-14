@@ -11,6 +11,11 @@ from app.auth_api import validate_origin_configuration
 from conftest import login
 
 
+@pytest.fixture(autouse=True)
+def _production_auth(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+
+
 def test_protected_apis_reject_anonymous_requests_and_session_probe_is_safe():
     with TestClient(app, base_url="https://testserver") as client:
         assert client.get("/auth/session").json() == {"user": None, "csrf_token": None, "expires_at": None}
@@ -134,3 +139,32 @@ def test_first_startup_fails_closed_without_bootstrap_credentials(monkeypatch):
     with pytest.raises(RuntimeError, match="AUTH_BOOTSTRAP_USERNAME"):
         with TestClient(app, base_url="https://testserver"):
             pass
+
+
+def test_development_requires_explicit_opt_in_for_the_auth_bypass(monkeypatch):
+    """A missing APP_ENV must fail closed instead of exposing an unauthenticated API."""
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.delenv("AUTH_DEV_BYPASS", raising=False)
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get("/signals/latest").status_code == 401
+    monkeypatch.setenv("AUTH_DEV_BYPASS", "true")
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get("/signals/latest").status_code == 200
+
+
+def test_liveness_is_public_but_component_health_requires_authentication():
+    with TestClient(app, base_url="https://testserver") as client:
+        live = client.get("/livez")
+        assert live.status_code == 200
+        assert live.json() == {"status": "ok"}
+        assert client.get("/health").status_code == 401
+
+
+def test_production_refuses_to_start_without_api_rate_limit(monkeypatch):
+    from app.security import require_production_rate_limit
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("API_RATE_LIMIT_PER_MINUTE", "0")
+    with pytest.raises(RuntimeError, match="API_RATE_LIMIT_PER_MINUTE"):
+        require_production_rate_limit()
+    monkeypatch.setenv("API_RATE_LIMIT_PER_MINUTE", "300")
+    assert require_production_rate_limit() == 300

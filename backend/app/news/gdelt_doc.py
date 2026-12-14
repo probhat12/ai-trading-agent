@@ -96,7 +96,7 @@ def normalize_article(row: object) -> NewsArticle:
 
 class GDELTDocClient:
     def __init__(self, *, client: httpx.AsyncClient | None = None, sleeper=asyncio.sleep,
-                 timeout_seconds: float = 10.0):
+                 timeout_seconds: float = 20.0):
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         self.client = client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True)

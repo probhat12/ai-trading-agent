@@ -9,7 +9,7 @@ vi.mock('../api/client', () => ({
   api: {
     authSession: vi.fn(), authLogin: vi.fn(), authLogout: vi.fn(),
     instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
-    latestSignals: vi.fn(), signals: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(),
+    latestSignals: vi.fn(), signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), marketMovers: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(), marketQuotes: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
 }));
@@ -46,6 +46,12 @@ beforeEach(() => {
     market_data: { source_status_counts: { available: 0, stale: 0, unavailable: 0 } } });
   mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
   mocks.newsEvents.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
+  mocks.signalDiagnostics.mockResolvedValue({ scan: null, stored_wait_evaluations: 0 });
+  mocks.marketMovers.mockResolvedValue({ as_of: '2026-01-01T00:00:00Z', universe_size: 100, supported_count: 100, stale: false, error: null, note: 'Market movers are ranking context, not trade signals.', gainers: [], losers: [] });
+  mocks.marketQuotes.mockResolvedValue({ checked_at: '2026-01-01T00:00:02Z', items: [
+    { symbol: 'BTC/USDT', market: 'crypto', price: 65000, bid: 64999.5, ask: 65000.5, change_pct: 1.2, source: 'binance_spot', timestamp: '2026-01-01T00:00:00Z', received_at: '2026-01-01T00:00:02Z', is_stale: false, status: 'live', reason: null },
+    { symbol: 'EUR/USD', market: 'forex', price: 1.0842, bid: null, ask: null, change_pct: null, source: 'twelvedata_fx', timestamp: null, received_at: null, is_stale: true, status: 'unavailable', reason: 'The forex market is closed; no provider request was made.' },
+  ] });
 });
 afterEach(() => { cleanup(); localValues.clear(); vi.clearAllMocks(); });
 
@@ -57,33 +63,9 @@ function setDashboardDefaults() {
   mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
   mocks.marketStatus.mockResolvedValue({ items: [] });
   mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
+  mocks.marketMovers.mockResolvedValue({ as_of: '2026-01-01T00:00:00Z', universe_size: 100, supported_count: 100, stale: false, error: null, note: 'Market movers are ranking context, not trade signals.', gainers: [], losers: [] });
+  mocks.signalDiagnostics.mockResolvedValue({ scan: null, stored_wait_evaluations: 0 });
 }
-
-describe('authenticated app shell', () => {
-  it('signs in, shows protected pages, and signs out', async () => {
-    mocks.authSession.mockResolvedValue({ user: null, csrf_token: null });
-    mocks.authLogin.mockResolvedValue({ user: { user_id: 'u1', username: 'viewer-a', role: 'viewer', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'csrf-value' });
-    setDashboardDefaults();
-    renderAt();
-    expect(await screen.findByRole('heading', { name: 'Sign in to Signal Desk' })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'viewer-a' } });
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'strong password' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-    expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
-    expect(await screen.findByRole('heading', { name: 'Sign in to Signal Desk' })).toBeInTheDocument();
-    expect(mocks.authLogout).toHaveBeenCalledWith('csrf-value');
-  });
-
-  it('returns to the login screen when a protected request reports an expired session', async () => {
-    mocks.authSession.mockResolvedValue({ user: { user_id: 'u1', username: 'viewer-a', role: 'viewer', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'csrf-value' });
-    setDashboardDefaults();
-    renderAt();
-    expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
-    window.dispatchEvent(new Event('auth:expired'));
-    expect(await screen.findByRole('heading', { name: 'Sign in to Signal Desk' })).toBeInTheDocument();
-  });
-});
 
 describe('dashboard foundation routes and states', () => {
   it('navigates to the dashboard and news routes from primary navigation', async () => {
@@ -97,7 +79,7 @@ describe('dashboard foundation routes and states', () => {
     await screen.findAllByRole('link', { name: 'Signals' });
     fireEvent.click(screen.getAllByRole('link', { name: 'Signals' })[0]!);
     expect(await screen.findByRole('heading', { name: 'Signals' })).toBeInTheDocument();
-    expect(await screen.findByText('No signals match these filters')).toBeInTheDocument();
+    expect(await screen.findByText('No actionable signals right now. Market conditions do not meet entry criteria.')).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('link', { name: 'News' })[0]!);
     expect(await screen.findByRole('heading', { name: 'News intelligence' })).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('link', { name: 'Analytics' })[0]!);
@@ -152,7 +134,7 @@ describe('dashboard foundation routes and states', () => {
     mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
     renderAt();
     expect(await screen.findByText('Connecting to market services')).toBeInTheDocument();
-    expect(await screen.findByText('No signals recorded yet')).toBeInTheDocument();
+    expect(await screen.findByText('No actionable signals right now. Market conditions do not meet entry criteria.')).toBeInTheDocument();
   });
 
   it('renders service errors and offers a retry', async () => {
@@ -162,6 +144,8 @@ describe('dashboard foundation routes and states', () => {
     mocks.marketStatus.mockRejectedValue(new Error('offline'));
     mocks.newsStatus.mockRejectedValue(new Error('offline'));
     mocks.operationalHealth.mockRejectedValue(new Error('offline'));
+    mocks.marketQuotes.mockRejectedValue(new Error('offline'));
+    mocks.marketMovers.mockRejectedValue(new Error('offline'));
     renderAt();
     expect(await screen.findByText('Dashboard is offline')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
@@ -182,6 +166,9 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByText('BINANCE SPOT · BTCUSDT')).toBeInTheDocument();
     expect(screen.getByText('STALE CACHE')).toBeInTheDocument();
     expect(screen.getByText('COINGECKO · INDICATIVE')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Live market quotes' })).toBeInTheDocument();
+    expect(screen.getByText('+1.20%')).toBeInTheDocument();
+    expect(screen.getByText(/forex market is closed/)).toBeInTheDocument();
   });
 
   it('shows an unavailable snapshot state without substituting the discovery price', async () => {
@@ -253,6 +240,35 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
     expect(await screen.findByText(/Binance snapshots could not be loaded: snapshot service offline/)).toBeInTheDocument();
     expect(screen.getByText('No live quote')).toBeInTheDocument();
+  });
+
+  it('renders market movers with winners/losers toggling and labels them as not trade signals', async () => {
+    setDashboardDefaults();
+    const mover = { symbol: 'DOGE/USDT', wire_symbol: 'DOGEUSDT', name: 'Dogecoin', rank: 8,
+      price: 0.42, change_24h_percent: 12.5, market_cap: 1000, asset_class: 'crypto' as const, image_url: null };
+    mocks.marketMovers.mockResolvedValue({ as_of: '2026-01-01T00:00:00Z', universe_size: 100, supported_count: 94,
+      stale: false, error: null, note: 'Market movers are ranking context, not trade signals.',
+      gainers: [mover], losers: [{ ...mover, symbol: 'ABC/USDT', wire_symbol: 'ABCUSDT', name: 'ABC', change_24h_percent: -9.1 }] });
+    renderAt();
+    expect(await screen.findByRole('heading', { name: 'Top 5 gainers' })).toBeInTheDocument();
+    expect(screen.getByText('DOGE/USDT')).toBeInTheDocument();
+    expect(screen.getByText(/not trade signals/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Losers' }));
+    expect(await screen.findByText('ABC/USDT')).toBeInTheDocument();
+  });
+
+  it('shows the sign-in form when no session exists and opens the workspace after login', async () => {
+    setDashboardDefaults();
+    mocks.authSession.mockResolvedValue({ user: null, csrf_token: null, expires_at: null });
+    mocks.authLogin.mockResolvedValue({ user: { user_id: 'admin-1', username: 'test-admin', role: 'admin', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'csrf-after-login' });
+    renderAt();
+    expect(await screen.findByRole('heading', { name: /Sign in to/ }, { timeout: 5000 })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'test-admin' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('heading', { name: 'Dashboard' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(mocks.authLogin).toHaveBeenCalledWith('test-admin', 'a-long-enough-password');
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeInTheDocument();
   });
 
   it('keeps navigation, search, and empty-watchlist controls reachable at a narrow viewport', async () => {

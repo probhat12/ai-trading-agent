@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import socket
 import uuid
@@ -10,6 +11,8 @@ from datetime import datetime, timezone
 from .adapters import HyperliquidAdapter, LighterAdapter
 from .models import WhaleExchange, WhaleSettings
 from .repository import WhaleRepository
+
+logger = logging.getLogger(__name__)
 
 
 class WhaleService:
@@ -25,6 +28,7 @@ class WhaleService:
         self.stream_status = "disabled" if not settings.enabled else "not_started"
         self.stream_error_type: str | None = None
         self.stream_last_connected_at: datetime | None = None
+        self.last_prune_at: datetime | None = None
 
     def set_stream_status(self, status: str, error_type: str | None):
         self.stream_status = status
@@ -46,7 +50,8 @@ class WhaleService:
                     break
             now = datetime.now(timezone.utc)
             self.repository.save_batch(WhaleExchange.HYPERLIQUID, events=batch, positions=[],
-                                       attempted_at=now, succeeded_at=now)
+                                       attempted_at=now, succeeded_at=now,
+                                       min_trade_usd=self.settings.min_trade_usd)
 
     async def _run_public_stream(self):
         lease_name = "hyperliquid_public_trade_stream"
@@ -105,7 +110,10 @@ class WhaleService:
             heartbeat = asyncio.create_task(renew_lease(), name="whale-poll-lease")
             try:
                 wallets = self.repository.list_wallets(active_only=True)
-                for exchange, adapter in ((WhaleExchange.HYPERLIQUID, self.hyperliquid), (WhaleExchange.LIGHTER, self.lighter)):
+                exchanges = [(WhaleExchange.HYPERLIQUID, self.hyperliquid)]
+                if self.settings.lighter_enabled:
+                    exchanges.append((WhaleExchange.LIGHTER, self.lighter))
+                for exchange, adapter in exchanges:
                     if lost_lease.is_set():
                         break
                     now = datetime.now(timezone.utc)
@@ -121,6 +129,7 @@ class WhaleService:
                                 settings=self.settings, wallets=selected, cursors=cursors, now=now)
                         self.repository.save_batch(exchange, events=events, positions=positions, attempted_at=now,
                             complete_wallets=complete, large_position_usd=self.settings.large_position_usd,
+                            min_trade_usd=self.settings.min_trade_usd,
                             succeeded_at=datetime.now(timezone.utc))
                         for address, cursor in next_cursors.items():
                             self.repository.set_cursor(exchange, address, cursor, now)
@@ -147,6 +156,31 @@ class WhaleService:
                     await self.collect_once()
                 except Exception:
                     pass
+                now = datetime.now(timezone.utc)
+                if self.last_prune_at is None or (now - self.last_prune_at).total_seconds() >= 3600:
+                    try:
+                        storage = self.repository.storage_status(
+                            max_database_mb=self.settings.max_database_mb)
+                        logger.info("Whale storage: %.1f MB database (%s events, %s summary buckets)",
+                                    storage["total_bytes"] / 1048576, storage["event_count"],
+                                    storage["summary_buckets"])
+                        if storage["over_cap"]:
+                            logger.warning("Whale database exceeds the configured cap of %s MB",
+                                           self.settings.max_database_mb)
+                    except Exception as exc:
+                        logger.warning("Whale storage status failed: %s", type(exc).__name__)
+                    if self.settings.auto_prune:
+                        try:
+                            # Opt-in only: verified backup, then verified archive, then delete.
+                            summary = self.repository.archive_and_prune(now=now)
+                            if summary.get("archived"):
+                                logger.info("Whale archive pruned %s events into %s",
+                                            summary["archived"], summary["archive_path"])
+                            if summary.get("verified") is False:
+                                logger.warning("Whale archive skipped: %s", summary.get("reason"))
+                        except Exception as exc:
+                            logger.warning("Whale archive/prune failed: %s", type(exc).__name__)
+                    self.last_prune_at = now
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), self.settings.refresh_interval_seconds)
                 except asyncio.TimeoutError:
@@ -168,7 +202,8 @@ class WhaleService:
 
 
 def coverage_notes(settings: WhaleSettings) -> dict[WhaleExchange, str]:
+    threshold = f"${settings.min_trade_usd:,.0f}"
     return {
-        WhaleExchange.HYPERLIQUID: "Continuous public trades WebSocket for configured coins; counterparties are exchange-reported. Current positions and user fills, including explicit liquidation markers when returned, are queried only for tracked wallets. Position rankings cover tracked wallets, not all accounts.",
-        WhaleExchange.LIGHTER: "Cursor-paginated public trades for configured market IDs and public positions for tracked account indexes. Liquidation history is unavailable without an authorization token; no credentials are configured or used. Rankings are not exchange-wide.",
+        WhaleExchange.HYPERLIQUID: f"Continuous public trades WebSocket for configured coins. Only trades at or above {threshold} are stored as events; smaller trades are folded into hourly per-instrument summaries. Only the aggressor address is stored, not the passive counterparty. Current positions and user fills, including explicit liquidation markers when returned, are queried only for tracked wallets. Position rankings cover tracked wallets, not all accounts.",
+        WhaleExchange.LIGHTER: f"Cursor-paginated public trades for configured market IDs and public positions for tracked account indexes. Only trades at or above {threshold} are stored as events (smaller trades are summarized hourly), and only the bid-side account is persisted. Liquidation history is unavailable without an authorization token; no credentials are configured or used. Rankings are not exchange-wide.",
     }

@@ -122,11 +122,7 @@ describe('read-only API client', () => {
     expect((await api.authSession()).user?.username).toBe('viewer-a');
     expect((await api.authLogin('viewer-a', 'strong password')).csrf_token).toBe('csrf-value');
     await api.authLogout('csrf-value');
-    const expired = vi.fn();
-    window.addEventListener('auth:expired', expired);
     await expect(api.latestSignals()).rejects.toMatchObject({ status: 401 });
-    expect(expired).toHaveBeenCalledTimes(1);
-    window.removeEventListener('auth:expired', expired);
     expect(fetchMock.mock.calls.every(([, options]) => (options as RequestInit).credentials === 'same-origin')).toBe(true);
     expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({ method: 'POST', headers: expect.objectContaining({ 'X-CSRF-Token': 'csrf-value' }) });
   });

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api/client';
-import type { WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleWallet } from '../api/contracts';
+import type { WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleTradeSummary, WhaleWallet } from '../api/contracts';
 import { useAuth } from '../auth/AuthContext';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
@@ -9,7 +9,9 @@ const timestamp = (value: string) => new Date(value).toLocaleString();
 
 export function WhalesPage() {
   const auth = useAuth();
-  const [health, setHealth] = useState<{ enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[] } | null>(null);
+  const [health, setHealth] = useState<{ enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[]; min_trade_usd?: number; auto_prune?: boolean; storage?: WhaleStorage['status'] } | null>(null);
+  const [storage, setStorage] = useState<WhaleStorage | null>(null);
+  const [summaries, setSummaries] = useState<WhaleTradeSummary[]>([]);
   const [events, setEvents] = useState<WhaleEvent[]>([]);
   const [positions, setPositions] = useState<WhalePosition[]>([]);
   const [wallets, setWallets] = useState<WhaleWallet[]>([]);
@@ -35,8 +37,9 @@ export function WhalesPage() {
     setLoading(true); setError(null);
     Promise.all([api.whaleHealth(), api.whaleEvents({ exchange: exchange || undefined, event_kind: kind || undefined,
       wallet: walletFilter.trim() || undefined, instrument: instrumentFilter.trim() || undefined,
-      alerts_only: alertsOnly, limit: 100, offset }), api.whalePositions(), api.whaleWallets()])
-      .then(([h, e, p, w]) => { if (!active) return; setHealth(h); setEvents(e.items); setEventTotal(e.total); setPositions(p.items); setWallets(w); })
+      alerts_only: alertsOnly, limit: 100, offset }), api.whalePositions(), api.whaleWallets(),
+      api.whaleStorage(), api.whaleSummaries()])
+      .then(([h, e, p, w, s, sm]) => { if (!active) return; setHealth(h); setEvents(e.items); setEventTotal(e.total); setPositions(p.items); setWallets(w); setStorage(s); setSummaries(sm); })
       .catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : 'Whale intelligence could not be loaded.'); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -79,15 +82,22 @@ export function WhalesPage() {
         <h2 className="whale-section-title">Activity history</h2>
         {loading ? <div className="panel"><LoadingState label="Loading whale activity" /></div> : !events.length ? <div className="panel"><EmptyState title="No matching activity" detail="Activity appears after an exchange update or when tracked accounts have qualifying events." /></div> : <div className="whale-event-list">{events.map((item) => <article className="panel whale-event" key={item.event_id}>
           <div className="whale-event-head"><div><strong>{item.instrument}</strong><span className="tag tone-muted">{item.exchange}</span><span className="tag tone-muted">{item.event_kind.replaceAll('_', ' ')}</span>{item.alert && <span className="tag tone-warn">Alert</span>}</div><time>{timestamp(item.occurred_at)}</time></div>
-          <div className="whale-event-values"><span><small>Wallet</small><code>{item.wallet ?? 'Unavailable'}</code></span><span><small>Direction</small>{item.direction ?? 'Unspecified'}</span>{item.event_kind === 'position_increase' || item.event_kind === 'position_reduction' ? <><span><small>Signed position change</small>{item.position_change ?? 'Unavailable'}</span><span><small>Current position size</small>{item.position_size ?? 'Unavailable'}</span></> : <span><small>Executed size</small>{item.executed_size ?? 'Unavailable'}</span>}<span><small>Price</small>{item.price === null ? 'Unavailable' : item.price.toLocaleString()}</span><span><small>Notional</small>{money(item.notional_usd)}</span></div>
+          <div className="whale-event-values"><span><small>Wallet</small><code>{item.wallet ?? 'Unavailable'}</code></span><span><small>Direction</small>{item.direction ?? 'Unspecified'}</span>{item.event_kind === 'position_increase' || item.event_kind === 'position_reduction' ? <><span><small>Signed position change</small>{item.position_change ?? 'Unavailable'}</span><span><small>Current position size</small>{item.position_size ?? 'Unavailable'}</span></> : <span><small>Executed size</small>{item.executed_size ?? 'Unavailable'}</span>}<span><small>Price</small>{item.price === null ? 'Unavailable' : item.price.toLocaleString()}</span><span><small>Executed trade notional</small>{money(item.notional_usd)}</span></div>
           <div className="whale-event-foot"><span>{item.quality.replaceAll('_', ' ')} · {item.source} · {item.repeat_count} matching wallet events</span>{item.source_reference && <code>{item.source_reference}</code>}</div>
         </article>)}</div>}
         {eventTotal > 100 && <nav className="pagination" aria-label="Whale event pages"><button className="button" disabled={offset === 0 || loading} onClick={() => setOffset((n) => Math.max(0, n - 100))}>← Previous</button><span>Page {Math.floor(offset / 100) + 1} of {Math.ceil(eventTotal / 100)}</span><button className="button" disabled={offset + 100 >= eventTotal || loading} onClick={() => setOffset((n) => n + 100)}>Next →</button></nav>}
         <p className="whale-note">Trade volume is not treated as an open position. Position changes are derived only from successive exchange-reported account snapshots. Labels identify tracked accounts only and make no claim about identity or insider status.</p>
       </div>
       <aside className="whale-side">
+        <section className="panel"><div className="whale-panel-heading"><h2>Storage and retention</h2><span>{storage ? `${(storage.status.total_bytes / 1048576).toFixed(1)} MB` : 'Unavailable'}</span></div>
+          {!storage ? <p className="whale-muted">Storage status is unavailable.</p> : <>
+            <div className="whale-health-meta"><span>Database: {(storage.status.database_bytes / 1048576).toFixed(1)} MB</span><span>WAL: {(storage.status.wal_bytes / 1048576).toFixed(1)} MB</span><span>Events: {storage.status.event_count.toLocaleString()}</span><span>Summary buckets: {storage.status.summary_buckets.toLocaleString()}</span><span>Trade threshold: {money(storage.retention.min_trade_usd)}</span><span>Retention: {storage.retention.days} days</span><span>Pruning: {storage.retention.auto_prune ? 'Automatic (opt-in)' : 'Manual, dry-run only'}</span>{storage.status.over_cap && <span className="tag tone-warn">Over configured cap</span>}</div>
+            <p className="whale-subnote">Smaller public trades are folded into hourly per-instrument summaries; no wallet addresses are kept for them. Cleanup never deletes automatically unless WHALE_AUTO_PRUNE=true; run the maintenance CLI with --confirm to back up, archive and delete.</p>
+            {summaries.length > 0 && <div className="whale-summary-list">{summaries.slice(0, 8).map((item) => <div className="whale-position" key={`${item.exchange}:${item.instrument}:${item.bucket_start}`}><div><strong>{item.instrument} <i className="tone-muted">{item.exchange}</i></strong><small>{timestamp(item.bucket_start)} · {item.trade_count} trades</small></div><span>{money(item.notional_usd)}<small>largest {money(item.max_notional_usd)}</small></span></div>)}</div>}
+          </>}
+        </section>
         <section className="panel"><div className="whale-panel-heading"><h2>Verified open positions</h2><span>{positions.length}</span></div><p className="whale-subnote">Largest among the tracked accounts returned by public position APIs.</p>
-          {!positions.length ? <p className="whale-muted">No verified positions are stored yet.</p> : <div className="whale-position-list">{positions.slice(0, 30).map((p) => <div className="whale-position" key={`${p.exchange}:${p.wallet}:${p.instrument}`}><div><strong>{p.instrument} <i className={p.direction}>{p.direction}</i></strong><small>{p.exchange} · {p.wallet}</small></div><span>{money(p.notional_usd)}<small>{p.size} units · as of {timestamp(p.observed_at)}</small></span></div>)}</div>}
+          {!positions.length ? <p className="whale-muted">No verified positions are stored yet.</p> : <div className="whale-position-list">{positions.slice(0, 30).map((p) => <div className="whale-position" key={`${p.exchange}:${p.wallet}:${p.instrument}`}><div><strong>{p.instrument} <i className={p.direction}>{p.direction}</i></strong><small>{p.exchange} · {p.wallet}</small></div><span><small>NOTIONAL</small>{money(p.notional_usd)}<small>SIZE {p.size} units</small></span><span><small>LEVERAGE</small>{p.leverage === null ? 'Unavailable — position data not available.' : `${p.leverage}x`}</span><span><small>ESTIMATED MARGIN</small>{p.estimated_margin_usd === null ? 'Unavailable — position data not available.' : money(p.estimated_margin_usd)}</span><span><small>AS OF</small>{timestamp(p.observed_at)}</span></div>)}</div>}
         </section>
         <section className="panel"><div className="whale-panel-heading"><h2>Tracked wallets</h2><span>{wallets.length}</span></div>
           {auth.user?.role === 'admin' && <form className="whale-wallet-form" onSubmit={(e) => void addWallet(e)}><select aria-label="Wallet exchange" value={newExchange} onChange={(e) => setNewExchange(e.target.value as WhaleExchange)}><option value="hyperliquid">Hyperliquid</option><option value="lighter">Lighter</option></select><input aria-label="Wallet address" value={newAddress} onChange={(e) => setNewAddress(e.target.value)} placeholder="Public address or account ID" required /><input aria-label="Wallet label" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder="Optional label" maxLength={100} /><button className="button" disabled={saving}>Track account</button>{formError && <p role="alert" className="filter-validation">{formError}</p>}</form>}

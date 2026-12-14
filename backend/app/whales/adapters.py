@@ -90,7 +90,12 @@ def _event(*, event_id: str, exchange: WhaleExchange, event_kind: WhaleEventKind
 
 def normalize_hyperliquid_trade(raw: dict[str, Any], *, observed_at: datetime,
                                 threshold: float) -> list[WhaleEvent]:
-    """Normalize one documented WsTrade into one event per actual counterparty."""
+    """Normalize one documented WsTrade into a single aggressor-side observation.
+
+    Public messages carry both accounts. Storing both doubled row volume and kept a
+    passive counterparty address we do not need, so only the taker (aggressor) is
+    persisted and the other side is discarded.
+    """
     coin = raw.get("coin")
     users = raw.get("users")
     price, size, occurred = _number(raw.get("px")), _number(raw.get("sz")), _time(raw.get("time"))
@@ -103,23 +108,30 @@ def normalize_hyperliquid_trade(raw: dict[str, Any], *, observed_at: datetime,
     if tid is None or not isinstance(block, str):
         return []
     notional = price * size
-    result=[]
-    for account, side in ((users[0].lower(), "buy"), (users[1].lower(), "sell")):
-        if not account.startswith("0x"):
-            continue
-        result.append(_event(event_id=f"hyperliquid:trade:{block}:{coin}:{tid}:{account}",
-            exchange=WhaleExchange.HYPERLIQUID,event_kind=WhaleEventKind.TRADE,
-            wallet=account,instrument=coin,direction=side,size=size,price=price,
-            notional=notional,occurred_at=occurred,observed_at=observed_at,
-            source="Hyperliquid public trades WebSocket",reference=block,
-            quality=WhaleQuality.EXCHANGE_REPORTED,threshold=threshold,
-            details={"trade_id":str(tid),"taker_side":str(raw.get("side") or "unknown")}))
-    return result
+    buyer, seller = users[0].lower(), users[1].lower()
+    direction = "buy" if str(raw.get("side") or "").upper() == "B" else "sell" if str(raw.get("side") or "").upper() == "A" else "buy"
+    candidates = (buyer, seller) if direction == "buy" else (seller, buyer)
+    account = next((candidate for candidate in candidates if candidate.startswith("0x")), None)
+    if account is None:
+        return []
+    return [_event(event_id=f"hyperliquid:trade:{block}:{coin}:{tid}:{account}",
+        exchange=WhaleExchange.HYPERLIQUID,event_kind=WhaleEventKind.TRADE,
+        wallet=account,instrument=coin,direction=direction,size=size,price=price,
+        notional=notional,occurred_at=occurred,observed_at=observed_at,
+        source="Hyperliquid public trades WebSocket",reference=block,
+        quality=WhaleQuality.EXCHANGE_REPORTED,threshold=threshold,
+        details={"trade_id":str(tid),"taker_side":str(raw.get("side") or "unknown"),
+                 "counterparty_stored": False})]
 
 
 def normalize_lighter_trade(raw: dict[str, Any], *, observed_at: datetime,
                             threshold: float) -> list[WhaleEvent]:
-    """Normalize public Lighter trade sides separately; side is not a position claim."""
+    """Normalize one public Lighter trade to its bid (buyer) side only.
+
+    The public payload has no aggressor flag, so the buyer is stored as the single
+    canonical observation and the ask account is not persisted. Size and notional
+    describe the whole execution; the direction is a trade side, not a position.
+    """
     size, price = _number(raw.get("size")), _number(raw.get("price"))
     occurred = _time(raw.get("timestamp"))
     trade_id = raw.get("trade_id_str", raw.get("trade_id"))
@@ -130,17 +142,16 @@ def normalize_lighter_trade(raw: dict[str, Any], *, observed_at: datetime,
     if trade_id is None or not isinstance(symbol, str) or ask_id is None or bid_id is None:
         return []
     notional = _number(raw.get("usd_amount")) or size * price
-    result=[]
-    for account, side in ((str(bid_id), "buy"), (str(ask_id), "sell")):
-        result.append(_event(event_id=f"lighter:trade:{trade_id}:{account}",
-            exchange=WhaleExchange.LIGHTER,event_kind=WhaleEventKind.TRADE,
-            wallet=account,instrument=symbol,direction=side,size=size,price=price,
-            notional=notional,occurred_at=occurred,observed_at=observed_at,
-            source="Lighter public trades API",reference=str(trade_id),
-            quality=WhaleQuality.EXCHANGE_REPORTED,threshold=threshold,
-            details={"trade_id":str(trade_id),"market_id":_number(raw.get("market_id")),
-                    "block_height":_number(raw.get("block_height"))}))
-    return result
+    account = str(bid_id)
+    return [_event(event_id=f"lighter:trade:{trade_id}:{account}",
+        exchange=WhaleExchange.LIGHTER,event_kind=WhaleEventKind.TRADE,
+        wallet=account,instrument=symbol,direction="buy",size=size,price=price,
+        notional=notional,occurred_at=occurred,observed_at=observed_at,
+        source="Lighter public trades API",reference=str(trade_id),
+        quality=WhaleQuality.EXCHANGE_REPORTED,threshold=threshold,
+        details={"trade_id":str(trade_id),"market_id":_number(raw.get("market_id")),
+                 "block_height":_number(raw.get("block_height")),
+                 "stored_side":"bid","counterparty_stored": False})]
 
 
 class HyperliquidAdapter:
@@ -240,11 +251,15 @@ class HyperliquidAdapter:
                     raise RuntimeError("IncompleteHyperliquidPositionRecord")
                 if signed == 0: continue
                 notional=abs(_number(position.get("positionValue")) or 0)
+                leverage_raw = position.get("leverage")
+                leverage = _number(leverage_raw.get("value") if isinstance(leverage_raw, dict) else leverage_raw)
+                margin = _number(position.get("marginUsed"))
                 positions.append(WhalePosition(exchange=WhaleExchange.HYPERLIQUID,wallet=wallet.address,
                     instrument=coin,direction="long" if signed>0 else "short",size=abs(signed),
                     entry_price=_number(position.get("entryPx")),mark_price=None,
-                    notional_usd=notional if notional>0 else None,observed_at=now,
-                    source="Hyperliquid clearinghouseState API"))
+                    notional_usd=notional if notional>0 else None,leverage=leverage,
+                    estimated_margin_usd=margin if margin is not None and margin > 0 else None,
+                    observed_at=now,source="Hyperliquid clearinghouseState API"))
         return events,positions,complete,next_cursors
 
     async def aclose(self):
@@ -297,13 +312,13 @@ class LighterAdapter:
                     if not seen_known:
                         record = {**record, "market_symbol": record.get("market_symbol") or record.get("symbol") or market_symbols.get(market_id)}
                         normalized = normalize_lighter_trade(record, observed_at=now, threshold=settings.large_trade_usd)
-                        if len(normalized) != 2:
+                        if len(normalized) != 1:
                             raise RuntimeError("IncompleteLighterTradeRecord")
                         events.extend(normalized)
                     elif known_trade is None:
                         record = {**record, "market_symbol": record.get("market_symbol") or record.get("symbol") or market_symbols.get(market_id)}
                         normalized = normalize_lighter_trade(record, observed_at=now, threshold=settings.large_trade_usd)
-                        if len(normalized) != 2:
+                        if len(normalized) != 1:
                             raise RuntimeError("IncompleteLighterTradeRecord")
                         events.extend(normalized)
                 if seen_known or not records:
@@ -341,11 +356,15 @@ class LighterAdapter:
                 if signed==0: continue
                 signed=abs(signed)*(1 if sign>=0 else -1)
                 notional=abs(_number(position.get("position_value")) or 0)
+                leverage_raw = position.get("leverage")
+                leverage = _number(leverage_raw.get("value") if isinstance(leverage_raw, dict) else leverage_raw)
+                margin = _number(position.get("initial_margin", position.get("margin")))
                 positions.append(WhalePosition(exchange=WhaleExchange.LIGHTER,wallet=wallet.address,
                     instrument=symbol,direction="long" if signed>0 else "short",size=abs(signed),
                     entry_price=_number(position.get("avg_entry_price")),mark_price=None,
-                    notional_usd=notional if notional>0 else None,observed_at=now,
-                    source="Lighter public account position API"))
+                    notional_usd=notional if notional>0 else None,leverage=leverage,
+                    estimated_margin_usd=margin if margin is not None and margin > 0 else None,
+                    observed_at=now,source="Lighter public account position API"))
         return events,positions,complete,next_cursors
 
     async def aclose(self):

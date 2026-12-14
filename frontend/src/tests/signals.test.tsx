@@ -1,13 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../api/client';
 import type { LifecycleEvent, SignalRecord } from '../api/contracts';
 import { SignalsPage } from '../pages/SignalsPage';
 import { SignalDetailPage } from '../pages/SignalDetailPage';
 
 vi.mock('../api/client', () => ({
-  api: { signals: vi.fn(), signalDetail: vi.fn() },
+  api: { signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketQuotes: vi.fn() },
   ApiError: class ApiError extends Error { constructor(message: string, readonly kind: string, readonly status?: number) { super(message); } },
 }));
 const mockApi = vi.mocked(api);
@@ -21,12 +21,18 @@ const signal: SignalRecord = {
   entry_high: null, stop_loss: null, target1: null, target2: null, risk_per_unit: null, reward_risk: null, target2_reward_risk: null,
 };
 const event = (id: string, occurred_at: string, event_type: string): LifecycleEvent => ({
-  event_id: id, signal_id: 'sig-1', event_type, occurred_at, candle_key: null, details: {},
+  event_id: id, signal_id: 'sig-1', event_type, occurred_at, detected_at: occurred_at, candle_key: null, details: {},
 });
 const page = (items: SignalRecord[] = [signal], total = items.length) => ({ items, limit: 25, offset: 0, total });
 function history() { return render(<MemoryRouter initialEntries={['/signals']}><SignalsPage /></MemoryRouter>); }
 function detail() { return render(<MemoryRouter initialEntries={['/signals/sig-1']}><Routes><Route path="/signals/:signalId" element={<SignalDetailPage />} /></Routes></MemoryRouter>); }
 
+beforeEach(() => {
+  mockApi.signalDiagnostics.mockResolvedValue({ scan: null, stored_wait_evaluations: 0 });
+  mockApi.marketQuotes.mockResolvedValue({ checked_at: '2026-11-24T10:00:05Z', items: [
+    { symbol: 'BTC/USDT', market: 'crypto', price: 65000, bid: 64999, ask: 65001, change_pct: 0.8, source: 'binance_spot', timestamp: '2026-11-24T10:00:00Z', received_at: '2026-11-24T10:00:05Z', is_stale: false, status: 'live', reason: null },
+  ] });
+});
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('signal history workspace', () => {
@@ -60,7 +66,7 @@ describe('signal history workspace', () => {
   it('renders empty, unavailable and malformed response states', async () => {
     mockApi.signals.mockResolvedValueOnce(page([], 0));
     history();
-    expect(await screen.findByText('No signals match these filters')).toBeInTheDocument();
+    expect(await screen.findByText('No actionable signals right now. Market conditions do not meet entry criteria.')).toBeInTheDocument();
     mockApi.signals.mockRejectedValueOnce(new Error('unavailable'));
     const next = render(<MemoryRouter initialEntries={['/signals']}><SignalsPage /></MemoryRouter>);
     expect(await next.findByText('Could not load signal history')).toBeInTheDocument();
@@ -68,6 +74,26 @@ describe('signal history workspace', () => {
     mockApi.signals.mockRejectedValueOnce(new Error('The API response did not match the expected schema.'));
     const malformed = render(<MemoryRouter initialEntries={['/signals']}><SignalsPage /></MemoryRouter>);
     expect(await malformed.findByText('The API response did not match the expected schema.')).toBeInTheDocument();
+  });
+
+  it('renders aggregate scan coverage and per-condition pass/fail counts', async () => {
+    mockApi.signalDiagnostics.mockResolvedValue({ stored_wait_evaluations: 54, scan: {
+      started_at: '2026-11-24T10:00:00Z', completed_at: '2026-11-24T10:05:00Z',
+      universe_size: 4, crypto_targets: 4, forex_targets: 0, universe_supported: 4, universe_stale: false,
+      discovery_error: null, attempted: 4, successfully_scanned: 4, generated: 1, rejected: 3,
+      skipped: 0, failed: 0, market_closed: 0, budget_denied: 0, cooldown: 0,
+      failed_symbols: [], skipped_symbols: [],
+      assets_scanned: 4, actionable: 1, rejected_candidates: 3, unavailable_assets: 0,
+      condition_stats: {
+        trend_1h: { label: '1H trend', passed: 2, failed: 2, not_evaluated: 0 },
+        confirmation_15m: { label: '15M confirmation', passed: 1, failed: 1, not_evaluated: 2 },
+      },
+    } });
+    mockApi.signals.mockResolvedValue(page([], 0));
+    history();
+    expect(await screen.findByText('TOTAL SCANNED')).toBeInTheDocument();
+    expect(screen.getByText('1H trend')).toBeInTheDocument();
+    expect(screen.getByText('54 legacy WAIT evaluations')).toBeInTheDocument();
   });
 
   it('ignores late results from an obsolete filter request', async () => {
@@ -85,16 +111,31 @@ describe('signal history workspace', () => {
 
 describe('signal detail workspace', () => {
   it('shows signal detail and chronological lifecycle events with nullable WAIT plan', async () => {
-    mockApi.signalDetail.mockResolvedValue({ signal, events: [event('later', '2026-11-24T12:00:00Z', 'expired'), event('first', '2026-11-24T10:00:00Z', 'created')] });
+    mockApi.signalDetail.mockResolvedValue({ signal, publication: null, events: [event('later', '2026-11-24T12:00:00Z', 'expired'), event('first', '2026-11-24T10:00:00Z', 'created')] });
     detail();
     expect(await screen.findByText('BTC/USDT')).toBeInTheDocument();
     expect(screen.getByText('No entry or risk plan is recorded for this WAIT signal.')).toBeInTheDocument();
-    expect(screen.getByText(/Only events returned by the API appear here/)).toBeInTheDocument();
+    expect(screen.getByText(/Event times are market times/)).toBeInTheDocument();
     const titles = screen.getAllByText(/created|expired/).map((node) => node.textContent);
     expect(titles[0]).toContain('created');
     expect(titles[1]).toContain('expired');
     expect(screen.getByText('Momentum confirmation unavailable')).toBeInTheDocument();
     expect(screen.getAllByText('binance_spot').length).toBeGreaterThan(0);
+    expect(await screen.findByRole('heading', { name: 'Latest provider value' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByText('65,000', {}, { timeout: 5000 })).toBeInTheDocument();
+    expect(mockApi.marketQuotes).toHaveBeenCalledWith(['BTC/USDT'], 'crypto', expect.anything());
+  });
+
+  it('separates the market event time from delayed backend detection', async () => {
+    const stopped: LifecycleEvent = {
+      event_id: 'stop', signal_id: 'sig-1', event_type: 'stopped_out',
+      occurred_at: '2026-11-24T23:30:00Z', detected_at: '2026-11-25T07:09:00Z',
+      candle_key: 'binance_spot|BTC/USDT|15m|2026-11-24T23:15:00Z',
+      details: { trigger_rule: 'completed_15m_low_at_or_below_stop' },
+    };
+    mockApi.signalDetail.mockResolvedValue({ signal, publication: null, events: [stopped] });
+    detail();
+    expect(await screen.findByText(/the backend detected it/)).toHaveTextContent(/459 min later/);
   });
 
   it('shows API not-found detail state', async () => {

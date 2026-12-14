@@ -11,7 +11,7 @@ from typing import Any
 from .models import (EvidenceStatus, FreshnessStatus, Importance, MarketRisk,
                      NewsCategory, NewsEvent, ProviderAvailability)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _dt(value: datetime | None) -> str | None:
@@ -51,7 +51,7 @@ class NewsRepository:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS news_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
             versions = {row[0] for row in db.execute("SELECT version FROM news_schema_migrations")}
-            if SCHEMA_VERSION not in versions:
+            if 1 not in versions:
                 statements = (
                     """CREATE TABLE news_items(
                         news_id TEXT PRIMARY KEY,
@@ -122,7 +122,11 @@ class NewsRepository:
                 for statement in statements:
                     db.execute(statement)
                 db.execute("INSERT INTO news_schema_migrations(version,applied_at) VALUES(?,?)",
-                           (SCHEMA_VERSION, _dt(datetime.now(timezone.utc))))
+                           (1, _dt(datetime.now(timezone.utc))))
+            if 2 not in versions:
+                db.execute("ALTER TABLE news_provider_status ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0")
+                db.execute("INSERT INTO news_schema_migrations(version,applied_at) VALUES(?,?)",
+                           (2, _dt(datetime.now(timezone.utc))))
             db.execute("COMMIT")
 
     def acquire_lease(self, owner_id: str, *, now: datetime, lease_seconds: int) -> int | None:
@@ -177,16 +181,24 @@ class NewsRepository:
     def record_failure(self, owner_id: str, lease_token: int, *, now: datetime,
                        error_type: str, retry_after_seconds: float | None = None) -> bool:
         current = now.astimezone(timezone.utc)
-        next_request = current + timedelta(seconds=retry_after_seconds) if retry_after_seconds else None
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             if not self._owns_lease(db, owner_id, lease_token, current):
                 db.execute("ROLLBACK")
                 return False
-            previous = db.execute("SELECT last_success_at FROM news_provider_status WHERE provider='gdelt_doc2'").fetchone()
+            previous = db.execute("SELECT last_success_at,consecutive_failures FROM news_provider_status WHERE provider='gdelt_doc2'").fetchone()
+            failures = (previous["consecutive_failures"] or 0) + 1 if previous else 1
+            if error_type == "RateLimitError":
+                # GDELT sends 429 without Retry-After and rate-limits per client IP.
+                # Back off exponentially (5 min doubling, capped at 6 h) and persist
+                # the deadline so restarts and later cycles cannot hammer the provider.
+                cooldown = min(21600, 300 * (2 ** min(failures - 1, 6)))
+                next_request = current + timedelta(seconds=cooldown)
+            else:
+                next_request = current + timedelta(seconds=retry_after_seconds) if retry_after_seconds else None
             availability = ProviderAvailability.DEGRADED.value if previous and previous[0] else ProviderAvailability.UNAVAILABLE.value
-            db.execute("INSERT INTO news_provider_status(provider,availability,last_attempt_at,last_success_at,last_error_type,next_request_at,last_result_count,malformed_item_count) VALUES('gdelt_doc2',?,?,?,?,?,0,0) ON CONFLICT(provider) DO UPDATE SET availability=excluded.availability,last_attempt_at=excluded.last_attempt_at,last_error_type=excluded.last_error_type,next_request_at=excluded.next_request_at",
-                       (availability, _dt(current), previous[0] if previous else None, error_type, _dt(next_request)))
+            db.execute("INSERT INTO news_provider_status(provider,availability,last_attempt_at,last_success_at,last_error_type,next_request_at,last_result_count,malformed_item_count,consecutive_failures) VALUES('gdelt_doc2',?,?,?,?,?,0,0,?) ON CONFLICT(provider) DO UPDATE SET availability=excluded.availability,last_attempt_at=excluded.last_attempt_at,last_error_type=excluded.last_error_type,next_request_at=excluded.next_request_at,consecutive_failures=excluded.consecutive_failures",
+                       (availability, _dt(current), previous[0] if previous else None, error_type, _dt(next_request), failures))
             db.execute("COMMIT")
             return True
 
@@ -241,7 +253,7 @@ class NewsRepository:
                     db.execute("UPDATE news_items SET event_group_id=? WHERE news_id=?",
                                (group["group_id"],news_id))
             availability = ProviderAvailability.DEGRADED.value if malformed_item_count else ProviderAvailability.AVAILABLE.value
-            db.execute("INSERT INTO news_provider_status(provider,availability,last_attempt_at,last_success_at,last_error_type,next_request_at,last_result_count,malformed_item_count) VALUES('gdelt_doc2',?,?,?,?,NULL,?,?) ON CONFLICT(provider) DO UPDATE SET availability=excluded.availability,last_success_at=excluded.last_success_at,last_error_type=NULL,next_request_at=NULL,last_result_count=excluded.last_result_count,malformed_item_count=excluded.malformed_item_count",
+            db.execute("INSERT INTO news_provider_status(provider,availability,last_attempt_at,last_success_at,last_error_type,next_request_at,last_result_count,malformed_item_count,consecutive_failures) VALUES('gdelt_doc2',?,?,?,?,NULL,?,?,0) ON CONFLICT(provider) DO UPDATE SET availability=excluded.availability,last_success_at=excluded.last_success_at,last_error_type=NULL,next_request_at=NULL,last_result_count=excluded.last_result_count,malformed_item_count=excluded.malformed_item_count,consecutive_failures=0",
                        (availability,_dt(current),_dt(current),None,len(items),malformed_item_count))
             retention_cutoff=_dt(current-timedelta(days=self.RETENTION_DAYS))
             db.execute("DELETE FROM news_items WHERE gdelt_seen_at<?",(retention_cutoff,))

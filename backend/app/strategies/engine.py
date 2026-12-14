@@ -6,14 +6,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from math import isfinite
-from typing import Mapping, MutableMapping
+from typing import Collection, Mapping, MutableMapping
 
 from app.indicators.technical import IndicatorSnapshot, analyze_candles
 from app.models.market import CandleBatch, MarketType, OHLCVCandle, timeframe_delta
 
 
 CRYPTO_WATCHLIST = ("BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT")
-FOREX_WATCHLIST = ("EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF")
+# XAG/USD is the Twelve Data spot-silver reference, distinct from tokenized gold.
+FOREX_WATCHLIST = ("EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "XAG/USD")
+METAL_BASES = frozenset({"XAG", "XAU", "XAUT", "XPT", "XPD"})
 
 
 class DecisionDirection(StrEnum):
@@ -66,6 +68,38 @@ class SignalPlan:
     target2_reward_risk: float
 
 
+# Entry conditions reported per asset so the scanner can publish pass/fail
+# diagnostics without persisting WAIT decisions as trading signals.
+DIAGNOSTIC_CONDITIONS: tuple[tuple[str, str], ...] = (
+    ("trend_1h", "1H trend"),
+    ("confirmation_15m", "15M confirmation"),
+    ("ema20_ema50_alignment", "15M EMA20/EMA50 alignment"),
+    ("rsi_range", "15M RSI range"),
+    ("macd_direction", "15M MACD direction"),
+    ("volatility", "15M volatility"),
+    ("volume", "15M relative volume"),
+    ("risk_reward", "Risk/reward"),
+)
+_CONDITION_LABELS = dict(DIAGNOSTIC_CONDITIONS)
+
+
+def _diagnostics(**statuses: tuple[str, str]) -> tuple["ConditionCheck", ...]:
+    """Build the ordered condition list; omitted conditions are not evaluated."""
+    return tuple(
+        ConditionCheck(key=key, label=label, status=statuses.get(key, ("not_evaluated", ""))[0],
+                       detail=statuses.get(key, ("not_evaluated", ""))[1])
+        for key, label in DIAGNOSTIC_CONDITIONS
+    )
+
+
+@dataclass(frozen=True)
+class ConditionCheck:
+    key: str
+    label: str
+    status: str
+    detail: str = ""
+
+
 @dataclass(frozen=True)
 class AnalysisResult:
     symbol: str
@@ -81,6 +115,8 @@ class AnalysisResult:
     reasons: tuple[str, ...]
     invalidation_conditions: tuple[str, ...]
     plan: SignalPlan | None = None
+    diagnostics: tuple[ConditionCheck, ...] = ()
+    failed_condition: str | None = None
 
 
 def _wait(
@@ -94,7 +130,10 @@ def _wait(
     as_of: Mapping[str, datetime] | None = None,
     ages: Mapping[str, float] | None = None,
     trend: str | None = None,
+    diagnostics: tuple[ConditionCheck, ...] | None = None,
 ) -> AnalysisResult:
+    checks = diagnostics if diagnostics is not None else _diagnostics()
+    failed = next((check.key for check in checks if check.status == "failed"), None)
     return AnalysisResult(
         symbol=symbol,
         market_type=market_type,
@@ -108,11 +147,13 @@ def _wait(
         data_age_seconds=ages or {},
         reasons=(reason,),
         invalidation_conditions=("No trade plan exists while the decision is WAIT.",),
+        diagnostics=checks,
+        failed_condition=failed,
     )
 
 
-def _market_for_symbol(symbol: str) -> MarketType | None:
-    if symbol in CRYPTO_WATCHLIST:
+def _market_for_symbol(symbol: str, universe: Collection[str] | None = None) -> MarketType | None:
+    if symbol in CRYPTO_WATCHLIST or (universe is not None and symbol in universe):
         return MarketType.CRYPTO
     if symbol in FOREX_WATCHLIST:
         return MarketType.FOREX
@@ -236,8 +277,14 @@ def analyze_market(
     config: StrategyConfig | None = None,
     now: datetime | None = None,
     indicator_cache: MutableMapping[tuple, IndicatorSnapshot] | None = None,
+    universe: Collection[str] | None = None,
 ) -> AnalysisResult:
-    """Return a reproducible LONG/SHORT/WAIT analysis from validated candle batches."""
+    """Return a reproducible LONG/SHORT/WAIT analysis from validated candle batches.
+
+    ``universe`` is the dynamically discovered set of verified symbols. The fixed
+    watchlist remains valid on its own so callers without discovery (tests,
+    backtests) keep the previous behaviour.
+    """
     cfg = config or StrategyConfig()
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None or current.utcoffset() is None:
@@ -255,12 +302,12 @@ def analyze_market(
             as_of[label] = latest.close_time
             ages[label] = (current - latest.received_at).total_seconds()
 
-    def waiting(reason: str, *, indicators=None, trend=None) -> AnalysisResult:
-        return _wait(symbol, market_type, current, reason, indicators=indicators, sources=sources, as_of=as_of, ages=ages, trend=trend)
+    def waiting(reason: str, *, indicators=None, trend=None, diagnostics=None) -> AnalysisResult:
+        return _wait(symbol, market_type, current, reason, indicators=indicators, sources=sources, as_of=as_of, ages=ages, trend=trend, diagnostics=diagnostics)
 
-    expected_market = _market_for_symbol(symbol)
+    expected_market = _market_for_symbol(symbol, universe)
     if expected_market is None:
-        return waiting("Instrument is not in the configured initial watchlist.")
+        return waiting("Instrument is not in the configured watchlist or the refreshed supported universe.")
     if market_type != expected_market:
         return waiting("Instrument market type does not match the configured watchlist.")
 
@@ -329,37 +376,69 @@ def analyze_market(
         trend = "BEARISH"
         direction = DecisionDirection.SHORT
     else:
-        return waiting("1h trend is mixed; EMA 20/50/200 and price do not align.", indicators=indicators, trend="MIXED")
+        return waiting("1h trend is mixed; EMA 20/50/200 and price do not align.", indicators=indicators, trend="MIXED",
+                       diagnostics=_diagnostics(trend_1h=("failed", "1h EMA20/50/200 and close are not aligned")))
 
+    trend_detail = f"1h EMA20, EMA50, EMA200 and close are aligned {trend.lower()}"
     reasons: list[str] = [f"1h trend is {trend}: EMA20, EMA50, EMA200 and close are aligned."]
     if direction == DecisionDirection.LONG:
         confirmations = (
-            (signal_ind.latest_close > signal_ind.ema20, "15m close is above EMA20"),
-            (signal_ind.ema20 > signal_ind.ema50, "15m EMA20 is above EMA50"),
-            (50.0 < signal_ind.rsi14 < 70.0, "15m RSI14 is above neutral and below 70"),
-            (signal_ind.macd.line > signal_ind.macd.signal and signal_ind.macd.histogram > 0, "15m MACD confirms bullish momentum"),
+            ("close_vs_ema20", signal_ind.latest_close > signal_ind.ema20, "15m close is above EMA20"),
+            ("ema20_ema50_alignment", signal_ind.ema20 > signal_ind.ema50, "15m EMA20 is above EMA50"),
+            ("rsi_range", 50.0 < signal_ind.rsi14 < 70.0, "15m RSI14 is above neutral and below 70"),
+            ("macd_direction", signal_ind.macd.line > signal_ind.macd.signal and signal_ind.macd.histogram > 0, "15m MACD confirms bullish momentum"),
         )
     else:
         confirmations = (
-            (signal_ind.latest_close < signal_ind.ema20, "15m close is below EMA20"),
-            (signal_ind.ema20 < signal_ind.ema50, "15m EMA20 is below EMA50"),
-            (30.0 < signal_ind.rsi14 < 50.0, "15m RSI14 is below neutral and above 30"),
-            (signal_ind.macd.line < signal_ind.macd.signal and signal_ind.macd.histogram < 0, "15m MACD confirms bearish momentum"),
+            ("close_vs_ema20", signal_ind.latest_close < signal_ind.ema20, "15m close is below EMA20"),
+            ("ema20_ema50_alignment", signal_ind.ema20 < signal_ind.ema50, "15m EMA20 is below EMA50"),
+            ("rsi_range", 30.0 < signal_ind.rsi14 < 50.0, "15m RSI14 is below neutral and above 30"),
+            ("macd_direction", signal_ind.macd.line < signal_ind.macd.signal and signal_ind.macd.histogram < 0, "15m MACD confirms bearish momentum"),
         )
-    failed = [description for passed, description in confirmations if not passed]
-    reasons.extend(description for passed, description in confirmations if passed)
+    passed_descriptions = [description for _, passed, description in confirmations if passed]
+    failed = [description for _, passed, description in confirmations if not passed]
+    reasons.extend(passed_descriptions)
+    confirmation_status = {
+        key: ("passed" if passed else "failed", description)
+        for key, passed, description in confirmations
+        if key != "close_vs_ema20"
+    }
     if failed:
-        return waiting("15m confirmation is incomplete: " + "; ".join(failed) + ".", indicators=indicators, trend=trend)
+        satisfied = ", ".join(passed_descriptions) if passed_descriptions else "none"
+        unsatisfied = ", ".join(failed)
+        checks = {
+            "trend_1h": ("passed", trend_detail),
+            "confirmation_15m": ("failed", "not satisfied: " + unsatisfied),
+            **confirmation_status,
+        }
+        return waiting(
+            "15m confirmation is incomplete: not satisfied — " + unsatisfied
+            + "; satisfied — " + satisfied + ".",
+            indicators=indicators, trend=trend, diagnostics=_diagnostics(**checks))
+
+    confirmations_passed = {
+        "trend_1h": ("passed", trend_detail),
+        "confirmation_15m": ("passed", "all 15m confirmation checks passed"),
+        **confirmation_status,
+    }
 
     max_atr_pct = cfg.max_atr_percent_crypto if market_type == MarketType.CRYPTO else cfg.max_atr_percent_forex
     if signal_ind.atr_percent > max_atr_pct:
-        return waiting(f"15m volatility is excessive: ATR is {signal_ind.atr_percent:.4%} of price (limit {max_atr_pct:.4%}).", indicators=indicators, trend=trend)
+        detail = f"ATR is {signal_ind.atr_percent:.4%} of price (limit {max_atr_pct:.4%})"
+        return waiting(f"15m volatility is excessive: {detail}.", indicators=indicators, trend=trend,
+                       diagnostics=_diagnostics(volatility=("failed", detail), **confirmations_passed))
+    volume_status: tuple[str, str] = ("not_evaluated", "relative volume unavailable for this provider")
     if signal_ind.volume is not None:
         reasons.append(f"Reliable Binance Spot relative volume is {signal_ind.volume.relative_volume:.2f}x its prior 20-candle average.")
         if signal_ind.volume.relative_volume < cfg.weak_relative_volume_threshold:
-            return waiting("15m traded volume is unusually low for the configured threshold.", indicators=indicators, trend=trend)
+            detail = f"relative volume {signal_ind.volume.relative_volume:.2f}x is below {cfg.weak_relative_volume_threshold:.2f}x"
+            return waiting("15m traded volume is unusually low for the configured threshold.", indicators=indicators, trend=trend,
+                           diagnostics=_diagnostics(volatility=("passed", "ATR within limit"),
+                                                    volume=("failed", detail), **confirmations_passed))
+        volume_status = ("passed", f"relative volume {signal_ind.volume.relative_volume:.2f}x")
     else:
         reasons.append("Volume confirmation is unavailable or not reliable for this provider and is not treated as traded volume.")
+    condition_status = {**confirmations_passed, "volatility": ("passed", "ATR within limit"), "volume": volume_status}
 
     entry = signal_ind.latest_close
     if cfg.use_5m_entry_refinement:
@@ -373,13 +452,16 @@ def analyze_market(
     try:
         plan = _make_plan(direction, entry, signal_ind.atr14, signal_ind, cfg)
     except ValueError as exc:
-        return waiting(f"Could not form safe entry, stop, and target levels: {exc}.", indicators=indicators, trend=trend)
+        return waiting(f"Could not form safe entry, stop, and target levels: {exc}.", indicators=indicators, trend=trend,
+                       diagnostics=_diagnostics(risk_reward=("failed", f"invalid trade levels: {exc}"), **condition_status))
     if plan.reward_risk < cfg.min_risk_reward:
-        return waiting(f"Nearest structural target provides {plan.reward_risk:.2f}:1 reward/risk, below the configured {cfg.min_risk_reward:.2f}:1 minimum.", indicators=indicators, trend=trend)
+        return waiting(f"Nearest structural target provides {plan.reward_risk:.2f}:1 reward/risk, below the configured {cfg.min_risk_reward:.2f}:1 minimum.", indicators=indicators, trend=trend,
+                       diagnostics=_diagnostics(risk_reward=("failed", f"{plan.reward_risk:.2f}:1 below {cfg.min_risk_reward:.2f}:1 minimum"), **condition_status))
+    condition_status["risk_reward"] = ("passed", f"{plan.reward_risk:.2f}:1 meets the {cfg.min_risk_reward:.2f}:1 minimum")
     reasons.append(f"ATR14 and confirmed 15m swing structure define the trade levels; target 1 reward/risk is {plan.reward_risk:.2f}:1 (minimum {cfg.min_risk_reward:.2f}:1).")
     reasons.append("This rule-based setup is not a calibrated probability or a performance claim.")
     invalidation = (
-        f"A completed 15m candle closes {'below' if direction == DecisionDirection.LONG else 'above'} the stop at {plan.stop_loss:.8g}.",
+        f"A completed 15m candle trades {'at or below' if direction == DecisionDirection.LONG else 'at or above'} the stop at {plan.stop_loss:.8g} (touch rule; the candle does not need to close beyond it).",
         "The 1h EMA20/EMA50/EMA200 trend alignment is lost.",
         "Provider data becomes stale or incomplete.",
     )
@@ -397,4 +479,6 @@ def analyze_market(
         reasons=tuple(reasons),
         invalidation_conditions=invalidation,
         plan=plan,
+        diagnostics=_diagnostics(**condition_status),
+        failed_condition=None,
     )

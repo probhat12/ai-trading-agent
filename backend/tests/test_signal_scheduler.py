@@ -2,9 +2,18 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 from app.models.market import CandleBatch, MarketType, OHLCVCandle
+from app.models.quote import Quote, QuoteStatus
 from app.signals.repository import SignalRepository
 from app.signals.scheduler import SignalScheduler
 from test_signals import BASE, candle, request
+
+
+def live_quote(symbol, price, now, *, status=QuoteStatus.LIVE, stale=False, age=timedelta(seconds=2)):
+    """Minimal live-quote stub for scheduler/publication tests."""
+    market = MarketType.FOREX if "fx" in symbol else MarketType.CRYPTO
+    return Quote(symbol=symbol, market=market, price=price, bid=price, ask=price, change_pct=0.5,
+        source="twelvedata_fx" if market is MarketType.FOREX else "binance_spot",
+        timestamp=now - age, received_at=now - age, is_stale=stale, status=status, reason=None)
 
 
 def test_generation_key_is_idempotent_across_repository_restarts(tmp_path):
@@ -44,6 +53,23 @@ def test_scheduler_skips_missing_unfinished_and_stale_batches(monkeypatch, tmp_p
     assert repo.list_signals()[1] == 0
     status = repo.market_status(source="binance_spot", symbol="BTC/USDT")
     assert status[0]["availability"] in {"stale", "unavailable"}
+
+
+def test_scheduler_requests_one_extra_bar_for_the_forming_candle(monkeypatch, tmp_path):
+    from app.data import binance
+    seen = []
+    class RecordingBinance:
+        async def fetch_klines(self, symbol, timeframe, **kwargs):
+            seen.append((timeframe, kwargs.get("limit")))
+            return CandleBatch(candles=())
+        async def aclose(self): pass
+    monkeypatch.setattr(binance, "BinanceMarketData", RecordingBinance)
+    repo = SignalRepository(tmp_path / "signals.sqlite")
+    scheduler = SignalScheduler(repo, object())
+    assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "skipped"
+    # Providers return the still-forming interval inside the requested size, so a
+    # 200-row request yields only 199 completed candles and always skips analysis.
+    assert seen == [("1h", 201), ("15m", 201)]
 
 
 def test_scheduler_provider_failure_is_recorded_without_signal(monkeypatch, tmp_path):
@@ -174,7 +200,7 @@ def test_external_news_context_is_instrument_matched_fresh_and_labeled_not_senti
 def test_valid_fresh_candles_flow_through_scheduler_to_deduplicated_storage(monkeypatch, tmp_path):
     from app.data import binance
     from app.signals import scheduler as scheduler_module
-    from app.strategies.engine import AnalysisResult, DecisionDirection
+    from app.strategies.engine import AnalysisResult, DecisionDirection, SignalPlan
     now = datetime.now(timezone.utc)
     hour_end = now.replace(minute=0, second=0, microsecond=0)
     minute = now.minute // 15 * 15
@@ -199,18 +225,170 @@ def test_valid_fresh_candles_flow_through_scheduler_to_deduplicated_storage(monk
     monkeypatch.setattr(binance, "BinanceMarketData", FakeBinance)
     def analysis(*, hourly, fifteen_minute, now):
         return AnalysisResult(symbol="BTC/USDT", market_type=MarketType.CRYPTO,
-            direction=DecisionDirection.WAIT, strategy_name="fixture-rule", generated_at=now,
-            trend_1h="neutral", indicators={}, data_sources={"1h":"binance_spot","15m":"binance_spot"},
+            direction=DecisionDirection.LONG, strategy_name="fixture-rule", generated_at=now,
+            trend_1h="BULLISH", indicators={}, data_sources={"1h":"binance_spot","15m":"binance_spot"},
             data_as_of={"1h":hourly.candles[-1].close_time,"15m":fifteen_minute.candles[-1].close_time},
             data_age_seconds={"1h":1,"15m":1}, reasons=("fixture analysis evidence",),
-            invalidation_conditions=("No trade plan exists while the decision is WAIT.",))
+            invalidation_conditions=("close below stop",),
+            plan=SignalPlan(100, 101, 90, 110, 120, 11, 1.8, 2.8))
     monkeypatch.setattr(scheduler_module, "analyze_market", analysis)
+
+    class LiveQuotes:
+        async def get_quote(self, symbol, *, market=None, now=None):
+            return live_quote(symbol, 100.5, now)
+
     repo = SignalRepository(tmp_path / "signals.sqlite")
-    scheduler = SignalScheduler(repo, object())
+    scheduler = SignalScheduler(repo, object(), quote_service=LiveQuotes())
     assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "generated"
     first = repo.list_signals(limit=10)[0][0]
-    assert first.direction.value == "WAIT"
+    assert first.direction.value == "LONG"
+    assert first.entry_low == 100 and first.reward_risk == 1.8
     assert "fixture analysis evidence" in first.reasons
     assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "generated"
     records, total = repo.list_signals(limit=10)
     assert total == 1 and records[0].signal_id == first.signal_id
+
+
+def test_wait_scan_is_not_persisted_as_a_signal(monkeypatch, tmp_path):
+    from app.data import binance
+    from app.signals import scheduler as scheduler_module
+    from app.strategies.engine import AnalysisResult, DecisionDirection, _diagnostics
+    now = datetime.now(timezone.utc)
+    hour_end = now.replace(minute=0, second=0, microsecond=0)
+    minute = now.minute // 15 * 15
+    quarter_end = now.replace(minute=minute, second=0, microsecond=0)
+
+    def batch(timeframe, end, count, step):
+        first = end - step * count
+        bars = [OHLCVCandle(symbol="BTC/USDT", market_type=MarketType.CRYPTO, timeframe=timeframe,
+            open_time=first+step*index, close_time=first+step*(index+1), received_at=now,
+            source="binance_spot", open=100, high=101, low=99, close=100, volume=1, is_closed=True)
+            for index in range(count)]
+        return CandleBatch(candles=tuple(bars))
+
+    hourly = batch("1h", hour_end, 200, timedelta(hours=1))
+    fifteen = batch("15m", quarter_end, 200, timedelta(minutes=15))
+    class FakeBinance:
+        async def fetch_klines(self, symbol, timeframe, **kwargs):
+            return hourly if timeframe == "1h" else fifteen
+        async def aclose(self): pass
+    monkeypatch.setattr(binance, "BinanceMarketData", FakeBinance)
+    def analysis(*, hourly, fifteen_minute, now):
+        return AnalysisResult(symbol="BTC/USDT", market_type=MarketType.CRYPTO,
+            direction=DecisionDirection.WAIT, strategy_name="fixture-rule", generated_at=now,
+            trend_1h="BULLISH", indicators={}, data_sources={"1h":"binance_spot","15m":"binance_spot"},
+            data_as_of={"1h":hourly.candles[-1].close_time,"15m":fifteen_minute.candles[-1].close_time},
+            data_age_seconds={"1h":1,"15m":1}, reasons=("15m confirmation is incomplete",),
+            invalidation_conditions=("No trade plan exists while the decision is WAIT.",),
+            diagnostics=_diagnostics(trend_1h=("passed", "bullish"),
+                confirmation_15m=("failed", "macd"), macd_direction=("failed", "bearish momentum")))
+    monkeypatch.setattr(scheduler_module, "analyze_market", analysis)
+    repo = SignalRepository(tmp_path / "signals.sqlite")
+    scheduler = SignalScheduler(repo, object())
+    scheduler._cycle_diagnostics = []
+    assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "rejected"
+    assert repo.list_signals(limit=10, actionable_only=False)[1] == 0
+    assert scheduler._cycle_diagnostics[0]["failed_condition"] == "confirmation_15m"
+
+
+def test_scan_coverage_and_condition_stats_are_aggregated_and_persisted(tmp_path):
+    repo = SignalRepository(tmp_path / "signals.sqlite")
+
+    class Notifier:
+        async def dispatch_pending(self): pass
+
+    scheduler = SignalScheduler(repo, Notifier())
+    scheduler.forex_session = lambda now: {"open": True}
+    scheduler._forex_refresh_due = lambda now: True
+
+    async def refresh(now): return None
+    scheduler._refresh_universe = refresh
+
+    async def scan(symbols, market_type, *, concurrency):
+        if market_type == MarketType.CRYPTO:
+            scheduler._cycle_diagnostics.append({"symbol": "BTC/USDT", "direction": "LONG",
+                "conditions": {"trend_1h": "passed", "confirmation_15m": "passed", "risk_reward": "passed"}})
+            scheduler._cycle_diagnostics.append({"symbol": "ETH/USDT", "direction": "WAIT",
+                "failed_condition": "confirmation_15m",
+                "conditions": {"trend_1h": "passed", "confirmation_15m": "failed", "risk_reward": "not_evaluated"}})
+            return [("BTC/USDT", "generated"), ("ETH/USDT", "rejected"), ("SOL/USDT", "skipped")]
+        return [("EUR/USD", "failed")]
+    scheduler._scan_symbols = scan
+
+    result = asyncio.run(scheduler.run_once())
+    assert result["status"] == "completed"
+    scan_status = scheduler.last_scan
+    assert scan_status["attempted"] == 4
+    assert scan_status["assets_scanned"] == 2
+    assert scan_status["actionable"] == 1
+    assert scan_status["rejected_candidates"] == 1
+    assert scan_status["unavailable_assets"] == 2
+    stats = scan_status["condition_stats"]
+    assert stats["trend_1h"]["passed"] == 2 and stats["trend_1h"]["failed"] == 0
+    assert stats["confirmation_15m"]["passed"] == 1 and stats["confirmation_15m"]["failed"] == 1
+    stored = repo.latest_scan_diagnostics()
+    assert stored["assets_scanned"] == 2 and stored["actionable"] == 1
+    assert stored["rejected_candidates"] == 1 and stored["unavailable_assets"] == 2
+    assert stored["condition_stats"]["confirmation_15m"]["failed"] == 1
+    assert stored["discovered"] == 4 and stored["supported"] == 4
+    assert stored["skipped_assets"] == 1 and stored["failed_assets"] == 1
+    assert any(item["stage"] == "scan" for item in stored["skipped_details"])
+
+
+def test_scan_cycle_persists_one_row_per_asset_with_market_class_and_condition(tmp_path):
+    repo = SignalRepository(tmp_path / "signals.sqlite")
+
+    class Notifier:
+        async def dispatch_pending(self): pass
+
+    scheduler = SignalScheduler(repo, Notifier())
+    scheduler.forex_session = lambda now: {"open": True}
+    scheduler._forex_refresh_due = lambda now: True
+
+    class MetalsAsset:
+        symbol = "XAUT/USDT"
+        asset_class = "metals"
+
+    class CryptoAsset:
+        def __init__(self, symbol): self.symbol, self.asset_class = symbol, "crypto"
+
+    class Snapshot:
+        top100_count = 100
+        supported_count = 3
+        stale = False
+        error = None
+        skipped = ({"rank": 90, "symbol": "LEO", "reason": "no verified Binance Spot pair"},)
+
+        def symbols(self): return ("BTC/USDT", "ETH/USDT", "XAUT/USDT")
+
+        def scan_targets(self): return (CryptoAsset("BTC/USDT"), CryptoAsset("ETH/USDT"), MetalsAsset())
+
+    async def refresh(now): return Snapshot()
+    scheduler._refresh_universe = refresh
+
+    async def scan(symbols, market_type, *, concurrency):
+        if market_type == MarketType.CRYPTO:
+            scheduler._cycle_diagnostics.append({"symbol": "BTC/USDT", "direction": "LONG",
+                "reason": "1h trend is bullish", "conditions": {"trend_1h": "passed"}})
+            scheduler._cycle_diagnostics.append({"symbol": "ETH/USDT", "direction": "WAIT",
+                "reason": "15m confirmation is incomplete.",
+                "failed_condition": "confirmation_15m",
+                "conditions": {"trend_1h": "passed", "confirmation_15m": "failed"}})
+            return [("BTC/USDT", "generated"), ("ETH/USDT", "rejected"), ("XAUT/USDT", "entry_invalidated")]
+        return [("EUR/USD", "market_closed")]
+    scheduler._scan_symbols = scan
+
+    assert asyncio.run(scheduler.run_once())["status"] == "completed"
+    retained = repo.latest_scan_results()
+    rows = {item["symbol"]: item for item in retained["items"]}
+    assert set(rows) == {"BTC/USDT", "ETH/USDT", "XAUT/USDT", "EUR/USD", "LEO"}
+    assert rows["BTC/USDT"]["status"] == "generated" and rows["BTC/USDT"]["direction"] == "LONG"
+    assert rows["XAUT/USDT"]["asset_class"] == "metals"
+    assert rows["ETH/USDT"]["failed_condition"] == "confirmation_15m"
+    assert rows["ETH/USDT"]["reason"] == "15m confirmation is incomplete."
+    assert rows["EUR/USD"]["market_type"] == "forex" and rows["EUR/USD"]["asset_class"] == "forex"
+    assert rows["LEO"]["status"] == "unavailable"
+    assert rows["LEO"]["reason"] == "no verified Binance Spot pair"
+    # The aggregate row and the per-asset rows describe the same cycle.
+    stored = repo.latest_scan_diagnostics()
+    assert stored["discovered"] == 100 and stored["supported"] == 3

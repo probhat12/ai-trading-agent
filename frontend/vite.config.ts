@@ -13,6 +13,18 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    // Split large, rarely-changing libraries into separate long-cached chunks.
+    // lightweight-charts is also lazy-loaded by the chart route (see src/app/App.tsx).
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+          'chart-vendor': ['lightweight-charts'],
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],

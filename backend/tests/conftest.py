@@ -1,6 +1,23 @@
 from __future__ import annotations
 
+import os
+
 import pytest
+
+# Tests must not inherit the operator's local runtime flags from <repo>/.env.
+os.environ["BANKRUPT_SKIP_LOCAL_ENV"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def isolated_provider_governor(tmp_path, monkeypatch):
+    """Keep budget storage and governor singletons out of the repository tree."""
+    from app.data import provider_budget, twelvedata_runtime
+    monkeypatch.setenv("PROVIDER_BUDGET_DB_PATH", str(tmp_path / "provider-budget.sqlite3"))
+    provider_budget.reset_default_budget()
+    twelvedata_runtime.reset_forex_runtime()
+    yield
+    provider_budget.reset_default_budget()
+    twelvedata_runtime.reset_forex_runtime()
 
 
 @pytest.fixture(autouse=True)
@@ -10,6 +27,7 @@ def test_auth_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTH_BOOTSTRAP_PASSWORD", "correct horse battery staple 42")
     monkeypatch.setenv("AUTH_COOKIE_SECURE", "true")
     monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("AUTH_DEV_BYPASS", "true")
 
 
 def login(client, username="workspace-admin", password="correct horse battery staple 42"):

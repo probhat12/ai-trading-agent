@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
-import type { Instrument, MarketSnapshot, MarketStatusItem, NewsStatus, OperationalHealth, SignalRecord } from '../api/contracts';
+import type { Instrument, MarketMover, MarketMovers, MarketSnapshot, MarketStatusItem, NewsStatus, OperationalHealth, Quote, SignalRecord } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { InstrumentSearch } from '../components/InstrumentSearch';
 import { InstrumentWatchlist, type WatchlistResolution } from '../components/InstrumentWatchlist';
@@ -12,16 +12,42 @@ interface DashboardData {
   crypto: Instrument[] | null;
   snapshots: MarketSnapshot[] | null;
   signals: SignalRecord[] | null;
+  signalsTotal: number | null;
   market: MarketStatusItem[] | null;
   news: NewsStatus | null;
   health: OperationalHealth | null;
-  errors: Partial<Record<'instruments' | 'crypto' | 'signals' | 'market' | 'news' | 'health' | 'snapshots', string>>;
+  quotes: Quote[] | null;
+  movers: MarketMovers | null;
+  errors: Partial<Record<'instruments' | 'crypto' | 'signals' | 'market' | 'news' | 'health' | 'snapshots' | 'quotes' | 'movers', string>>;
   apiAvailable: boolean | null;
 }
 
+const DASHBOARD_QUOTE_SYMBOLS = ['BTC/USDT', 'ETH/USDT', 'EUR/USD', 'GBP/USD', 'XAUT/USDT', 'XAG/USD'];
+const METAL_BASES = new Set(['XAG', 'XAU', 'XAUT', 'XPT', 'XPD']);
+const SIGNAL_SCOPES = ['all', 'crypto', 'metals'] as const;
+
 const initialData: DashboardData = {
-  instruments: null, crypto: null, snapshots: null, signals: null, market: null, news: null, health: null, errors: {}, apiAvailable: null,
+  instruments: null, crypto: null, snapshots: null, signals: null, signalsTotal: null, market: null, news: null, health: null, quotes: null, movers: null, errors: {}, apiAvailable: null,
 };
+
+const REFRESH_INTERVAL_MS = 60_000;
+// A snapshot older than three refresh cycles is presented as stale rather than current.
+const STALE_AFTER_MS = REFRESH_INTERVAL_MS * 3;
+
+function timestampValue(value: string | null | undefined) {
+  const parsed = value ? Date.parse(value) : Number.NaN;
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function newestFirst(left: SignalRecord, right: SignalRecord) {
+  // Trust the recorded creation time, not the array order a response arrived in.
+  return timestampValue(right.created_at) - timestampValue(left.created_at)
+    || timestampValue(right.generated_at) - timestampValue(left.generated_at);
+}
+
+function signalCategory(signal: SignalRecord) {
+  return METAL_BASES.has(signal.symbol.split('/')[0]?.toUpperCase() ?? '') ? 'metals' : 'crypto';
+}
 
 function errorMessage(error: unknown) {
   return error instanceof ApiError ? error.message : 'The service could not be reached.';
@@ -108,38 +134,52 @@ export function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const loadVersion = useRef(0);
+  const inFlight = useRef(false);
   const watchlist = useInstrumentWatchlist();
   const [watchlistResolutions, setWatchlistResolutions] = useState<Record<string, WatchlistResolution>>({});
   const [watchlistSnapshots, setWatchlistSnapshots] = useState<Record<string, MarketSnapshot>>({});
   const [watchlistLoading, setWatchlistLoading] = useState(false);
   const [watchlistSnapshotError, setWatchlistSnapshotError] = useState<string | null>(null);
   const [watchlistReloadToken, setWatchlistReloadToken] = useState(0);
+  const [signalScope, setSignalScope] = useState<(typeof SIGNAL_SCOPES)[number]>('all');
+  const [moverView, setMoverView] = useState<'gainers' | 'losers'>('gainers');
 
-  const load = useCallback(async () => {
+  const load = useCallback(async ({ background = false }: { background?: boolean } = {}) => {
+    if (background && inFlight.current) return;
     const version = ++loadVersion.current;
-    setLoading(true);
+    inFlight.current = true;
+    if (!background) setLoading(true);
     const results = await Promise.allSettled([
-      api.instruments(), api.cryptoTop(8), api.latestSignals(5), api.marketStatus(), api.newsStatus(), api.operationalHealth(),
+      api.instruments(), api.cryptoTop(8), api.latestSignals(50), api.marketStatus(), api.newsStatus(), api.operationalHealth(),
+      api.marketQuotes(DASHBOARD_QUOTE_SYMBOLS, 'auto'), api.marketMovers(5),
     ] as const);
     const next: DashboardData = { ...initialData, errors: {} };
-    const keyNames = ['instruments', 'crypto', 'signals', 'market', 'news', 'health'] as const;
+    const keyNames = ['instruments', 'crypto', 'signals', 'market', 'news', 'health', 'quotes', 'movers'] as const;
     results.forEach((result, index) => {
       const key = keyNames[index];
       if (result.status === 'fulfilled') {
         if (key === 'instruments') next.instruments = result.value as Instrument[];
         if (key === 'crypto') next.crypto = result.value as Instrument[];
-        if (key === 'signals') next.signals = (result.value as { items: SignalRecord[] }).items;
+        if (key === 'signals') {
+          const page = result.value as { items: SignalRecord[]; total: number };
+          next.signals = [...page.items].sort(newestFirst);
+          next.signalsTotal = page.total;
+        }
         if (key === 'market') next.market = (result.value as { items: MarketStatusItem[] }).items;
         if (key === 'news') next.news = result.value as NewsStatus;
         if (key === 'health') next.health = result.value as OperationalHealth;
+        if (key === 'quotes') next.quotes = (result.value as { items: Quote[] }).items;
+        if (key === 'movers') next.movers = result.value as MarketMovers;
       } else next.errors[key] = errorMessage(result.reason);
     });
     const fulfilled = results.filter((result) => result.status === 'fulfilled').length;
     next.apiAvailable = fulfilled > 0 ? true : false;
-    if (version !== loadVersion.current) return;
+    if (version !== loadVersion.current) { inFlight.current = false; return; }
     setData(next);
-    setLastUpdated(new Date().toISOString());
+    // Never advance the "Updated" clock on a refresh where nothing answered.
+    if (fulfilled > 0) setLastUpdated(new Date().toISOString());
     setLoading(false);
+    inFlight.current = false;
     if (next.crypto?.length) {
       try {
         const snapshots = await api.marketSnapshots(next.crypto.slice(0, 6).map((instrument) => instrument.instrument_id));
@@ -156,6 +196,21 @@ export function DashboardPage() {
   }, [load]);
 
   useEffect(() => { void load(); }, [load]);
+
+  // Without this the panel only ever shows the snapshot from the moment the tab
+  // was opened, so newly published signals never appear until a manual reload.
+  useEffect(() => {
+    const refreshQuietly = () => { if (document.visibilityState !== 'hidden') void load({ background: true }); };
+    const timer = window.setInterval(refreshQuietly, REFRESH_INTERVAL_MS);
+    const onVisibilityChange = () => { if (document.visibilityState === 'visible') refreshQuietly(); };
+    window.addEventListener('focus', refreshQuietly);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshQuietly);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [load]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -222,24 +277,65 @@ export function DashboardPage() {
   }, [data.market]);
 
   const snapshotsById = useMemo(() => new Map((data.snapshots ?? []).map((snapshot) => [snapshot.instrument_id, snapshot])), [data.snapshots]);
+  const scopedSignals = useMemo(() => (data.signals ?? [])
+    .filter((signal) => signalScope === 'all' || signalCategory(signal) === signalScope)
+    .slice(0, 8), [data.signals, signalScope]);
+  const scan = data.health?.jobs.signals.last_scan ?? null;
+  const scanCounts = scan ? {
+    scanned: scan.assets_scanned ?? scan.successfully_scanned,
+    actionable: scan.actionable ?? scan.generated,
+    rejected: scan.rejected_candidates ?? scan.rejected ?? 0,
+    unavailable: scan.unavailable_assets ?? (scan.failed + scan.skipped + scan.market_closed + scan.budget_denied),
+  } : null;
+  const moverItems = data.movers ? (moverView === 'gainers' ? data.movers.gainers : data.movers.losers) : [];
 
-  if (loading && !data.apiAvailable) return <section className="page-content"><PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} /><LoadingState label="Connecting to market services" /><DashboardSkeleton /></section>;
+  if (loading && !data.apiAvailable) return <section className="page-content"><PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} stale={false} /><LoadingState label="Connecting to market services" /><DashboardSkeleton /></section>;
 
   const allFailed = data.apiAvailable === false;
+  const isStale = lastUpdated !== null && Date.now() - timestampValue(lastUpdated) > STALE_AFTER_MS;
   return <section className="page-content">
-    <PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} />
+    <PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} stale={isStale} />
     {allFailed && <div className="offline-banner"><span className="status-dot" /><div><strong>Dashboard is offline</strong><p>Could not reach the API. Cached browser data is not being presented as current.</p></div><button className="button button-subtle" onClick={() => void refreshDashboard()}>Retry</button></div>}
     <StatusStrip apiAvailable={data.apiAvailable} market={marketCounts} news={data.news} newsError={Boolean(data.errors.news)} />
     <div className="metric-grid">
-      <MetricCard label="LATEST SIGNALS" value={data.signals ? String(data.signals.length).padStart(2, '0') : '—'} detail={data.signals ? 'Most recent stored decisions' : 'Signal service unavailable'} icon="↗" tone="violet" error={data.errors.signals} onRetry={refreshDashboard} />
+      <MetricCard label="ACTIONABLE SIGNALS" value={scanCounts ? String(scanCounts.actionable).padStart(2, '0') : data.signals ? String(data.signals.length).padStart(2, '0') : '—'} detail={scanCounts ? `${scanCounts.scanned} assets scanned · ${scanCounts.rejected} rejected · ${scanCounts.unavailable} unavailable` : data.signals ? 'Qualified BUY and SELL setups' : 'Signal service unavailable'} icon="↗" tone="violet" error={data.errors.signals} onRetry={refreshDashboard} />
       <MetricCard label="INSTRUMENTS FOUND" value={data.instruments ? String(data.instruments.length).padStart(2, '0') : '—'} detail={discoveryCounts ? `${discoveryCounts.crypto ?? 0} crypto · ${discoveryCounts.forex ?? 0} forex references` : 'Catalogue unavailable'} icon="◈" tone="blue" error={data.errors.instruments} onRetry={refreshDashboard} />
       <MetricCard label="MARKET SERIES" value={marketCounts ? String(marketCounts.available).padStart(2, '0') : '—'} detail={marketCounts ? `${marketCounts.stale} stale · ${marketCounts.unavailable} unavailable` : 'No market status recorded'} icon="⌁" tone="mint" error={data.errors.market} onRetry={refreshDashboard} />
       <MetricCard label="NEWS INTELLIGENCE" value={data.news ? data.news.enabled ? data.news.availability.toUpperCase() : 'OFF' : '—'} detail={data.news ? `${data.news.cached_item_count} cached headlines` : 'Provider status unavailable'} icon="◉" tone="amber" error={data.errors.news} onRetry={refreshDashboard} />
     </div>
     <div className="dashboard-grid">
       <section className="panel signal-panel">
-        <div className="panel-heading"><div><span className="eyebrow">SIGNAL FEED</span><h2>Latest signals</h2></div><span className="count-chip">{data.signals ? `${data.signals.length} shown` : '—'}</span></div>
-        {data.errors.signals ? <ErrorState detail={data.errors.signals} onRetry={() => void refreshDashboard()} /> : data.signals?.length ? <div className="signal-list">{data.signals.map((signal) => <SignalCard key={signal.signal_id} signal={signal} />)}</div> : <EmptyState title="No signals recorded yet" detail="New analysis will appear here after the signal service stores a result." />}
+        <div className="panel-heading"><div><span className="eyebrow">SIGNAL FEED · ACTIONABLE ONLY</span><h2>Latest signals</h2></div><span className="count-chip">{data.signals ? (data.signalsTotal !== null && data.signalsTotal > data.signals.length ? `${data.signals.length} of ${data.signalsTotal} shown` : `${data.signals.length} shown`) : '—'}</span></div>
+        {scanCounts && <div className="scan-summary" aria-label="Latest scan coverage">
+          <div><small>TOTAL SCANNED</small><strong>{scanCounts.scanned}</strong></div>
+          <div><small>ACTIONABLE</small><strong>{scanCounts.actionable}</strong></div>
+          <div><small>REJECTED</small><strong>{scanCounts.rejected}</strong></div>
+          <div><small>UNAVAILABLE</small><strong>{scanCounts.unavailable}</strong></div>
+        </div>}
+        <div className="scope-filters" role="group" aria-label="Signal asset filter">
+          {SIGNAL_SCOPES.map((scope) => <button key={scope} type="button"
+            className={`scope-chip ${signalScope === scope ? 'is-active' : ''}`}
+            aria-pressed={signalScope === scope} onClick={() => setSignalScope(scope)}>
+            {scope === 'all' ? 'All assets' : scope === 'crypto' ? 'Crypto' : 'Metals'}
+          </button>)}
+        </div>
+        {data.errors.signals ? <ErrorState detail={data.errors.signals} onRetry={() => void refreshDashboard()} /> : data.signals?.length ? (scopedSignals.length ? <div className="signal-list">{scopedSignals.map((signal) => <SignalCard key={signal.signal_id} signal={signal} />)}</div> : <EmptyState title="No signals in this filter" detail="No actionable setups match this asset scope right now." />) : <EmptyState title="No actionable signals right now. Market conditions do not meet entry criteria." detail="Qualified BUY and SELL setups with a complete risk plan will appear here." />}
+        <p className="panel-footnote">{scan
+          ? `Last scan ${formatDate(scan.completed_at)} · ${scan.successfully_scanned}/${scan.universe_size} assets successfully scanned${scan.failed ? ` · ${scan.failed} failed` : ''}${scan.universe_stale ? ' · universe snapshot stale' : ''}.`
+          : 'Scan coverage appears after the signal scheduler completes a cycle.'}</p>
+      </section>
+      <section className="panel movers-panel">
+        <div className="panel-heading"><div><span className="eyebrow">MARKET MOVERS · NOT TRADE SIGNALS</span><h2>{moverView === 'gainers' ? 'Top 5 gainers' : 'Top 5 losers'}</h2></div><span className={`tag ${data.movers?.stale ? 'tone-warn' : 'tone-muted'}`}>{data.movers ? `${data.movers.supported_count}/${data.movers.universe_size} mapped` : '—'}</span></div>
+        <div className="scope-filters" role="group" aria-label="Mover filter">
+          <button type="button" className={`scope-chip ${moverView === 'gainers' ? 'is-active' : ''}`} aria-pressed={moverView === 'gainers'} onClick={() => setMoverView('gainers')}>Winners</button>
+          <button type="button" className={`scope-chip ${moverView === 'losers' ? 'is-active' : ''}`} aria-pressed={moverView === 'losers'} onClick={() => setMoverView('losers')}>Losers</button>
+        </div>
+        {data.errors.movers ? <ErrorState detail={data.errors.movers} onRetry={() => void refreshDashboard()} /> : moverItems.length ? <div className="mover-list">{moverItems.map((mover: MarketMover) => <div className="mover-row" key={mover.wire_symbol}>
+          <span className="mover-rank">#{mover.rank ?? '—'}</span>
+          <div className="mover-main"><strong>{mover.symbol}</strong><span>{mover.name}</span></div>
+          <div className="mover-price"><strong>{formatPrice(mover.price)}</strong><span className={(mover.change_24h_percent ?? 0) >= 0 ? 'quote-up' : 'quote-down'}>{formatPercent(mover.change_24h_percent)}</span></div>
+        </div>)}</div> : <EmptyState title="No movers available" detail="The ranked universe has no 24-hour movement data right now." />}
+        <p className="panel-footnote">{data.movers?.error ? `Universe refresh issue: ${data.movers.error}. ` : ''}24-hour movement from CoinGecko ranking data; these are market movers, not trade signals.</p>
       </section>
       <section className="panel discovery-panel">
         <div className="panel-heading"><div><span className="eyebrow">REFERENCE CATALOGUE</span><h2>Crypto discovery</h2></div><span className="provider-chip">COINGECKO</span></div>
@@ -265,6 +361,16 @@ export function DashboardPage() {
         <InstrumentWatchlist ids={watchlist.ids} resolutions={watchlistResolutions} snapshots={watchlistSnapshots}
           loading={watchlistLoading} snapshotError={watchlistSnapshotError} storageNotice={watchlist.notice} onRemove={watchlist.remove} />
       </section>
+      <section className="panel quote-panel">
+        <div className="panel-heading"><div><span className="eyebrow">UNIFIED QUOTES</span><h2>Live market quotes</h2></div><span className="provider-chip">BINANCE · TWELVE DATA</span></div>
+        {data.errors.quotes ? <ErrorState detail={data.errors.quotes} onRetry={() => void refreshDashboard()} /> : data.quotes?.length ? <div className="quote-list">{data.quotes.map((quote) => <div className="quote-row" key={`${quote.market}-${quote.symbol}`}>
+          <div className="quote-main"><strong>{quote.symbol}</strong><span>{quote.market.toUpperCase()} · {quote.source.replaceAll('_', ' ')}</span></div>
+          <div className="quote-price"><strong>{formatPrice(quote.price)}</strong><span className={(quote.change_pct ?? 0) >= 0 ? 'quote-up' : 'quote-down'}>{formatPercent(quote.change_pct)}</span></div>
+          <span className={`tag ${quote.status === 'live' ? 'tone-good' : quote.status === 'stale' ? 'tone-warn' : 'tone-muted'}`}>{quote.status}</span>
+          <small className="quote-time">{quote.reason ?? formatDate(quote.received_at)}</small>
+        </div>)}</div> : <EmptyState title="No quotes available" detail="The quote service returned no items for the dashboard instruments." />}
+        <p className="panel-footnote">Provider values are labeled live, stale, or unavailable with their source and receipt time. Missing prices and bid/ask values are never inferred.</p>
+      </section>
       <section className="panel market-panel">
         <div className="panel-heading"><div><span className="eyebrow">DATA QUALITY</span><h2>Market availability</h2></div><span className="panel-icon">⌁</span></div>
         {data.errors.market ? <ErrorState detail={data.errors.market} onRetry={() => void refreshDashboard()} /> : data.market?.length ? <div className="market-table-wrap"><table className="market-table"><thead><tr><th>SYMBOL</th><th>FRAME</th><th>STATUS</th><th>AS OF</th></tr></thead><tbody>{data.market.slice(0, 6).map((item) => <tr key={`${item.source}-${item.symbol}-${item.timeframe}`}><td><strong>{item.symbol}</strong><small>{item.source}</small></td><td>{item.timeframe}</td><td><span className={`tag ${statusTone(item.availability)}`}>{item.availability}</span></td><td><strong>{item.as_of ? ageLabel(item.freshness_seconds) : '—'}</strong><small>{formatDate(item.as_of)}</small></td></tr>)}</tbody></table></div> : <EmptyState title="No market status recorded" detail="Status appears after the signal scheduler checks completed market candles." />}
@@ -288,8 +394,8 @@ export function DashboardPage() {
   </section>;
 }
 
-function PageHeading({ lastUpdated, onRefresh, loading }: { lastUpdated: string | null; onRefresh: () => void; loading: boolean }) {
-  return <div className="page-heading"><div><span className="eyebrow">MARKET OVERVIEW <span className="eyebrow-line" /></span><h1>Dashboard</h1><p>Signals, data availability, and provider status in one view.</p></div><div className="heading-actions"><span className="updated-at">{lastUpdated ? `Updated ${new Intl.DateTimeFormat(undefined, { timeStyle: 'short' }).format(new Date(lastUpdated))}` : 'Awaiting data'}</span><button className="button button-refresh" onClick={onRefresh} disabled={loading}><span aria-hidden="true" className={loading ? 'refresh-icon is-spinning' : 'refresh-icon'}>↻</span>{loading ? 'Refreshing' : 'Refresh'}</button></div></div>;
+function PageHeading({ lastUpdated, onRefresh, loading, stale }: { lastUpdated: string | null; onRefresh: () => void; loading: boolean; stale: boolean }) {
+  return <div className="page-heading"><div><span className="eyebrow">BANKRUPT AI · MARKET OVERVIEW <span className="eyebrow-line" /></span><h1>Dashboard</h1><p>Signals, data availability, and provider status in one view. We analyze the market. You decide your fate.</p></div><div className="heading-actions"><span className="updated-at">{lastUpdated ? `Updated ${new Intl.DateTimeFormat(undefined, { timeStyle: 'short' }).format(new Date(lastUpdated))}` : 'Awaiting data'}</span>{stale && <span className="tag tone-warn" title="The last successful refresh is older than three refresh cycles.">Stale data</span>}<button className="button button-refresh" onClick={onRefresh} disabled={loading}><span aria-hidden="true" className={loading ? 'refresh-icon is-spinning' : 'refresh-icon'}>↻</span>{loading ? 'Refreshing' : 'Refresh'}</button></div></div>;
 }
 
 function MetricCard({ label, value, detail, icon, tone, error, onRetry }: {

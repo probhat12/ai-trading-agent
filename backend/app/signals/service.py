@@ -1,9 +1,12 @@
 """Signal orchestration helpers that always obtain lifecycle candles from the selected provider."""
 from __future__ import annotations
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from app.data.provider_budget import BudgetExhausted
+from app.data.twelvedata_runtime import MarketClosed, forex_runtime
 from app.models.market import MarketType, timeframe_delta
-from app.signals.models import SignalCreate
+from app.signals.models import SignalCreate, SignalStatus
 from app.signals.repository import SignalRepository
 
 
@@ -27,6 +30,107 @@ def signal_create_from_analysis(result, *, instrument_id: str | None = None):
     return SignalCreate.model_validate(values)
 
 
+def _ceil_minute(value: datetime) -> datetime:
+    floored=value.astimezone(timezone.utc).replace(second=0,microsecond=0)
+    return floored if floored==value.astimezone(timezone.utc) else floored+timedelta(minutes=1)
+
+
+def creation_bar_bounds(created_at: datetime) -> tuple[datetime, datetime]:
+    """The 15m bar that was still forming when the signal was published."""
+    step=int(timeframe_delta("15m").total_seconds())
+    epoch=int(created_at.timestamp())
+    start=datetime.fromtimestamp(epoch-epoch%step,tz=timezone.utc)
+    return start,start+timedelta(seconds=step)
+
+
+@dataclass(frozen=True)
+class PartialWindow:
+    """Aggregated price action for the post-publication part of a creation bar."""
+
+    observed_from: datetime
+    low: Decimal
+    high: Decimal
+    close: Decimal
+    minute_count: int
+
+
+def aggregate_post_publication_minutes(*, minutes, start: datetime, close_time: datetime) -> PartialWindow | None:
+    """Aggregate only minute bars that opened after publication.
+
+    Callers pass the first full minute after publication as ``start``, so no
+    price that traded before the signal existed can enter the window. Returns
+    ``None`` when there is no usable minute inside the bar.
+    """
+    usable=[bar for bar in minutes if bar.open_time>=start and bar.close_time<=close_time]
+    if not usable: return None
+    return PartialWindow(observed_from=start, low=min(bar.low for bar in usable),
+                         high=max(bar.high for bar in usable), close=usable[-1].close,
+                         minute_count=len(usable))
+
+
+async def evaluate_creation_bar(signal, repository: SignalRepository, *, now: datetime | None=None) -> None:
+    """Evaluate the post-publication remainder of the signal's creation bar once.
+
+    The 15m source only returns completed bars, so the bar containing the
+    creation timestamp is otherwise skipped entirely. Rebuilding just its
+    post-publication minutes removes that blind spot without look-ahead: every
+    minute used opened after ``signal.created_at``.
+    """
+    if signal is None or signal.status != SignalStatus.ACTIVE or signal.direction.value == "WAIT":
+        return
+    if repository.creation_candle_checked(signal.signal_id): return
+    current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    bar_start,bar_close=creation_bar_bounds(signal.created_at)
+    if signal.created_at<=bar_start:
+        # The bar began at or after publication: the normal 15m replay covers it.
+        repository.mark_creation_candle_checked(signal.signal_id,now=current,method="aligned_bar")
+        return
+    if current<bar_close:
+        # Still forming; retry on a later cycle once a completed bar exists.
+        return
+    if signal.market_type!=MarketType.CRYPTO or signal.data_sources.get("15m")!="binance_spot":
+        repository.mark_creation_candle_checked(signal.signal_id,now=current,method="unsupported_provider",
+            detail="Post-publication minute replay is available for Binance Spot crypto only.")
+        return
+    start=_ceil_minute(signal.created_at)
+    if start>=bar_close:
+        repository.mark_creation_candle_checked(signal.signal_id,now=current,method="no_post_publication_minutes")
+        return
+    adapter=None
+    try:
+        from app.data.binance import BinanceMarketData
+        adapter=BinanceMarketData()
+        # Request the exact creation-bar window. A recent-bar fetch would miss
+        # the bar entirely once the signal is more than a few hours old, which
+        # would silently leave the creation-bar blind spot in place.
+        batch=await adapter.fetch_historical_klines(signal.symbol,"1m",start,bar_close,now=current)
+        expected=start
+        while expected<bar_close:
+            if expected in batch.missing_intervals:
+                # A hole in the provider history could hide a stop touch; never
+                # infer an outcome from an incomplete window.
+                repository.mark_creation_candle_checked(signal.signal_id,now=current,method="minute_history_gap",
+                    detail="Provider 1m history is missing minutes inside the creation bar.")
+                return
+            expected+=timedelta(minutes=1)
+        window=aggregate_post_publication_minutes(minutes=batch.candles,start=start,close_time=bar_close)
+        if window is None:
+            repository.mark_creation_candle_checked(signal.signal_id,now=current,method="no_post_publication_minutes")
+            return
+        repository.evaluate_partial_window(signal.signal_id,low=window.low,high=window.high,close=window.close,
+            observed_from=window.observed_from,close_time=bar_close,source=signal.data_sources.get("15m"),now=current)
+        repository.mark_creation_candle_checked(signal.signal_id,now=current,method="minute_replay",
+            detail=f"Evaluated {window.minute_count} post-publication minutes.")
+    except (MarketClosed, BudgetExhausted):
+        return
+    except Exception:
+        # Provider problems leave the check pending so a later cycle retries; no
+        # lifecycle state is derived from partial data.
+        return
+    finally:
+        if adapter is not None: await adapter.aclose()
+
+
 async def evaluate_latest_market_data(signal_id: str, repository: SignalRepository, *, now: datetime | None=None, batch_override=None):
     """Fetch or reuse the exact provider series; never fall back to another feed."""
     signal=repository.get_signal(signal_id)
@@ -42,8 +146,9 @@ async def evaluate_latest_market_data(signal_id: str, repository: SignalReposito
             adapter=BinanceMarketData()
             batch=await adapter.fetch_klines(signal.symbol,"15m",limit=1000,completed_only=True,now=current)
         elif source=="twelvedata_fx" and signal.market_type==MarketType.FOREX:
-            from app.data.twelvedata import TwelveDataForex
-            adapter=TwelveDataForex()
+            # Same shared governor as the scheduler: cache, market-hours gate and
+            # the centralized Twelve Data budget apply to lifecycle replay too.
+            adapter=forex_runtime()
             batch=await adapter.fetch_candles(signal.symbol,"15m",outputsize=1000,completed_only=True,now=current)
         else:
             repository.record_market_status(source=source or "unknown",symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",reason="No matching supported data adapter for the signal's original provider.",now=current)
@@ -66,10 +171,18 @@ async def evaluate_latest_market_data(signal_id: str, repository: SignalReposito
         if batch.candles[0].open_time>signal.created_at:
             repository.record_market_status(source=source,symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",as_of=latest.close_time,received_at=latest.received_at,reason="provider history does not cover the signal lifetime",now=current)
             return repository.get_signal(signal_id)
+        # The bar that was forming at publication is outside the completed 15m
+        # replay; rebuild its post-publication minutes before the later bars so
+        # the event order stays chronological.
+        await evaluate_creation_bar(signal,repository,now=current)
         for candle in replay_candles:
             repository.evaluate_candle(signal_id,candle,now=current,replay_verified=True)
         repository.expire_due(now=current)
         return repository.get_signal(signal_id)
+    except (MarketClosed, BudgetExhausted):
+        # Expected outcomes, not provider failures: no request was made, so the
+        # signal is left untouched and no misleading "unavailable" row is written.
+        return signal
     except Exception as exc:
         # Keep errors safe: provider exceptions can contain request context.
         repository.record_market_status(source=source or "unknown",symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",reason=type(exc).__name__,now=current)
@@ -95,8 +208,7 @@ async def evaluate_active_market_data(repository: SignalRepository, *, now: date
                 adapter=BinanceMarketData()
                 batch=await adapter.fetch_klines(symbol,"15m",limit=1000,completed_only=True,now=current)
             elif source=="twelvedata_fx" and market_type==MarketType.FOREX:
-                from app.data.twelvedata import TwelveDataForex
-                adapter=TwelveDataForex()
+                adapter=forex_runtime()
                 batch=await adapter.fetch_candles(symbol,"15m",outputsize=1000,completed_only=True,now=current)
             else:
                 batch=None
@@ -105,6 +217,9 @@ async def evaluate_active_market_data(repository: SignalRepository, *, now: date
                     repository.record_market_status(source=source or "unknown",symbol=symbol,market_type=market_type,timeframe="15m",availability="unavailable",reason="No matching supported data adapter for the signal's original provider.",now=current)
                 else:
                     await evaluate_latest_market_data(signal.signal_id,repository,now=current,batch_override=batch)
+        except (MarketClosed, BudgetExhausted):
+            # No request was made (closed session or spent budget); nothing to record.
+            continue
         except Exception as exc:
             for signal in signals:
                 repository.record_market_status(source=source or "unknown",symbol=symbol,market_type=market_type,timeframe="15m",availability="unavailable",reason=type(exc).__name__,now=current)

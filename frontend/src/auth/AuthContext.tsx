@@ -32,9 +32,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!active) return;
       setUnavailable(error instanceof Error ? error.message : 'The authentication service is unavailable.');
     }).finally(() => { if (active) setChecking(false); });
-    const expire = () => { setUser(null); setCsrfToken(null); setUnavailable(null); };
-    window.addEventListener('auth:expired', expire);
-    return () => { active = false; window.removeEventListener('auth:expired', expire); };
+    return () => { active = false; };
   }, [version]);
 
   const refresh = useCallback(() => { setChecking(true); setVersion((value) => value + 1); }, []);

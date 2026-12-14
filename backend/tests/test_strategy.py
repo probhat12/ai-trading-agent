@@ -69,6 +69,32 @@ def test_forex_uses_same_rules_and_preserves_provider_identity_without_volume():
     assert result.indicators["15m"].volume is None
 
 
+def test_condition_diagnostics_report_pass_and_fail_without_changing_thresholds():
+    h1, m15, _, now = bundles("long")
+    qualified = analyze_market(hourly=h1, fifteen_minute=m15, now=now)
+    assert qualified.direction == DecisionDirection.LONG
+    assert qualified.failed_condition is None
+    statuses = {check.key: check.status for check in qualified.diagnostics}
+    for key in ("trend_1h", "confirmation_15m", "ema20_ema50_alignment", "rsi_range",
+                "macd_direction", "risk_reward"):
+        assert statuses[key] == "passed", (key, statuses)
+
+    _, down_15m, _, _ = bundles("short")
+    conflict = analyze_market(hourly=h1, fifteen_minute=down_15m, now=now)
+    conflict_statuses = {check.key: check.status for check in conflict.diagnostics}
+    assert conflict.failed_condition == "confirmation_15m"
+    assert conflict_statuses["trend_1h"] == "passed"
+    assert conflict_statuses["confirmation_15m"] == "failed"
+    assert conflict_statuses["risk_reward"] == "not_evaluated"
+
+    strict = analyze_market(hourly=h1, fifteen_minute=m15, now=now,
+                            config=StrategyConfig(min_risk_reward=100))
+    strict_statuses = {check.key: check.status for check in strict.diagnostics}
+    assert strict.failed_condition == "risk_reward"
+    assert strict_statuses["risk_reward"] == "failed"
+    assert StrategyConfig().min_risk_reward == 1.5
+
+
 def test_wait_when_15m_momentum_conflicts_or_insufficient_history():
     h1, m15, _, now = bundles("long")
     _, down_m15, _, _ = bundles("short")

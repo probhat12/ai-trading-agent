@@ -118,6 +118,16 @@ class AuthenticationRepository:
                     PRIMARY KEY(scope,subject)
                 );
                 CREATE INDEX IF NOT EXISTS auth_login_window ON auth_login_limits(window_started_at);
+                CREATE TABLE IF NOT EXISTS auth_audit_log(
+                    audit_id TEXT PRIMARY KEY,
+                    occurred_at TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    actor TEXT,
+                    target TEXT,
+                    address TEXT,
+                    detail TEXT
+                );
+                CREATE INDEX IF NOT EXISTS auth_audit_time ON auth_audit_log(occurred_at DESC);
             """)
 
     def ensure_bootstrap_admin(self, username: str | None, password: str | None,
@@ -256,6 +266,39 @@ class AuthenticationRepository:
             return
         with self._db() as db:
             db.execute("DELETE FROM auth_sessions WHERE token_hash=?", (_token_hash(token),))
+
+    def record_audit(self, event: str, *, actor: str | None = None,
+                     target: str | None = None, address: str | None = None,
+                     detail: str | None = None, now: datetime | None = None) -> None:
+        """Append an authentication/administration event.
+
+        The log never stores passwords, password hashes, session tokens, or
+        CSRF values. Callers pass only identifiers and short outcome details.
+        """
+        moment = now or utc_now()
+        current = timestamp(moment)
+        with self._db() as db:
+            db.execute("INSERT INTO auth_audit_log VALUES(?,?,?,?,?,?,?)",
+                       (secrets.token_hex(16), current, event[:64],
+                        (actor or None) and actor[:64], (target or None) and target[:64],
+                        (address or None) and address[:128], (detail or None) and detail[:500]))
+            # Keep the security log bounded: 180 days, hard cap 20k rows.
+            db.execute("DELETE FROM auth_audit_log WHERE occurred_at<?",
+                       (timestamp(moment - timedelta(days=180)),))
+            count = db.execute("SELECT COUNT(*) FROM auth_audit_log").fetchone()[0]
+            if count > 20_000:
+                db.execute("DELETE FROM auth_audit_log WHERE audit_id IN "
+                           "(SELECT audit_id FROM auth_audit_log ORDER BY occurred_at LIMIT ?)",
+                           (count - 18_000,))
+
+    def list_audit(self, *, limit: int = 100) -> list[dict[str, str | None]]:
+        limit = max(1, min(int(limit), 500))
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT audit_id,occurred_at,event,actor,target,address,detail "
+                "FROM auth_audit_log ORDER BY occurred_at DESC, rowid DESC LIMIT ?",
+                (limit,)).fetchall()
+        return [dict(row) for row in rows]
 
     def list_users(self) -> list[AuthUser]:
         with self._db() as db:

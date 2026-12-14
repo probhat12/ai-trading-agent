@@ -121,6 +121,44 @@ class InstrumentRegistry:
         listed = {row.get("symbol") for row in info.get("symbols", []) if row.get("status") == "TRADING" and row.get("isSpotTradingAllowed", True)}
         return [Instrument(instrument_id=f"coingecko:{coin_id}", asset_class=AssetClass.CRYPTO, name=coin_id, symbol=coin_id.upper(), base=display.split("/")[0], quote=display.split("/")[1], provider="binance_spot", provider_symbol=display, availability=Availability.SUPPORTED, availability_reason="Verified against Binance Spot exchangeInfo; quote freshness requires an actual candle/market-data request.", market_data_available=True, data_status="unavailable", last_reference_refresh=current) for wire, display in sorted(candidates) if wire in listed]
 
+    async def binance_spot_symbols(self, *, now=None) -> set[str]:
+        """Verified currently-trading Binance Spot wire symbols."""
+        current = now or datetime.now(timezone.utc)
+        info = await self._get("binance:exchangeInfo", BINANCE_INFO, params={}, ttl=timedelta(hours=12), now=current)
+        return {str(row.get("symbol")) for row in info.get("symbols", [])
+                if row.get("status") == "TRADING" and row.get("isSpotTradingAllowed", True) and row.get("symbol")}
+
+    async def tokenized_metals(self, *, now=None) -> list[Instrument]:
+        """Tokenized precious metals that resolve to a verified Binance Spot pair.
+
+        XAUT/USDT is intentionally separate from the Twelve Data XAU/USD reference:
+        one is an exchange-traded token, the other a spot metal reference series.
+        """
+        current = now or datetime.now(timezone.utc)
+        try:
+            listed = await self.binance_spot_symbols(now=current)
+            supported = "XAUTUSDT" in listed
+            return [Instrument(
+                instrument_id="binance:XAUT-USDT", asset_class=AssetClass.METALS,
+                name="Tether Gold (tokenized gold)", symbol="XAUT/USDT",
+                base="XAUT", quote="USDT", provider="binance_spot",
+                provider_symbol="XAUT/USDT" if supported else None,
+                availability=Availability.SUPPORTED if supported else Availability.UNSUPPORTED,
+                availability_reason=("Verified against Binance Spot exchangeInfo. Tokenized gold is distinct from Twelve Data XAU/USD."
+                                     if supported else
+                                     "XAUT/USDT is not a currently trading Binance Spot pair; it is excluded from scans."),
+                market_data_available=supported, data_status="unavailable",
+                last_reference_refresh=current)]
+        except Exception:
+            return [Instrument(
+                instrument_id="binance:XAUT-USDT", asset_class=AssetClass.METALS,
+                name="Tether Gold (tokenized gold)", symbol="XAUT/USDT",
+                base="XAUT", quote="USDT", provider="binance_spot",
+                availability=Availability.UNAVAILABLE,
+                availability_reason="Binance Spot listing verification is unavailable; XAUT is not assumed supported.",
+                market_data_available=False, data_status="unavailable",
+                last_reference_refresh=current)]
+
     async def forex_catalogue(self, *, now=None) -> list[Instrument]:
         current = now or datetime.now(timezone.utc)
         defaults = [("EUR/USD","Euro / US Dollar"),("GBP/USD","British Pound / US Dollar"),("USD/JPY","US Dollar / Japanese Yen"),("AUD/USD","Australian Dollar / US Dollar"),("USD/CAD","US Dollar / Canadian Dollar"),("USD/CHF","US Dollar / Swiss Franc")]

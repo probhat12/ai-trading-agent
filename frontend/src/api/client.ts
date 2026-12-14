@@ -1,4 +1,5 @@
-import type { AuthSession, Decision, Instrument, LifecycleEvent, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, NewsEvent, NewsStatus, OperationalHealth, Page, SignalDetail, SignalRecord, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleWallet } from './contracts';
+import type { AuditEntry, AuthSession, AuthUser, CandleIndicators, CandleResponse, ChartSignalMarker, Decision, ForexMarketSession, HorizonDirection, HorizonHistory, HorizonKey, HorizonOverview, HorizonPrediction, Instrument, LifecycleEvent, MarketCandle, MarketDataSource, MarketDataSources, MarketMover, MarketMovers, MarketPrediction, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, MarketTimeframes, NewsEvent, NewsStatus, OperationalHealth, Page, PredictionDirection, PredictionHistory, PredictionOverview, PredictionPerformance, ProviderBudgetStatus, ProviderRequestMetrics, Quote, QuoteResponse, QuoteStatus, ScanConditionStat, ScannerAssetClass, ScannerCoverageBucket, ScannerItem, ScannerResponse, SignalDetail,
+  SignalScanStatus, SignalPublication, SignalRecord, SignalScanDiagnostics, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleStorageStatus, WhaleTradeSummary, WhaleWallet } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -7,10 +8,25 @@ const REQUEST_TIMEOUT_MS = 8_000;
 export type ApiErrorKind = 'offline' | 'timeout' | 'http' | 'invalid_response' | 'aborted';
 
 export class ApiError extends Error {
-  constructor(message: string, readonly kind: ApiErrorKind, readonly status?: number) {
+  constructor(message: string, readonly kind: ApiErrorKind, readonly status?: number,
+    readonly retryAfterSeconds?: number) {
     super(message);
     this.name = 'ApiError';
   }
+}
+
+/**
+ * Reads a `Retry-After` header (delta-seconds or HTTP date) so a rate-limit
+ * message can tell the user when to retry instead of only that it failed.
+ */
+function parseRetryAfter(response: Response): number | undefined {
+  const header = response.headers.get('Retry-After');
+  if (!header) return undefined;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.max(1, Math.ceil(seconds));
+  const date = Date.parse(header);
+  if (Number.isNaN(date)) return undefined;
+  return Math.max(1, Math.ceil((date - Date.now()) / 1000));
 }
 
 export function buildApiUrl(path: string, params?: Record<string, string | number | undefined>): string {
@@ -36,8 +52,7 @@ async function getJson<T>(path: string, validate: (value: unknown) => T,
       signal: controller.signal,
       credentials: 'same-origin',
     });
-    if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('auth:expired'));
-    if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
+    if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status, parseRetryAfter(response));
     let payload: unknown;
     try {
       payload = await response.json();
@@ -72,7 +87,6 @@ async function postJson<T>(path: string, body: unknown, validate: (value: unknow
   } catch {
     throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline');
   }
-  if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('auth:expired'));
   if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
   let payload: unknown;
   try { payload = await response.json(); } catch { throw new ApiError('The API response was not valid JSON.', 'invalid_response'); }
@@ -84,7 +98,6 @@ async function patchJson<T>(path: string, body: unknown, validate: (value: unkno
   try { response = await fetch(buildApiUrl(path), { method: 'PATCH', credentials: 'same-origin',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); }
   catch { throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline'); }
-  if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('auth:expired'));
   if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
   let payload: unknown;
   try { payload = await response.json(); } catch { throw new ApiError('The API response was not valid JSON.', 'invalid_response'); }
@@ -111,10 +124,28 @@ function validateAuthLogin(value: unknown): AuthSession {
   return parsed;
 }
 
+function validateAuthUser(value: unknown): AuthUser {
+  if (!isObject(value) || !isString(value.user_id) || !isString(value.username) ||
+      !['admin', 'viewer'].includes(String(value.role)) || typeof value.active !== 'boolean' ||
+      !isTimestamp(value.created_at)) throw new Error('Invalid user');
+  return value as unknown as AuthUser;
+}
+
+function validateAuditEntry(value: unknown): AuditEntry {
+  if (!isObject(value) || !isString(value.audit_id) || !isTimestamp(value.occurred_at) ||
+      !isString(value.event) || !isNullableString(value.actor) || !isNullableString(value.target) ||
+      !isNullableString(value.address) || !isNullableString(value.detail)) {
+    throw new Error('Invalid audit entry');
+  }
+  return value as unknown as AuditEntry;
+}
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === 'string';
 const isTimestamp = (value: unknown): value is string => isString(value) && Number.isFinite(Date.parse(value));
+const isNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value);
 const isNullableString = (value: unknown): value is string | null => value === null || isString(value);
 const isNullableTimestamp = (value: unknown): value is string | null => value === null || isTimestamp(value);
 const isNullableNumber = (value: unknown): value is number | null => value === null ||
@@ -158,15 +189,86 @@ function validateSignal(value: unknown): SignalRecord {
 function validateLifecycleEvent(value: unknown): LifecycleEvent {
   if (!isObject(value) || !isString(value.event_id) || !isString(value.signal_id) ||
       !isString(value.event_type) || !isTimestamp(value.occurred_at) ||
-      !isNullableString(value.candle_key) || !isUnknownRecord(value.details)) {
+      !isNullableString(value.candle_key) || !isUnknownRecord(value.details) ||
+      !(value.detected_at === undefined || isNullableTimestamp(value.detected_at))) {
     throw new Error('Invalid lifecycle event');
   }
-  return value as unknown as LifecycleEvent;
+  return { ...(value as unknown as LifecycleEvent), detected_at: (value.detected_at as string | null | undefined) ?? null };
+}
+
+function validatePublication(value: unknown): SignalPublication | null {
+  if (value === null || value === undefined) return null;
+  if (!isObject(value) || !isString(value.provider) || !isString(value.entry_status)) {
+    throw new Error('Invalid signal publication');
+  }
+  return value as unknown as SignalPublication;
 }
 
 function validateSignalDetail(value: unknown): SignalDetail {
   if (!isObject(value) || !Array.isArray(value.events)) throw new Error('Invalid signal detail');
-  return { signal: validateSignal(value.signal), events: value.events.map(validateLifecycleEvent) };
+  return { signal: validateSignal(value.signal), events: value.events.map(validateLifecycleEvent),
+    publication: validatePublication(value.publication) };
+}
+
+function validateConditionStat(value: unknown): ScanConditionStat {
+  if (!isObject(value) || !isString(value.label) ||
+      !Number.isInteger(value.passed) || !Number.isInteger(value.failed) || !Number.isInteger(value.not_evaluated) ||
+      (value.passed as number) < 0 || (value.failed as number) < 0 || (value.not_evaluated as number) < 0) {
+    throw new Error('Invalid scan condition statistic');
+  }
+  return value as unknown as ScanConditionStat;
+}
+
+function validateScanDiagnostics(value: unknown): SignalScanDiagnostics {
+  if (!isObject(value) || !Number.isInteger(value.stored_wait_evaluations) ||
+      (value.stored_wait_evaluations as number) < 0 || !(value.scan === null || isObject(value.scan))) {
+    throw new Error('Invalid signal diagnostics');
+  }
+  if (value.scan === null) return { scan: null, stored_wait_evaluations: value.stored_wait_evaluations as number };
+  const scan = value.scan as Record<string, unknown>;
+  const counts = ['universe_size', 'attempted', 'successfully_scanned', 'generated', 'skipped', 'failed',
+    'market_closed', 'budget_denied', 'cooldown', 'assets_scanned', 'actionable', 'rejected_candidates', 'unavailable_assets'] as const;
+  if (!isTimestamp(scan.started_at) || !isTimestamp(scan.completed_at) ||
+      counts.some((field) => !Number.isInteger(scan[field]) || (scan[field] as number) < 0) ||
+      !(scan.condition_stats === undefined || (isObject(scan.condition_stats) &&
+        Object.values(scan.condition_stats).every((entry) => { validateConditionStat(entry); return true; })))) {
+    throw new Error('Invalid signal scan diagnostics');
+  }
+  return value as unknown as SignalScanDiagnostics;
+}
+
+const SCANNER_CLASSES = new Set(['crypto', 'forex', 'metals']);
+const SCANNER_STATUSES = new Set(['generated', 'rejected', 'skipped', 'failed', 'unavailable',
+  'market_closed', 'budget_denied', 'cooldown', 'quote_unavailable', 'entry_invalidated']);
+
+function validateScanner(value: unknown): ScannerResponse {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !Array.isArray(value.items) ||
+      typeof value.truncated !== 'boolean' || !isString(value.note) || !isObject(value.coverage) ||
+      !(value.scan === null || isObject(value.scan)) || !(value.scan_completed_at === null || isTimestamp(value.scan_completed_at))) {
+    throw new Error('Invalid scanner response');
+  }
+  for (const [name, bucket] of Object.entries(value.coverage)) {
+    if (!SCANNER_CLASSES.has(name) || !isObject(bucket) ||
+        ['instruments', 'actionable', 'rejected', 'not_published', 'unavailable']
+          .some((field) => !Number.isInteger(bucket[field]) || (bucket[field] as number) < 0)) {
+      throw new Error('Invalid scanner coverage');
+    }
+  }
+  const items = value.items.map((row) => {
+    if (!isObject(row) || !isString(row.symbol) || !SCANNER_CLASSES.has(row.asset_class as string) ||
+        !isString(row.market_type) || !SCANNER_STATUSES.has(row.status as string) ||
+        !(row.direction === null || isString(row.direction)) ||
+        !(row.failed_condition === null || isString(row.failed_condition)) ||
+        !(row.reason === null || isString(row.reason))) {
+      throw new Error('Invalid scanner row');
+    }
+    return row as unknown as ScannerItem;
+  });
+  return { checked_at: value.checked_at as string, scan: (value.scan as SignalScanStatus | null),
+    scan_completed_at: value.scan_completed_at as string | null,
+    scheduler_configured: Boolean(value.scheduler_configured),
+    coverage: value.coverage as Record<string, ScannerCoverageBucket>, items,
+    truncated: value.truncated, note: value.note };
 }
 
 function validatePage<T>(value: unknown, validateItem: (item: unknown) => T): Page<T> {
@@ -257,6 +359,27 @@ function validateNewsStatus(value: unknown): NewsStatus {
   return value as unknown as NewsStatus;
 }
 
+function validateMarketMover(value: unknown): MarketMover {
+  if (!isObject(value) || !isString(value.symbol) || !isString(value.wire_symbol) ||
+      !isString(value.name) || !isNullableNumber(value.rank) || !isNullableNumber(value.price) ||
+      !isNullableNumber(value.change_24h_percent) || !isNullableNumber(value.market_cap) ||
+      !['crypto', 'metals'].includes(String(value.asset_class)) || !isNullableString(value.image_url)) {
+    throw new Error('Invalid market mover');
+  }
+  return value as unknown as MarketMover;
+}
+
+function validateMarketMovers(value: unknown): MarketMovers {
+  if (!isObject(value) || !isNullableTimestamp(value.as_of) || !Number.isInteger(value.universe_size) ||
+      !Number.isInteger(value.supported_count) || typeof value.stale !== 'boolean' ||
+      !isNullableString(value.error) || !isString(value.note) ||
+      !Array.isArray(value.gainers) || !Array.isArray(value.losers)) {
+    throw new Error('Invalid market movers');
+  }
+  return { ...value, gainers: value.gainers.map(validateMarketMover),
+    losers: value.losers.map(validateMarketMover) } as unknown as MarketMovers;
+}
+
 function validateMarketSnapshots(value: unknown): MarketSnapshot[] {
   const statuses: MarketSnapshotStatus[] = ['fresh', 'stale', 'unavailable', 'unsupported', 'ambiguous'];
   if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid market snapshots');
@@ -294,7 +417,7 @@ function validateWhaleWallet(value: unknown): WhaleWallet {
       !isTimestamp(value.first_seen_at) || !isTimestamp(value.last_seen_at)) throw new Error('Invalid tracked wallet');
   return value as unknown as WhaleWallet;
 }
-function validateWhaleHealth(value: unknown): { enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[] } {
+function validateWhaleHealth(value: unknown): { enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[]; min_trade_usd?: number; auto_prune?: boolean; storage?: WhaleStorageStatus } {
   if (!isObject(value) || typeof value.enabled !== 'boolean' || !isString(value.availability) ||
       !isNullableString(value.last_error_type) || !Array.isArray(value.items)) throw new Error('Invalid whale health');
   const items = value.items.map((entry): WhaleHealth => {
@@ -309,7 +432,295 @@ function validateWhaleHealth(value: unknown): { enabled: boolean; availability: 
         !(entry.public_trade_stream_error_type === undefined || isNullableString(entry.public_trade_stream_error_type))) throw new Error('Invalid whale health item');
     return entry as unknown as WhaleHealth;
   });
-  return {...value, items} as unknown as { enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[] };
+  return {...value, items} as unknown as { enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[]; min_trade_usd?: number; auto_prune?: boolean; storage?: WhaleStorageStatus };
+}
+
+const nullableNumberArray = (value: unknown): (number | null)[] => {
+  if (!Array.isArray(value) || !value.every(isNullableNumber)) throw new Error('Invalid numeric series');
+  return value as (number | null)[];
+};
+
+function validateMarketCandle(value: unknown): MarketCandle {
+  if (!isObject(value) || !Number.isInteger(value.time) || (value.time as number) < 0 ||
+      !isTimestamp(value.open_time) || !isTimestamp(value.close_time) ||
+      !isNullableNumber(value.volume) || typeof value.is_closed !== 'boolean' ||
+      ['open', 'high', 'low', 'close'].some((field) => !isNullableNumber(value[field]) || value[field] === null)) {
+    throw new Error('Invalid market candle');
+  }
+  return value as unknown as MarketCandle;
+}
+
+function validateForexSession(value: unknown): ForexMarketSession {
+  if (!isObject(value) || typeof value.open !== 'boolean' || !isString(value.session) ||
+      !isNullableTimestamp(value.next_open_at) || !isString(value.timezone) || !isString(value.note)) {
+    throw new Error('Invalid forex market session');
+  }
+  return value as unknown as ForexMarketSession;
+}
+
+function validateIndicators(value: unknown): CandleIndicators {
+  if (!isObject(value) || !isObject(value.macd) || !isString(value.note) ||
+      !Number.isInteger(value.candle_count) || (value.candle_count as number) < 0) {
+    throw new Error('Invalid candle indicators');
+  }
+  const macd = value.macd;
+  const arrays = [value.ema20, value.ema50, value.ema200, value.rsi14, macd.line, macd.signal, macd.histogram]
+    .map(nullableNumberArray);
+  // Series must line up with the candle batch; a mismatch would misalign overlays.
+  if (arrays.some((series) => series.length !== value.candle_count)) throw new Error('Misaligned candle indicators');
+  return value as unknown as CandleIndicators;
+}
+
+function validateChartSignal(value: unknown): ChartSignalMarker {
+  if (!isObject(value) || !isString(value.signal_id) || !['LONG', 'SHORT'].includes(String(value.direction)) ||
+      !isString(value.status) || !Number.isInteger(value.time) || !isTimestamp(value.generated_at) ||
+      !isNullableNumber(value.entry_low) || !isNullableNumber(value.entry_high) ||
+      !isNullableNumber(value.stop_loss) || !isNullableNumber(value.target1) ||
+      !isNullableNumber(value.target2) || !isNullableString(value.reason)) {
+    throw new Error('Invalid chart signal marker');
+  }
+  return value as unknown as ChartSignalMarker;
+}
+
+function validateCandles(value: unknown): CandleResponse {
+  if (!isObject(value) || !isString(value.instrument_id) || !isString(value.symbol) ||
+      !['crypto', 'forex'].includes(String(value.market_type)) || !isString(value.provider) ||
+      !isString(value.timeframe) || !Number.isInteger(value.timeframe_seconds) ||
+      !isObject(value.requested) || !Number.isInteger(value.requested.limit) ||
+      !isNullableTimestamp(value.start) || !isNullableTimestamp(value.end) ||
+      !Number.isInteger(value.returned) || !Number.isInteger(value.limit) ||
+      typeof value.has_more !== 'boolean' || !isNullableTimestamp(value.next_end) ||
+      !Array.isArray(value.candles) || !Array.isArray(value.missing_intervals) ||
+      !value.missing_intervals.every(isTimestamp) || !Number.isInteger(value.missing_count) ||
+      typeof value.complete !== 'boolean' || !isString(value.gap_detection) ||
+      typeof value.cached !== 'boolean' || !isTimestamp(value.fetched_at) ||
+      !isNullableNumber(value.data_age_seconds) || !Array.isArray(value.signals) ||
+      !(value.indicators === null || value.indicators === undefined || isObject(value.indicators)) ||
+      !(value.market_session === undefined || isObject(value.market_session))) {
+    throw new Error('Invalid candle response');
+  }
+  const candles = value.candles.map(validateMarketCandle);
+  if (value.returned !== candles.length) throw new Error('Candle count mismatch');
+  return {
+    ...value,
+    candles,
+    signals: value.signals.map(validateChartSignal),
+    indicators: value.indicators ? validateIndicators(value.indicators) : null,
+    market_session: value.market_session ? validateForexSession(value.market_session) : undefined,
+  } as unknown as CandleResponse;
+}
+
+function validateQuote(value: unknown): Quote {
+  const statuses: QuoteStatus[] = ['live', 'stale', 'unavailable'];
+  if (!isObject(value) || !isString(value.symbol) || !['crypto', 'forex'].includes(String(value.market)) ||
+      !statuses.includes(value.status as QuoteStatus) || !isString(value.source) ||
+      !isNullableNumber(value.price) || !isNullableNumber(value.bid) || !isNullableNumber(value.ask) ||
+      !isNullableNumber(value.change_pct) || !isNullableTimestamp(value.timestamp) ||
+      !isNullableTimestamp(value.received_at) || typeof value.is_stale !== 'boolean' ||
+      !isNullableString(value.reason)) {
+    throw new Error('Invalid quote');
+  }
+  if ((value.price !== null && (value.price as number) <= 0) ||
+      (value.bid !== null && (value.bid as number) <= 0) ||
+      (value.ask !== null && (value.ask as number) <= 0) ||
+      (value.bid !== null && value.ask !== null && (value.ask as number) < (value.bid as number))) {
+    throw new Error('Invalid quote price');
+  }
+  // Stale and unavailable items must never validate as live.
+  if (value.status === 'live' && (value.is_stale || value.price === null)) throw new Error('Invalid live quote');
+  if (value.status === 'stale' && (!value.is_stale || value.price === null)) throw new Error('Invalid stale quote');
+  if (value.status === 'unavailable' && !value.is_stale) throw new Error('Invalid unavailable quote');
+  return value as unknown as Quote;
+}
+
+function validateQuotes(value: unknown): QuoteResponse {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !Array.isArray(value.items)) {
+    throw new Error('Invalid quotes response');
+  }
+  return { checked_at: value.checked_at, items: value.items.map(validateQuote) };
+}
+
+function validateTimeframes(value: unknown): MarketTimeframes {
+  if (!isObject(value) || !isString(value.default) || !Array.isArray(value.timeframes) ||
+      !isObject(value.markets) || !Array.isArray(value.markets.crypto) || !Array.isArray(value.markets.forex) ||
+      !isObject(value.limits) || !Number.isInteger(value.limits.default) ||
+      !Number.isInteger(value.limits.max) || !isString(value.note)) {
+    throw new Error('Invalid timeframe catalogue');
+  }
+  const timeframes = value.timeframes.map((entry) => {
+    if (!isObject(entry) || !isString(entry.id) || !isString(entry.label) || !Number.isInteger(entry.seconds)) {
+      throw new Error('Invalid timeframe');
+    }
+    return entry as unknown as { id: string; label: string; seconds: number };
+  });
+  if (!timeframes.some((entry) => entry.id === value.default)) throw new Error('Default timeframe missing from catalogue');
+  return { ...value, timeframes } as unknown as MarketTimeframes;
+}
+
+function validateBudget(value: unknown): ProviderBudgetStatus {
+  if (!isObject(value) || typeof value.enabled !== 'boolean' ||
+      !(value.status === undefined || isString(value.status)) ||
+      !(value.daily_used === undefined || isNullableNumber(value.daily_used)) ||
+      !(value.daily_limit === undefined || isNullableNumber(value.daily_limit)) ||
+      !(value.daily_remaining === undefined || isNullableNumber(value.daily_remaining)) ||
+      !(value.minute_used === undefined || isNullableNumber(value.minute_used)) ||
+      !(value.minute_limit === undefined || isNullableNumber(value.minute_limit)) ||
+      !(value.exhausted === undefined || typeof value.exhausted === 'boolean')) {
+    throw new Error('Invalid provider budget');
+  }
+  return value as unknown as ProviderBudgetStatus;
+}
+
+function validateRequestMetrics(value: unknown): ProviderRequestMetrics {
+  const counters = ['requests', 'cache_hits', 'coalesced', 'budget_denied', 'market_closed_skips', 'failures'] as const;
+  if (!isObject(value) || counters.some((field) => !Number.isInteger(value[field])) ||
+      !isNullableTimestamp(value.last_request_at) || !isNullableString(value.last_error_type)) {
+    throw new Error('Invalid provider request metrics');
+  }
+  return value as unknown as ProviderRequestMetrics;
+}
+
+function validateDataSources(value: unknown): MarketDataSources {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !Array.isArray(value.providers)) {
+    throw new Error('Invalid market data sources');
+  }
+  const providers = value.providers.map((entry): MarketDataSource => {
+    if (!isObject(entry) || !isString(entry.provider) || !['crypto', 'forex'].includes(String(entry.market)) ||
+        !isString(entry.availability) || typeof entry.requires_api_key !== 'boolean' ||
+        !Array.isArray(entry.timeframes) || !entry.timeframes.every(isString) ||
+        typeof entry.metered !== 'boolean' || !isString(entry.note) ||
+        !(entry.market_session === undefined || isObject(entry.market_session)) ||
+        !(entry.budget === undefined || isObject(entry.budget)) ||
+        !(entry.request_metrics === undefined || isObject(entry.request_metrics))) {
+      throw new Error('Invalid market data source');
+    }
+    return {
+      ...entry,
+      market_session: entry.market_session ? validateForexSession(entry.market_session) : undefined,
+      budget: entry.budget ? validateBudget(entry.budget) : undefined,
+      request_metrics: entry.request_metrics ? validateRequestMetrics(entry.request_metrics) : undefined,
+    } as unknown as MarketDataSource;
+  });
+  return { checked_at: value.checked_at as string, providers };
+}
+
+const PREDICTION_DIRECTIONS: PredictionDirection[] = ['UP', 'DOWN', 'SIDEWAYS'];
+
+function validatePrediction(value: unknown): MarketPrediction {
+  if (!isObject(value) || !isString(value.symbol) || !isString(value.market_type) ||
+      !isNullableString(value.prediction_id) || !isNullableString(value.asset_name) ||
+      !PREDICTION_DIRECTIONS.includes(value.direction as PredictionDirection) ||
+      !PREDICTION_DIRECTIONS.includes(value.prediction_15m as PredictionDirection) ||
+      !PREDICTION_DIRECTIONS.includes(value.prediction_1h as PredictionDirection) ||
+      !PREDICTION_DIRECTIONS.includes(value.trend_4h as PredictionDirection) ||
+      !isString(value.confidence_method) || !isString(value.bullish_scenario) ||
+      !isString(value.bearish_scenario) || !isTimestamp(value.generated_at) ||
+      !isTimestamp(value.expires_at) || !isStringRecord(value.data_sources) ||
+      !isStringRecord(value.data_as_of) || !Array.isArray(value.reasons) ||
+      !value.reasons.every(isString) || !isNullableNumber(value.rank) ||
+      !isNullableNumber(value.confidence) || !isNullableNumber(value.momentum_strength) ||
+      !isNullableNumber(value.reversal_risk) || !isNullableNumber(value.raw_confidence) ||
+      !isNullableNumber(value.price) || !isNullableNumber(value.change_24h_percent) ||
+      !isNullableNumber(value.support) || !isNullableNumber(value.resistance) ||
+      !isNullableTimestamp(value.candle_close) ||
+      (value.confidence !== null && ((value.confidence as number) < 0 || (value.confidence as number) > 1)) ||
+      (value.reversal_risk !== null && ((value.reversal_risk as number) < 0 || (value.reversal_risk as number) > 1)) ||
+      !(value.expected_range === null || isObject(value.expected_range)) ||
+      !(value.cross_check === null || isObject(value.cross_check))) {
+    throw new Error('Invalid market prediction');
+  }
+  const range = value.expected_range;
+  if (range && (!isNullableNumber(range.low) || !isNullableNumber(range.high) || !isString(range.basis))) {
+    throw new Error('Invalid prediction range');
+  }
+  const crossCheck = value.cross_check;
+  if (crossCheck && (!isString(crossCheck.provider) || !isNullableNumber(crossCheck.price) ||
+      !isNullableNumber(crossCheck.discrepancy_percent) || typeof crossCheck.consistent !== 'boolean')) {
+    throw new Error('Invalid prediction cross-check');
+  }
+  return value as unknown as MarketPrediction;
+}
+
+function validatePredictionOverview(value: unknown): PredictionOverview {
+  if (!isObject(value) || !Array.isArray(value.items) || !Number.isInteger(value.count) ||
+      !Array.isArray(value.benchmarks) || !value.benchmarks.every(isString) ||
+      !isNullableTimestamp(value.last_updated) || !isString(value.note) || !isObject(value.calibration) ||
+      !isNullableString(value.calibration.generated_at) || !Array.isArray(value.calibration.symbols) ||
+      typeof value.calibration.available !== 'boolean') {
+    throw new Error('Invalid prediction overview');
+  }
+  return { ...value, items: value.items.map(validatePrediction) } as unknown as PredictionOverview;
+}
+
+function validatePredictionHistory(value: unknown): PredictionHistory {
+  if (!isObject(value) || !isString(value.symbol) || !Array.isArray(value.items) ||
+      !Number.isInteger(value.limit) || !Number.isInteger(value.count) || !isTimestamp(value.checked_at)) {
+    throw new Error('Invalid prediction history');
+  }
+  return { ...value, items: value.items.map(validatePrediction) } as unknown as PredictionHistory;
+}
+
+const HORIZON_KEYS: HorizonKey[] = ['1h', '4h', '24h'];
+const HORIZON_DIRECTIONS: HorizonDirection[] = ['BULLISH', 'BEARISH', 'SIDEWAYS', 'UNCERTAIN'];
+const HORIZON_STATUSES = ['pending', 'evaluated', 'unavailable'];
+
+function validateHorizonPrediction(value: unknown): HorizonPrediction {
+  if (!isObject(value) || !isString(value.symbol) || !isString(value.market_type) ||
+      !HORIZON_KEYS.includes(value.horizon as HorizonKey) ||
+      !HORIZON_DIRECTIONS.includes(value.direction as HorizonDirection) ||
+      !isString(value.score_method) || !isString(value.probability_method) ||
+      !isString(value.regime) || !isString(value.model_version) ||
+      !isString(value.strategy_version) || !isTimestamp(value.decision_time) ||
+      !isTimestamp(value.generated_at) || !isTimestamp(value.matures_at) ||
+      !isNumber(value.structural_score) || value.structural_score < 0 || value.structural_score > 1 ||
+      !(value.calibrated_probability === null || isNumber(value.calibrated_probability)) ||
+      !(value.win_probability === null || isNumber(value.win_probability)) ||
+      !isObject(value.features) || !isStringRecord(value.data_as_of) ||
+      !Array.isArray(value.reasons) || !value.reasons.every(isString) ||
+      !HORIZON_STATUSES.includes(value.status as string) ||
+      !isNullableString(value.prediction_id) || !isNullableTimestamp(value.evaluated_at) ||
+      !(value.outcome_direction === null || HORIZON_DIRECTIONS.includes(value.outcome_direction as HorizonDirection)) ||
+      !isNullableNumber(value.outcome_return_pct) || !isNullableNumber(value.outcome_price) ||
+      !(value.correct === null || typeof value.correct === 'boolean')) {
+    throw new Error('Invalid horizon prediction');
+  }
+  return value as unknown as HorizonPrediction;
+}
+
+function validateHorizonOverview(value: unknown): HorizonOverview {
+  if (!isObject(value) || !Array.isArray(value.items) || !Number.isInteger(value.count) ||
+      !Array.isArray(value.symbols) || !value.symbols.every(isString) ||
+      !Array.isArray(value.benchmarks) || !value.benchmarks.every(isString) ||
+      !Array.isArray(value.horizons) || !value.horizons.every((item) => HORIZON_KEYS.includes(item as HorizonKey)) ||
+      !isString(value.model_version) || !isString(value.strategy_version) ||
+      !isObject(value.probability) || typeof value.probability.available !== 'boolean' ||
+      !isString(value.probability.note) || !isString(value.note)) {
+    throw new Error('Invalid horizon overview');
+  }
+  return { ...value, items: value.items.map(validateHorizonPrediction) } as unknown as HorizonOverview;
+}
+
+function validatePredictionPerformance(value: unknown): PredictionPerformance {
+  if (!isObject(value) || !isObject(value.overall) || !isTimestamp(value.checked_at) ||
+      !isObject(value.filters) || !isString(value.note) || !isString(value.model_version) ||
+      !isString(value.strategy_version) || !Number.isInteger(value.overall.evaluated) ||
+      !Number.isInteger(value.overall.total_predictions) ||
+      !(value.overall.directional_accuracy === null || isNumber(value.overall.directional_accuracy)) ||
+      !isObject(value.overall.confusion_matrix) || !isObject(value.overall.per_class) ||
+      !isObject(value.overall.calibration)) {
+    throw new Error('Invalid prediction performance');
+  }
+  return value as unknown as PredictionPerformance;
+}
+
+export interface CandleQuery {
+  timeframe?: string;
+  limit?: number;
+  market?: 'crypto' | 'forex' | 'auto';
+  start?: string;
+  end?: string;
+  indicators?: boolean;
+  signals?: boolean;
 }
 
 export interface SignalQuery {
@@ -325,7 +736,8 @@ export interface SignalQuery {
 
 export interface RequestOptions { signal?: AbortSignal; }
 
-// All methods are GET-only; mutation endpoints are deliberately absent.
+// Read APIs are GET-only. Only authentication, user administration, and the
+// explicitly analysed mutation endpoints use POST/PATCH, always with CSRF.
 export const api = {
   authSession: () => getJson<AuthSession>('/auth/session', validateAuthSession),
   authLogin: (username: string, password: string) => postJson('/auth/login', { username, password }, validateAuthLogin),
@@ -333,6 +745,18 @@ export const api = {
     if (!isObject(value) || value.ok !== true) throw new Error('Invalid logout response');
     return true;
   }, csrfToken),
+  authUsers: (options: RequestOptions = {}) => getJson<AuthUser[]>('/auth/users', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid user list');
+    return value.items.map(validateAuthUser);
+  }, undefined, options.signal),
+  authAudit: (limit = 100, options: RequestOptions = {}) => getJson<AuditEntry[]>('/auth/audit', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid audit log');
+    return value.items.map(validateAuditEntry);
+  }, { limit }, options.signal),
+  authCreateUser: (body: { username: string; password: string; role: 'admin' | 'viewer' }, csrfToken: string) =>
+    postJson('/auth/users', body, validateAuthUser, csrfToken),
+  authUpdateUser: (userId: string, body: { role?: 'admin' | 'viewer'; active?: boolean }, csrfToken: string) =>
+    patchJson(`/auth/users/${encodeURIComponent(userId)}`, body, validateAuthUser, csrfToken),
   instruments: () => getJson('/instruments', (value) => {
     if (!Array.isArray(value)) throw new Error('Invalid instrument list');
     return value.map(validateInstrument);
@@ -356,12 +780,63 @@ export const api = {
     (value) => validatePage(value, validateSignal), { limit }),
   signals: (query: SignalQuery = {}, options: RequestOptions = {}) =>
     getJson<Page<SignalRecord>>('/signals', (value) => validatePage(value, validateSignal), { ...query }, options.signal),
+  signalDiagnostics: (options: RequestOptions = {}) =>
+    getJson<SignalScanDiagnostics>('/signals/diagnostics', validateScanDiagnostics, undefined, options.signal),
+  scanner: (market?: ScannerAssetClass | 'all', options: RequestOptions = {}) =>
+    getJson<ScannerResponse>('/scanner', validateScanner,
+      { market: market && market !== 'all' ? market : undefined }, options.signal),
   signalDetail: (signalId: string, options: RequestOptions = {}) =>
     getJson<SignalDetail>(`/signals/${encodeURIComponent(signalId)}`, validateSignalDetail, undefined, options.signal),
+  marketQuotes: (symbols: string[], market: 'crypto' | 'forex' | 'auto' = 'auto', options: RequestOptions = {}) =>
+    getJson<QuoteResponse>('/market/quotes', validateQuotes,
+      { symbols: symbols.join(','), market }, options.signal),
   marketSnapshots: (instrumentIds: string[], options: RequestOptions = {}) =>
     getJson<MarketSnapshot[]>('/market/snapshots', validateMarketSnapshots,
       { instrument_ids: instrumentIds.join(',') }, options.signal),
   marketStatus: () => getJson('/market/status', validateMarketStatus),
+  marketMovers: (limit = 5, options: RequestOptions = {}) =>
+    getJson<MarketMovers>('/market/movers', validateMarketMovers, { limit }, options.signal),
+  marketTimeframes: (options: RequestOptions = {}) =>
+    getJson<MarketTimeframes>('/market/timeframes', validateTimeframes, undefined, options.signal),
+  marketDataSources: (options: RequestOptions = {}) =>
+    getJson<MarketDataSources>('/market/data-sources', validateDataSources, undefined, options.signal),
+  marketCandles: (symbol: string, query: CandleQuery = {}, options: RequestOptions = {}) =>
+    getJson<CandleResponse>(`/market/candles/${encodeURIComponent(symbol.trim().replaceAll('/', '-'))}`,
+      validateCandles, {
+        timeframe: query.timeframe,
+        limit: query.limit,
+        market: query.market,
+        start: query.start,
+        end: query.end,
+        indicators: query.indicators === undefined ? undefined : String(query.indicators),
+        signals: query.signals === undefined ? undefined : String(query.signals),
+      }, options.signal, 15_000),
+  predictions: (options: RequestOptions = {}) =>
+    getJson<PredictionOverview>('/predictions', validatePredictionOverview, undefined, options.signal),
+  predictionHistory: (symbol: string, limit = 50, options: RequestOptions = {}) =>
+    getJson<PredictionHistory>(`/predictions/${encodeURIComponent(symbol.trim().replaceAll('/', '-').replaceAll(' ', ''))}/history`,
+      validatePredictionHistory, { limit }, options.signal),
+  horizonPredictions: (options: RequestOptions = {}) =>
+    getJson<HorizonOverview>('/predictions/horizons', validateHorizonOverview, undefined, options.signal),
+  predictionHorizonHistory: (params: { symbol?: string; horizon?: string; direction?: string; status?: string; limit?: number } = {}, options: RequestOptions = {}) =>
+    getJson<HorizonHistory>('/predictions/history', (value) => {
+      if (!isObject(value) || !Array.isArray(value.items) || !Number.isInteger(value.count) ||
+          !isObject(value.filters) || !isTimestamp(value.checked_at)) {
+        throw new Error('Invalid prediction horizon history');
+      }
+      return { ...value, items: value.items.map(validateHorizonPrediction) } as unknown as HorizonHistory;
+    }, params, options.signal),
+  horizonHistory: (symbol: string, params: { horizon?: string; limit?: number } = {}, options: RequestOptions = {}) =>
+    getJson(`/predictions/horizons/${encodeURIComponent(symbol.trim().replaceAll('/', '-').replaceAll(' ', ''))}/history`,
+      (value) => {
+        if (!isObject(value) || !isString(value.symbol) || !Array.isArray(value.items)) {
+          throw new Error('Invalid horizon history');
+        }
+        return { ...value, items: value.items.map(validateHorizonPrediction) };
+      }, params, options.signal),
+  predictionPerformance: (params: { symbol?: string; horizon?: string; limit?: number } = {}, options: RequestOptions = {}) =>
+    getJson<PredictionPerformance>('/predictions/performance', validatePredictionPerformance,
+      params, options.signal),
   operationalHealth: () => getJson<OperationalHealth>('/health', validateOperationalHealth),
   newsStatus: () => getJson('/news/status', validateNewsStatus),
   newsEvents: (params: { instrument_id?: string; category?: string; risk_level?: string; freshness?: 'fresh' | 'stale'; limit?: number; offset?: number } = {}, options: RequestOptions = {}) =>
@@ -376,6 +851,14 @@ export const api = {
   whaleWallets: () => getJson('/whales/wallets', (value) => {
     if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid tracked wallets');
     return value.items.map(validateWhaleWallet);
+  }),
+  whaleStorage: () => getJson('/whales/storage', (value) => {
+    if (!isObject(value) || !isObject(value.status) || !isObject(value.cleanup_plan) || !isObject(value.retention)) throw new Error('Invalid whale storage');
+    return value as unknown as WhaleStorage;
+  }),
+  whaleSummaries: () => getJson('/whales/summaries', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid whale summaries');
+    return value.items.map((item) => item as unknown as WhaleTradeSummary);
   }),
   addWhaleWallet: (body: { exchange: WhaleExchange; address: string; label?: string }, csrfToken: string) =>
     postJson('/whales/wallets', body, validateWhaleWallet, csrfToken),

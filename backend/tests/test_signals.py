@@ -30,6 +30,19 @@ def test_persistence_survives_repository_restart_and_history_is_immutable(tmp_pa
     with pytest.raises(sqlite3.IntegrityError,match="immutable"):
         with repo._db() as db: db.execute("DELETE FROM signals WHERE signal_id=?",(signal.signal_id,))
 
+def test_incomplete_or_invalid_risk_plans_are_rejected():
+    from pydantic import ValidationError
+    base = request().model_dump()
+    for update in ({"stop_loss": None}, {"target1": None}, {"reward_risk": 0.0},
+                   {"stop_loss": 110, "target1": 105}, {"risk_per_unit": -1.0}):
+        with pytest.raises(ValidationError):
+            SignalCreate(**{**base, **update})
+    # WAIT evaluations can never carry a partial trade plan.
+    wait = request(Decision.WAIT).model_dump()
+    with pytest.raises(ValidationError):
+        SignalCreate(**{**wait, "entry_low": 100})
+
+
 def test_wait_signal_persists_without_trade_plan_and_filters_paginate(tmp_path):
     repo=SignalRepository(tmp_path/"db.sqlite")
     repo.create_signal(request(Decision.WAIT),now=BASE)

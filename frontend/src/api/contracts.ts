@@ -32,19 +32,35 @@ export interface SignalRecord {
   target2_reward_risk: number | null;
 }
 
-// Mirrors app.signals.models.LifecycleEvent.
+// Mirrors app.signals.models.LifecycleEvent. `occurred_at` is the market time;
+// `detected_at` is when the backend observed it (null for pre-migration rows).
 export interface LifecycleEvent {
   event_id: string;
   signal_id: string;
   event_type: string;
   occurred_at: string;
+  detected_at: string | null;
   candle_key: string | null;
   details: Record<string, unknown>;
+}
+
+// Mirrors the live-quote check stored before an actionable signal is published.
+export interface SignalPublication {
+  provider: string;
+  quote_price: number | null;
+  quote_timestamp: string | null;
+  quote_received_at: string | null;
+  quote_age_seconds: number | null;
+  entry_status: 'within_zone' | 'above_zone' | 'below_zone' | 'quote_unavailable' | 'quote_stale' | 'entry_invalidated';
+  actionable: boolean;
+  reason: string | null;
+  checked_at: string;
 }
 
 export interface SignalDetail {
   signal: SignalRecord;
   events: LifecycleEvent[];
+  publication: SignalPublication | null;
 }
 
 export interface Page<T> {
@@ -137,12 +153,112 @@ export interface NewsStatus {
   stale_after_seconds: number;
 }
 
+// Mirrors app.data.crypto_universe.UniverseSnapshot.movers().
+export interface MarketMover {
+  symbol: string;
+  wire_symbol: string;
+  name: string;
+  rank: number | null;
+  price: number | null;
+  change_24h_percent: number | null;
+  market_cap: number | null;
+  asset_class: 'crypto' | 'metals';
+  image_url: string | null;
+}
+
+export interface MarketMovers {
+  as_of: string | null;
+  universe_size: number;
+  supported_count: number;
+  stale: boolean;
+  error: string | null;
+  note: string;
+  gainers: MarketMover[];
+  losers: MarketMover[];
+}
+
+export interface SignalScanStatus {
+  started_at: string;
+  completed_at: string;
+  universe_size: number;
+  crypto_targets: number;
+  forex_targets: number;
+  universe_supported: number;
+  universe_stale: boolean;
+  discovery_error: string | null;
+  attempted: number;
+  successfully_scanned: number;
+  generated: number;
+  skipped: number;
+  failed: number;
+  market_closed: number;
+  budget_denied: number;
+  quote_unavailable?: number;
+  entry_invalidated?: number;
+  cooldown: number;
+  failed_symbols: string[];
+  skipped_symbols: string[];
+  rejected?: number;
+  assets_scanned?: number;
+  actionable?: number;
+  rejected_candidates?: number;
+  unavailable_assets?: number;
+  condition_stats?: Record<string, ScanConditionStat>;
+}
+
+export interface ScanConditionStat {
+  label: string;
+  passed: number;
+  failed: number;
+  not_evaluated: number;
+}
+
+// Mirrors GET /signals/diagnostics. WAIT evaluations stay aggregate-only.
+export interface SignalScanDiagnostics {
+  scan: SignalScanStatus | null;
+  stored_wait_evaluations: number;
+}
+
+export type ScannerAssetClass = 'crypto' | 'forex' | 'metals';
+
+// One instrument from the most recent scan cycle. A row is an evaluation,
+// never a published signal.
+export interface ScannerItem {
+  symbol: string;
+  market_type: string;
+  asset_class: string;
+  status: string;
+  direction: string | null;
+  failed_condition: string | null;
+  reason: string | null;
+}
+
+export interface ScannerCoverageBucket {
+  instruments: number;
+  actionable: number;
+  rejected: number;
+  not_published: number;
+  unavailable: number;
+}
+
+// Mirrors GET /scanner.
+export interface ScannerResponse {
+  checked_at: string;
+  scan: SignalScanStatus | null;
+  scan_completed_at: string | null;
+  scheduler_configured: boolean;
+  coverage: Record<string, ScannerCoverageBucket>;
+  items: ScannerItem[];
+  truncated: boolean;
+  note: string;
+}
+
 export interface OperationalHealth {
   checked_at: string;
   backend: { status: string };
   databases: Record<string, string>;
   jobs: {
-    signals: { enabled: boolean; running: boolean; availability: string; last_attempt_at: string | null; last_success_at: string | null; last_completed_at: string | null; last_signal_generation_at: string | null; last_error_type: string | null; cycle_count: number; failed_instrument_count: number; notification_failure_count: number; last_cycle: Record<string, string | number> | null };
+    signals: { enabled: boolean; running: boolean; availability: string; last_attempt_at: string | null; last_success_at: string | null; last_completed_at: string | null; last_signal_generation_at: string | null; last_error_type: string | null; cycle_count: number; failed_instrument_count: number; notification_failure_count: number; last_cycle: Record<string, string | number> | null; last_scan?: SignalScanStatus | null; last_universe?: Record<string, unknown> | null };
     news: { enabled: boolean; running: boolean; scheduler_status: string; availability: string; last_success_at: string | null; result_age_seconds: number | null; is_stale: boolean; last_error_type: string | null };
     whales: { enabled: boolean; running: boolean; availability: string; last_error_type: string | null; exchanges: WhaleHealth[]; hyperliquid_stream_status?: string; hyperliquid_stream_last_connected_at?: string | null };
     market_snapshots: { mode: string; status: string; last_success_at: string | null; last_attempt_at: string | null; result_age_seconds: number | null; cached_symbol_count: number; symbols_with_last_error: number };
@@ -164,6 +280,16 @@ export interface AuthSession {
   expires_at?: string | null;
 }
 
+export interface AuditEntry {
+  audit_id: string;
+  occurred_at: string;
+  event: string;
+  actor: string | null;
+  target: string | null;
+  address: string | null;
+  detail: string | null;
+}
+
 export type WhaleExchange = 'hyperliquid' | 'lighter';
 export type WhaleEventKind = 'trade' | 'position_increase' | 'position_reduction' | 'liquidation';
 export interface WhaleEvent {
@@ -176,7 +302,8 @@ export interface WhaleEvent {
 }
 export interface WhalePosition {
   exchange: WhaleExchange; wallet: string; instrument: string; direction: 'long' | 'short'; size: number;
-  entry_price: number | null; mark_price: number | null; notional_usd: number | null; observed_at: string;
+  entry_price: number | null; mark_price: number | null; notional_usd: number | null;
+  leverage: number | null; estimated_margin_usd: number | null; observed_at: string;
   source: string; verified: true;
 }
 export interface WhaleWallet {
@@ -188,4 +315,371 @@ export interface WhaleHealth {
   last_success_at: string | null; last_event_at: string | null; event_count: number; tracked_wallet_count: number;
   public_trade_stream_status?: string; public_trade_stream_last_connected_at?: string | null; public_trade_stream_error_type?: string | null;
   last_error_type: string | null; coverage_note: string; is_stale: boolean; stale_after_seconds: number;
+}
+
+export interface WhaleTradeSummary {
+  exchange: string; instrument: string; bucket_start: string; trade_count: number;
+  notional_usd: number; max_notional_usd: number; updated_at: string;
+}
+
+export interface WhaleStorageStatus {
+  database_bytes: number; wal_bytes: number; shared_memory_bytes: number; total_bytes: number;
+  archive_bytes: number; archive_files: number; event_count: number; oldest_event_at: string | null;
+  newest_event_at: string | null; summary_buckets: number; oldest_summary_at: string | null;
+  retention_days: number; max_database_mb: number; over_cap: boolean; bytes_per_event: number | null;
+}
+
+export interface WhaleStorage {
+  status: WhaleStorageStatus;
+  cleanup_plan: { retention_days: number; cutoff: string; events_eligible: number; summaries_eligible: number;
+    newest_event_at: string | null; archive_dir: string; delete_performed: boolean };
+  retention: { days: number; auto_prune: boolean; min_trade_usd: number; archive_dir: string; note: string };
+}
+
+// Mirrors the Stage 7F-P2 unified quote engine (app/models/quote.py).
+export type QuoteStatus = 'live' | 'stale' | 'unavailable';
+
+export interface Quote {
+  symbol: string;
+  market: CandleMarket;
+  price: number | null;
+  bid: number | null;
+  ask: number | null;
+  change_pct: number | null;
+  source: string;
+  timestamp: string | null;
+  received_at: string | null;
+  is_stale: boolean;
+  status: QuoteStatus;
+  reason: string | null;
+}
+
+export interface QuoteResponse {
+  checked_at: string;
+  items: Quote[];
+}
+
+// Mirrors the Stage 7F-P1 candle service response (app/data/candles.py).
+export type CandleMarket = 'crypto' | 'forex';
+
+export interface MarketCandle {
+  time: number;
+  open_time: string;
+  close_time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number | null;
+  is_closed: boolean;
+}
+
+export interface CandleMacdSeries {
+  line: (number | null)[];
+  signal: (number | null)[];
+  histogram: (number | null)[];
+}
+
+export interface CandleIndicators {
+  ema20: (number | null)[];
+  ema50: (number | null)[];
+  ema200: (number | null)[];
+  rsi14: (number | null)[];
+  macd: CandleMacdSeries;
+  candle_count: number;
+  note: string;
+}
+
+export interface ChartSignalMarker {
+  signal_id: string;
+  direction: 'LONG' | 'SHORT';
+  status: SignalStatus;
+  time: number;
+  generated_at: string;
+  entry_low: number | null;
+  entry_high: number | null;
+  stop_loss: number | null;
+  target1: number | null;
+  target2: number | null;
+  reason: string | null;
+}
+
+export interface ForexMarketSession {
+  open: boolean;
+  session: string;
+  next_open_at: string | null;
+  timezone: string;
+  note: string;
+}
+
+export interface CandleResponse {
+  instrument_id: string;
+  symbol: string;
+  market_type: CandleMarket;
+  provider: string;
+  timeframe: string;
+  timeframe_seconds: number;
+  requested: { start: string | null; end: string | null; limit: number };
+  start: string | null;
+  end: string | null;
+  returned: number;
+  limit: number;
+  has_more: boolean;
+  next_end: string | null;
+  candles: MarketCandle[];
+  missing_intervals: string[];
+  missing_count: number;
+  complete: boolean;
+  gap_detection: string;
+  cached: boolean;
+  fetched_at: string;
+  data_age_seconds: number | null;
+  signals: ChartSignalMarker[];
+  indicators: CandleIndicators | null;
+  market_session?: ForexMarketSession;
+}
+
+export interface MarketTimeframe {
+  id: string;
+  label: string;
+  seconds: number;
+}
+
+export interface MarketTimeframes {
+  default: string;
+  timeframes: MarketTimeframe[];
+  markets: { crypto: string[]; forex: string[] };
+  limits: { default: number; max: number; max_range_candles: number };
+  note: string;
+}
+
+export interface ProviderBudgetStatus {
+  enabled: boolean;
+  status?: string;
+  daily_used?: number;
+  daily_limit?: number;
+  daily_remaining?: number;
+  minute_used?: number;
+  minute_limit?: number;
+  exhausted?: boolean;
+}
+
+export interface ProviderRequestMetrics {
+  requests: number;
+  cache_hits: number;
+  coalesced: number;
+  budget_denied: number;
+  market_closed_skips: number;
+  failures: number;
+  last_request_at: string | null;
+  last_error_type: string | null;
+}
+
+export interface MarketDataSource {
+  provider: string;
+  market: CandleMarket;
+  availability: string;
+  requires_api_key: boolean;
+  timeframes: string[];
+  metered: boolean;
+  market_session?: ForexMarketSession;
+  budget?: ProviderBudgetStatus;
+  request_metrics?: ProviderRequestMetrics;
+  note: string;
+}
+
+export interface MarketDataSources {
+  checked_at: string;
+  providers: MarketDataSource[];
+}
+
+export type PredictionDirection = 'UP' | 'DOWN' | 'SIDEWAYS';
+
+export interface PredictionRange {
+  low: number;
+  high: number;
+  basis: string;
+}
+
+export interface PredictionCrossCheck {
+  provider: string;
+  price: number;
+  discrepancy_percent: number;
+  consistent: boolean;
+}
+
+export interface MarketPrediction {
+  prediction_id: string | null;
+  symbol: string;
+  market_type: string;
+  asset_name: string | null;
+  rank: number | null;
+  direction: PredictionDirection;
+  confidence: number;
+  confidence_method: string;
+  raw_confidence: number | null;
+  prediction_15m: PredictionDirection;
+  prediction_1h: PredictionDirection;
+  trend_4h: PredictionDirection;
+  momentum_strength: number;
+  reversal_risk: number;
+  expected_range: PredictionRange | null;
+  support: number | null;
+  resistance: number | null;
+  bullish_scenario: string;
+  bearish_scenario: string;
+  generated_at: string;
+  expires_at: string;
+  candle_close: string | null;
+  data_sources: Record<string, string>;
+  data_as_of: Record<string, string>;
+  price: number | null;
+  change_24h_percent: number | null;
+  cross_check: PredictionCrossCheck | null;
+  reasons: string[];
+}
+
+export interface PredictionOverview {
+  items: MarketPrediction[];
+  count: number;
+  benchmarks: string[];
+  last_updated: string | null;
+  calibration: { generated_at: string | null; symbols: string[]; available: boolean };
+  note: string;
+}
+
+export interface PredictionHistory {
+  symbol: string;
+  items: MarketPrediction[];
+  limit: number;
+  count: number;
+  checked_at: string;
+}
+
+export type HorizonKey = '1h' | '4h' | '24h';
+export type HorizonDirection = 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'UNCERTAIN';
+export type HorizonStatus = 'pending' | 'evaluated' | 'unavailable';
+
+export interface HorizonPrediction {
+  prediction_id: string | null;
+  symbol: string;
+  market_type: string;
+  horizon: HorizonKey;
+  decision_time: string;
+  generated_at: string;
+  matures_at: string;
+  direction: HorizonDirection;
+  structural_score: number;
+  score_method: string;
+  calibrated_probability: number | null;
+  win_probability: number | null;
+  probability_method: string;
+  regime: string;
+  expected_move_percent?: number | null;
+  expected_range_note?: string | null;
+  supporting_factors?: string[];
+  conflicting_factors?: string[];
+  features: Record<string, number | string | null>;
+  model_version: string;
+  strategy_version: string;
+  price_at_prediction: number;
+  data_as_of: Record<string, string>;
+  reasons: string[];
+  status: HorizonStatus;
+  evaluated_at: string | null;
+  outcome_direction: HorizonDirection | null;
+  outcome_return_pct: number | null;
+  outcome_price: number | null;
+  correct: boolean | null;
+}
+
+export interface HorizonHistory {
+  items: HorizonPrediction[];
+  count: number;
+  limit: number;
+  filters: { symbol: string | null; horizon: string | null; direction: string | null; status: string | null };
+  checked_at: string;
+}
+
+export interface HorizonOverview {
+  items: HorizonPrediction[];
+  count: number;
+  symbols: string[];
+  benchmarks: string[];
+  horizons: HorizonKey[];
+  model_version: string;
+  strategy_version: string;
+  probability: { available: boolean; note: string };
+  note: string;
+}
+
+export interface ClassMetrics {
+  predicted: number;
+  realized: number;
+  hits: number;
+  precision: number | null;
+  recall: number | null;
+  precision_meaningful?: boolean;
+  recall_meaningful?: boolean;
+  minimum_samples?: number;
+  note?: string;
+}
+
+export interface HorizonMetrics {
+  total_predictions: number;
+  pending: number;
+  unavailable: number;
+  evaluated: number;
+  coverage: number | null;
+  directional_predictions: number;
+  uncertain_predictions: number;
+  uncertain_frequency: number | null;
+  directional_accuracy: number | null;
+  accuracy_including_uncertain: number | null;
+  correct?: number;
+  incorrect?: number;
+  confusion_matrix: Record<string, Record<string, number>>;
+  per_class: Record<string, ClassMetrics>;
+  calibration: { available: boolean; reason?: string; samples?: number; brier_score?: number };
+  minimum_class_samples: number;
+  note: string;
+  by_horizon?: Record<string, HorizonMetrics>;
+  by_symbol?: Record<string, HorizonMetrics>;
+  by_regime?: Record<string, HorizonMetrics>;
+  by_conviction?: ConvictionMetrics[];
+  high_confidence?: HighConfidenceMetrics;
+}
+
+export interface ConvictionMetrics {
+  label: string;
+  low: number;
+  high: number;
+  evaluated: number;
+  directional_predictions: number;
+  correct: number;
+  incorrect: number;
+  directional_accuracy: number | null;
+  uncertain_frequency: number | null;
+}
+
+export interface HighConfidenceMetrics {
+  threshold: number;
+  evaluated: number;
+  directional_predictions: number;
+  correct: number;
+  incorrect: number;
+  directional_accuracy: number | null;
+  uncertain_frequency: number | null;
+  samples_meaningful: boolean;
+  minimum_samples: number;
+  note: string;
+}
+
+export interface PredictionPerformance {
+  overall: HorizonMetrics;
+  checked_at: string;
+  filters: { symbol: string | null; horizon: string | null };
+  model_version: string;
+  strategy_version: string;
+  note: string;
 }

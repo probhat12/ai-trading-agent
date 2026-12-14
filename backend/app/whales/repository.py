@@ -1,6 +1,8 @@
 """Isolated SQLite storage for normalized whale events and verified positions."""
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import sqlite3
@@ -10,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import (ExchangeHealth, TrackedWallet, WhaleAvailability, WhaleEvent,
-                     WhaleExchange, WhalePosition)
+                     WhaleEventKind, WhaleExchange, WhalePosition)
 
 
 def _stamp(value: datetime | None) -> str | None:
@@ -24,10 +26,15 @@ def _datetime(value: str | None) -> datetime | None:
 class WhaleRepository:
     RETENTION_DAYS = 180
 
-    def __init__(self, database_path: str | Path):
+    def __init__(self, database_path: str | Path, *, retention_days: int | None = None,
+                 archive_dir: str | Path | None = None):
         self.path = str(database_path)
         if self.path == ":memory:":
             raise ValueError("Whale intelligence uses a separate persistent database.")
+        self.retention_days = int(retention_days or self.RETENTION_DAYS)
+        if self.retention_days < 1:
+            raise ValueError("whale retention must be at least one day")
+        self.archive_dir = str(archive_dir) if archive_dir else str(Path(self.path).parent / "whale-archive")
         Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._initialize()
 
@@ -88,7 +95,22 @@ class WhaleRepository:
                 CREATE TABLE IF NOT EXISTS whale_scheduler_lease(
                     lease_name TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
                     lease_token INTEGER NOT NULL, expires_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS whale_trade_summaries(
+                    exchange TEXT NOT NULL, instrument TEXT NOT NULL, bucket_start TEXT NOT NULL,
+                    trade_count INTEGER NOT NULL, notional_usd REAL NOT NULL,
+                    max_notional_usd REAL NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY(exchange,instrument,bucket_start));
+                CREATE INDEX IF NOT EXISTS whale_trade_summaries_time_idx
+                    ON whale_trade_summaries(bucket_start DESC);
             """)
+            # Keep existing databases usable when the position schema gains
+            # leverage and margin fields. New installs create them above.
+            for column in ("leverage REAL", "estimated_margin_usd REAL"):
+                name = column.split()[0]
+                try:
+                    db.execute(f"ALTER TABLE whale_positions ADD COLUMN {column}")
+                except sqlite3.OperationalError:
+                    pass
 
     def add_wallet(self, exchange: WhaleExchange, address: str, label: str | None,
                    *, wallet_id: str, now: datetime) -> TrackedWallet:
@@ -129,9 +151,16 @@ class WhaleRepository:
                    complete_wallets: list[str] | None = None,
                    large_position_usd: float = 1_000_000,
                    succeeded_at: datetime | None, error_type: str | None = None,
-                   message: str | None = None) -> int:
+                   message: str | None = None,
+                   min_trade_usd: float = 0.0) -> int:
+        """Store significant events; fold smaller public trades into hourly summaries.
+
+        Only executed trades below ``min_trade_usd`` are demoted. Liquidation and
+        verified position-change events are never dropped by this threshold.
+        """
         now = _stamp(attempted_at)
         inserted = 0
+        summaries: dict[tuple[str, str, str], list[float]] = {}
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT INTO whale_exchange_health(exchange,availability,last_attempt_at,last_success_at,last_event_at,last_error_type,last_message) VALUES(?,?,?,?,?,?,?) ON CONFLICT(exchange) DO UPDATE SET availability=excluded.availability,last_attempt_at=excluded.last_attempt_at,last_success_at=COALESCE(excluded.last_success_at,whale_exchange_health.last_success_at),last_event_at=COALESCE(excluded.last_event_at,whale_exchange_health.last_event_at),last_error_type=excluded.last_error_type,last_message=excluded.last_message",
@@ -140,6 +169,19 @@ class WhaleRepository:
                         error_type, message[:300] if message else None))
             for event in events:
                 existed = db.execute("SELECT 1 FROM whale_events WHERE event_id=?", (event.event_id,)).fetchone() is not None
+                if (event.event_kind == WhaleEventKind.TRADE and min_trade_usd
+                        and (event.notional_usd or 0) < min_trade_usd):
+                    if existed:
+                        continue
+                    bucket = _stamp(event.occurred_at.astimezone(timezone.utc).replace(
+                        minute=0, second=0, microsecond=0))
+                    aggregate = summaries.setdefault((event.exchange.value, event.instrument, bucket),
+                                                    [0, 0.0, 0.0])
+                    amount = event.notional_usd or 0.0
+                    aggregate[0] += 1
+                    aggregate[1] += amount
+                    aggregate[2] = max(aggregate[2], amount)
+                    continue
                 cursor = db.execute("INSERT INTO whale_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET event_kind=CASE WHEN excluded.event_kind='liquidation' THEN excluded.event_kind ELSE whale_events.event_kind END,direction=CASE WHEN excluded.event_kind='liquidation' THEN excluded.direction ELSE whale_events.direction END,quality=CASE WHEN excluded.event_kind='liquidation' THEN excluded.quality ELSE whale_events.quality END,source=CASE WHEN excluded.event_kind='liquidation' THEN excluded.source ELSE whale_events.source END,details_json=CASE WHEN excluded.event_kind='liquidation' THEN excluded.details_json ELSE whale_events.details_json END,alert=MAX(whale_events.alert,excluded.alert),alert_reason=COALESCE(excluded.alert_reason,whale_events.alert_reason)",
                     (event.event_id,event.exchange.value,event.event_kind.value,event.wallet,event.instrument,
                      event.direction,event.executed_size,event.position_size,event.position_change,event.price,
@@ -147,6 +189,9 @@ class WhaleRepository:
                      event.source_reference,event.quality.value,int(event.alert),event.alert_reason,
                      event.repeat_count,json.dumps(event.details,separators=(",",":"),allow_nan=False)))
                 inserted += 0 if existed else 1
+            for (summary_exchange, instrument, bucket), (count, total, peak) in summaries.items():
+                db.execute("INSERT INTO whale_trade_summaries(exchange,instrument,bucket_start,trade_count,notional_usd,max_notional_usd,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(exchange,instrument,bucket_start) DO UPDATE SET trade_count=whale_trade_summaries.trade_count+excluded.trade_count,notional_usd=whale_trade_summaries.notional_usd+excluded.notional_usd,max_notional_usd=MAX(whale_trade_summaries.max_notional_usd,excluded.max_notional_usd),updated_at=excluded.updated_at",
+                           (summary_exchange, instrument, bucket, int(count), total, peak, now))
             for position in positions:
                 prior = db.execute("SELECT direction,size,notional_usd,observed_at FROM whale_positions WHERE exchange=? AND wallet=? AND instrument=?",
                     (position.exchange.value,position.wallet,position.instrument)).fetchone()
@@ -188,9 +233,10 @@ class WhaleRepository:
                              _stamp(event.observed_at),event.source,event.source_reference,event.quality.value,int(event.alert),
                              event.alert_reason,event.repeat_count,json.dumps(event.details,separators=(",",":"),allow_nan=False)))
                         inserted += cursor.rowcount
-                db.execute("INSERT INTO whale_positions VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exchange,wallet,instrument) DO UPDATE SET direction=excluded.direction,size=excluded.size,entry_price=excluded.entry_price,mark_price=excluded.mark_price,notional_usd=excluded.notional_usd,observed_at=excluded.observed_at,source=excluded.source",
+                db.execute("INSERT INTO whale_positions(exchange,wallet,instrument,direction,size,entry_price,mark_price,notional_usd,leverage,estimated_margin_usd,observed_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exchange,wallet,instrument) DO UPDATE SET direction=excluded.direction,size=excluded.size,entry_price=excluded.entry_price,mark_price=excluded.mark_price,notional_usd=excluded.notional_usd,leverage=excluded.leverage,estimated_margin_usd=excluded.estimated_margin_usd,observed_at=excluded.observed_at,source=excluded.source",
                     (position.exchange.value,position.wallet,position.instrument,position.direction,position.size,
-                     position.entry_price,position.mark_price,position.notional_usd,_stamp(position.observed_at),position.source))
+                     position.entry_price,position.mark_price,position.notional_usd,position.leverage,
+                     position.estimated_margin_usd,_stamp(position.observed_at),position.source))
             snapshot_wallets = set(complete_wallets or [])
             for wallet in snapshot_wallets:
                 current_instruments = {p.instrument for p in positions
@@ -223,10 +269,194 @@ class WhaleRepository:
             for wallet in seen_wallets:
                 db.execute("UPDATE whale_wallets SET last_seen_at=? WHERE exchange=? AND address=?",
                            (now,exchange.value,wallet))
-            cutoff = _stamp(attempted_at - timedelta(days=self.RETENTION_DAYS))
-            db.execute("DELETE FROM whale_events WHERE occurred_at<?", (cutoff,))
+            # Retention is enforced only by archive_and_prune(), which verifies a
+            # durable archive before removing rows. This write path never deletes.
             db.execute("COMMIT")
         return inserted
+
+    def backup_database(self, *, now: datetime, directory: str | Path | None = None) -> dict[str, Any]:
+        """Take a consistent snapshot copy and prove it is readable before returning.
+
+        Uses the SQLite online backup API so a live writer is not corrupted. The copy
+        is verified with ``PRAGMA integrity_check`` and a SHA-256 manifest is written
+        alongside it. A failed verification marks the backup unusable.
+        """
+        target_dir = Path(directory or self.archive_dir) / "backups"
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = target_dir / f"whales-{now.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.sqlite3"
+        try:
+            source = sqlite3.connect(self.path, timeout=30)
+            destination = sqlite3.connect(str(target))
+            try:
+                source.backup(destination)
+                integrity = destination.execute("PRAGMA integrity_check").fetchone()[0]
+                page_count = destination.execute("PRAGMA page_count").fetchone()[0]
+            finally:
+                destination.close()
+                source.close()
+            os.chmod(target, 0o600)
+            digest = hashlib.sha256()
+            with target.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            checksum = digest.hexdigest()
+            Path(str(target) + ".sha256").write_text(f"{checksum}  {target.name}\n", encoding="utf-8")
+            verified = integrity == "ok" and page_count > 0 and target.stat().st_size > 0
+            return {"path": str(target), "bytes": target.stat().st_size, "sha256": checksum,
+                    "integrity": integrity, "verified": verified}
+        except (OSError, sqlite3.Error) as exc:
+            return {"path": str(target), "bytes": 0, "sha256": None,
+                    "integrity": type(exc).__name__, "verified": False}
+
+    def cleanup_plan(self, *, now: datetime) -> dict[str, Any]:
+        """Report what retention would remove. Read-only: nothing is deleted here."""
+        cutoff = _stamp(now.astimezone(timezone.utc) - timedelta(days=self.retention_days))
+        with self._db() as db:
+            events = db.execute("SELECT COUNT(*) FROM whale_events WHERE occurred_at<?", (cutoff,)).fetchone()[0]
+            summaries = db.execute("SELECT COUNT(*) FROM whale_trade_summaries WHERE bucket_start<?", (cutoff,)).fetchone()[0]
+            newest = db.execute("SELECT MAX(occurred_at) FROM whale_events").fetchone()[0]
+        return {"retention_days": self.retention_days, "cutoff": cutoff,
+                "events_eligible": events, "summaries_eligible": summaries,
+                "newest_event_at": newest, "archive_dir": self.archive_dir,
+                "delete_performed": False}
+
+    def storage_status(self, *, max_database_mb: int = 0) -> dict[str, Any]:
+        """Report on-disk footprint and row counts without touching stored data."""
+        def size(path: str) -> int:
+            try:
+                return os.path.getsize(path)
+            except OSError:
+                return 0
+        database = size(self.path)
+        wal, shared = size(self.path + "-wal"), size(self.path + "-shm")
+        archive_bytes = archive_files = 0
+        archive_root = Path(self.archive_dir)
+        if archive_root.is_dir():
+            for item in archive_root.rglob("*"):
+                if item.is_file():
+                    archive_bytes += size(str(item))
+                    archive_files += 1
+        with self._db() as db:
+            events = db.execute("SELECT COUNT(*) FROM whale_events").fetchone()[0]
+            oldest = db.execute("SELECT MIN(occurred_at) FROM whale_events").fetchone()[0]
+            newest = db.execute("SELECT MAX(occurred_at) FROM whale_events").fetchone()[0]
+            summaries = db.execute("SELECT COUNT(*) FROM whale_trade_summaries").fetchone()[0]
+            summary_oldest = db.execute("SELECT MIN(bucket_start) FROM whale_trade_summaries").fetchone()[0]
+        total = database + wal + shared
+        cap_bytes = int(max_database_mb) * 1024 * 1024 if max_database_mb else 0
+        return {"database_bytes": database, "wal_bytes": wal, "shared_memory_bytes": shared,
+                "total_bytes": total, "archive_bytes": archive_bytes, "archive_files": archive_files,
+                "event_count": events, "oldest_event_at": oldest, "newest_event_at": newest,
+                "summary_buckets": summaries, "oldest_summary_at": summary_oldest,
+                "retention_days": self.retention_days, "max_database_mb": max_database_mb,
+                "over_cap": bool(cap_bytes and total > cap_bytes),
+                "bytes_per_event": int(database / events) if events else None}
+
+    def list_trade_summaries(self, *, exchange: str | None = None, instrument: str | None = None,
+                             since: datetime | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        values: list[Any] = []
+        if exchange:
+            clauses.append("exchange=?"); values.append(exchange)
+        if instrument:
+            clauses.append("instrument=?"); values.append(instrument)
+        if since:
+            clauses.append("bucket_start>=?"); values.append(_stamp(since))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._db() as db:
+            rows = db.execute("SELECT exchange,instrument,bucket_start,trade_count,notional_usd,max_notional_usd,updated_at FROM whale_trade_summaries"
+                              + where + " ORDER BY bucket_start DESC,instrument LIMIT ?", [*values, limit]).fetchall()
+        return [{"exchange": row["exchange"], "instrument": row["instrument"],
+                 "bucket_start": row["bucket_start"], "trade_count": row["trade_count"],
+                 "notional_usd": row["notional_usd"], "max_notional_usd": row["max_notional_usd"],
+                 "updated_at": row["updated_at"]} for row in rows]
+
+    def archive_and_prune(self, *, now: datetime, archive_dir: str | Path | None = None,
+                          require_backup: bool = True) -> dict[str, Any]:
+        """Archive rows past retention to verified gzip JSONL, then delete them.
+
+        A verified database snapshot is taken first. Nothing is deleted unless both
+        that backup and the read-back archive pass verification. Recent rows are never
+        touched. This method is only invoked by an operator command or after the
+        explicit ``WHALE_AUTO_PRUNE=true`` opt-in; ingestion never deletes.
+        """
+        cutoff = _stamp(now.astimezone(timezone.utc) - timedelta(days=self.retention_days))
+        directory = Path(archive_dir or self.archive_dir)
+        with self._db() as db:
+            total = db.execute("SELECT COUNT(*) FROM whale_events WHERE occurred_at<?", (cutoff,)).fetchone()[0]
+            summary_total = db.execute("SELECT COUNT(*) FROM whale_trade_summaries WHERE bucket_start<?", (cutoff,)).fetchone()[0]
+        if not total and not summary_total:
+            return {"archived": 0, "remaining": 0, "summaries_archived": 0,
+                    "archive_path": None, "verified": True, "backup": None}
+        backup = None
+        if require_backup:
+            backup = self.backup_database(now=now, directory=directory)
+            if not backup.get("verified"):
+                return {"archived": 0, "remaining": total, "summaries_archived": 0,
+                        "archive_path": None, "verified": False, "backup": backup,
+                        "reason": "backup_verification_failed"}
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stamp = now.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        path = directory / f"whale-events-{stamp}.jsonl.gz"
+        summary_path = directory / f"whale-summaries-{stamp}.jsonl.gz"
+        written = 0
+        last_occurred: str | None = None
+        last_id: str | None = None
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
+            while True:
+                with self._db() as db:
+                    if last_occurred is None:
+                        rows = db.execute("SELECT * FROM whale_events WHERE occurred_at<? "
+                                          "ORDER BY occurred_at,event_id LIMIT 5000", (cutoff,)).fetchall()
+                    else:
+                        rows = db.execute("SELECT * FROM whale_events WHERE occurred_at<? AND "
+                                          "(occurred_at,event_id)>(?,?) ORDER BY occurred_at,event_id LIMIT 5000",
+                                          (cutoff, last_occurred, last_id)).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    handle.write(json.dumps(dict(row), separators=(",", ":")) + "\n")
+                written += len(rows)
+                last_occurred, last_id = rows[-1]["occurred_at"], rows[-1]["event_id"]
+        summary_written = 0
+        if summary_total:
+            with self._db() as db:
+                summary_rows = db.execute("SELECT * FROM whale_trade_summaries WHERE bucket_start<? "
+                                          "ORDER BY bucket_start,exchange,instrument", (cutoff,)).fetchall()
+            with gzip.open(summary_path, "wt", encoding="utf-8") as handle:
+                for row in summary_rows:
+                    handle.write(json.dumps(dict(row), separators=(",", ":")) + "\n")
+                    summary_written += 1
+        # Verify before any delete: each archive must contain exactly the rows counted
+        # and every line must be valid JSON.
+        def verify(archive: Path) -> int:
+            count = 0
+            try:
+                with gzip.open(archive, "rt", encoding="utf-8") as handle:
+                    for line in handle:
+                        json.loads(line)
+                        count += 1
+            except (OSError, ValueError):
+                return -1
+            return count
+
+        verified = verify(path) if total else 0
+        summaries_verified = verify(summary_path) if summary_total else 0
+        if verified != total or written != total or summaries_verified != summary_total or summary_written != summary_total:
+            return {"archived": 0, "remaining": total, "summaries_archived": 0,
+                    "archive_path": str(path), "verified": False, "backup": backup,
+                    "reason": "archive_verification_failed"}
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            removed = db.execute("DELETE FROM whale_events WHERE occurred_at<?", (cutoff,)).rowcount
+            removed_summaries = db.execute("DELETE FROM whale_trade_summaries WHERE bucket_start<?", (cutoff,)).rowcount
+            db.execute("COMMIT")
+        with self._db() as db:
+            remaining = db.execute("SELECT COUNT(*) FROM whale_events WHERE occurred_at<?", (cutoff,)).fetchone()[0]
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return {"archived": removed, "remaining": remaining, "summaries_archived": removed_summaries,
+                "archive_path": str(path), "summaries_archive_path": str(summary_path) if summary_total else None,
+                "verified": True, "backup": backup}
 
     def list_events(self, *, exchange: str | None = None, event_kind: str | None = None,
                     wallet: str | None = None, instrument: str | None = None,
@@ -272,6 +502,8 @@ class WhaleRepository:
                             [*values,limit]).fetchall()
         return [WhalePosition(exchange=r["exchange"],wallet=r["wallet"],instrument=r["instrument"],direction=r["direction"],
             size=r["size"],entry_price=r["entry_price"],mark_price=r["mark_price"],notional_usd=r["notional_usd"],
+            leverage=r["leverage"] if "leverage" in r.keys() else None,
+            estimated_margin_usd=r["estimated_margin_usd"] if "estimated_margin_usd" in r.keys() else None,
             observed_at=_datetime(r["observed_at"]),source=r["source"],verified=True) for r in rows]
 
     def health(self, *, enabled: bool, notes: dict[WhaleExchange, str]) -> list[ExchangeHealth]:

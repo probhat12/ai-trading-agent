@@ -43,6 +43,10 @@ class BinanceTickerSnapshot:
     quote_volume_24h: float | None
     provider_timestamp: datetime
     fetched_at: datetime
+    # Best bid/ask from the same 24-hour ticker row. They are optional because
+    # the fields are not guaranteed for every symbol.
+    bid_price: float | None = None
+    ask_price: float | None = None
 
 
 def parse_ticker(row: object, *, expected_symbol: str, fetched_at: datetime | None = None) -> BinanceTickerSnapshot:
@@ -76,6 +80,8 @@ def parse_ticker(row: object, *, expected_symbol: str, fetched_at: datetime | No
         quote_volume_24h=_number(row.get("quoteVolume"), "quote volume", nonnegative=True),
         provider_timestamp=provider_time,
         fetched_at=observed,
+        bid_price=_number(row.get("bidPrice"), "bid price", positive=True),
+        ask_price=_number(row.get("askPrice"), "ask price", positive=True),
     )
 
 

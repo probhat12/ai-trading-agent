@@ -4,8 +4,29 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#090d12" />
-    <meta name="description" content="AI Trading Signal Agent analysis dashboard" />
-    <title>Signal Desk · AI Trading Signal Agent</title>
+    <meta name="description" content="BANKRUPT AI — AI crypto and forex market analysis. We analyze the market. You decide your fate." />
+    <meta name="application-name" content="BANKRUPT AI" />
+    <meta name="apple-mobile-web-app-title" content="BANKRUPT AI" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>BANKRUPT AI · Market Intelligence</title>
+    <script>
+      // Resolve the saved theme before first paint so the wrong theme never flashes.
+      (function () {
+        try {
+          var saved = localStorage.getItem('bankrupt-ai-theme');
+          var dark = saved === 'dark' || ((saved === 'system' || !saved) &&
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        } catch (error) {
+          document.documentElement.dataset.theme = 'dark';
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

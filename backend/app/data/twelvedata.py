@@ -7,6 +7,7 @@ not an executable broker bid/ask feed; candle volume is unavailable and remains 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -19,6 +20,7 @@ from .binance import check_batch_freshness
 
 
 TIME_SERIES_URL = "https://api.twelvedata.com/time_series"
+QUOTE_URL = "https://api.twelvedata.com/quote"
 _TIMEFRAMES = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1day", "1w": "1week"}
 
 
@@ -32,6 +34,39 @@ def parse_twelvedata_time(value: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class ForexQuote:
+    """Validated spot-FX quote. Missing bid/ask or percentage stay ``None``."""
+
+    symbol: str
+    price: float
+    bid: float | None
+    ask: float | None
+    change_pct: float | None
+    timestamp: datetime | None
+    received_at: datetime
+
+
+def _normalize_fx_symbol(symbol: str) -> str:
+    normalized = symbol.upper().replace("_", "/")
+    parts = normalized.split("/")
+    if len(parts) != 2 or any(len(part) != 3 or not part.isalpha() for part in parts):
+        raise ValueError("forex symbol must be a currency pair such as EUR/USD")
+    return normalized
+
+
+def _optional_positive(value: object, field: str) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except (TypeError, ValueError) as exc:
+        raise ProviderError(f"invalid Twelve Data {field}") from exc
+    if not parsed.is_finite() or parsed <= 0:
+        raise ProviderError(f"invalid Twelve Data {field}")
+    return float(parsed)
 
 
 class TwelveDataForex:
@@ -48,6 +83,7 @@ class TwelveDataForex:
         self.http = http_client or AsyncJSONClient()
         self._owns_http = http_client is None
         self.base_url = base_url
+        self.quote_url = QUOTE_URL
 
     async def fetch_candles(
         self,
@@ -127,6 +163,57 @@ class TwelveDataForex:
         # FX has weekend/holiday closures, so do not flag non-trading gaps as missing.
         batch = normalize_candles(candles, detect_gaps=False)
         return check_batch_freshness(batch, max_age=max_age, now=received)
+
+    async def fetch_quote(self, symbol: str, *, now: datetime | None = None) -> ForexQuote:
+        """Fetch one live quote. This does not spend a credit by itself; the
+        governed wrapper reserves before calling it."""
+        normalized = _normalize_fx_symbol(symbol)
+        payload = await self.http.get_json(
+            QUOTE_URL,
+            params={"symbol": normalized, "timezone": "UTC"},
+            headers={"Authorization": f"apikey {self.api_key}"},
+        )
+        if payload.get("code") == 429:
+            raise RateLimitError(f"Twelve Data rate limit: {payload.get('message', 'quota exceeded')}")
+        if payload.get("status") == "error" or not payload.get("close"):
+            message = payload.get("message", "unexpected Twelve Data quote response")
+            raise ProviderError(f"Twelve Data error: {message}")
+        returned = str(payload.get("symbol") or normalized).upper().replace("_", "/")
+        if returned != normalized:
+            raise ProviderError("Twelve Data returned a mismatched quote symbol")
+        price = _optional_positive(payload.get("close"), "quote close")
+        if price is None:
+            raise ProviderError("missing Twelve Data quote price")
+        bid = _optional_positive(payload.get("bid"), "bid")
+        ask = _optional_positive(payload.get("ask"), "ask")
+        if bid is not None and ask is not None and ask < bid:
+            raise ProviderError("Twelve Data quote ask is below its bid")
+        change_pct = None
+        raw_change = payload.get("percent_change")
+        if raw_change is not None and raw_change != "":
+            try:
+                change_pct = float(raw_change)
+            except (TypeError, ValueError) as exc:
+                raise ProviderError("invalid Twelve Data change percentage") from exc
+            if change_pct != change_pct or change_pct in (float("inf"), float("-inf")):
+                raise ProviderError("invalid Twelve Data change percentage")
+        provider_time = None
+        if payload.get("timestamp") not in (None, ""):
+            try:
+                provider_time = datetime.fromtimestamp(int(payload["timestamp"]), tz=timezone.utc)
+            except (TypeError, ValueError, OverflowError, OSError) as exc:
+                raise ProviderError("invalid Twelve Data quote timestamp") from exc
+        elif payload.get("datetime"):
+            provider_time = parse_twelvedata_time(str(payload["datetime"]))
+        return ForexQuote(
+            symbol=normalized,
+            price=price,
+            bid=bid,
+            ask=ask,
+            change_pct=change_pct,
+            timestamp=provider_time,
+            received_at=(now or datetime.now(timezone.utc)).astimezone(timezone.utc),
+        )
 
     async def fetch_historical_candles(
         self, symbol: str, timeframe: str, start: datetime, end: datetime, *, now: datetime | None = None

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 from pathlib import Path
@@ -14,9 +15,39 @@ from starlette.responses import JSONResponse
 
 from app.auth import AuthenticationRepository, AuthUser, SESSION_HOURS, normalize_username, validate_password
 
+
+def auth_bypass_enabled() -> bool:
+    """Local-development authentication bypass, explicitly opt-in.
+
+    Authentication remains enforced in staging and production, and also in a
+    development process that did not set ``AUTH_DEV_BYPASS=true``. A missing
+    ``APP_ENV`` therefore fails closed instead of silently exposing the API.
+    This helper is evaluated at request time so tests can override it.
+    """
+    return (os.getenv("APP_ENV", "development").casefold() == "development"
+            and os.getenv("AUTH_DEV_BYPASS", "false").casefold() == "true")
+
+
+_DEV_BYPASS_USER = AuthUser(
+    user_id="local-dev-bypass",
+    username="local-dev",
+    role="admin",
+    active=True,
+    created_at="1970-01-01T00:00:00+00:00",
+)
+
 COOKIE_NAME = "__Host-signal_session"
 DEV_COOKIE_NAME = "signal_session"
 router = APIRouter(prefix="/auth", tags=["authentication"])
+logger = logging.getLogger(__name__)
+
+
+def _audit(repository: AuthenticationRepository, event: str, **fields) -> None:
+    """Best-effort audit write: a logging failure must not break sign-in."""
+    try:
+        repository.record_audit(event, **fields)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Audit event %s could not be persisted: %s", event, type(exc).__name__)
 
 
 def auth_database_path() -> str:
@@ -131,7 +162,12 @@ def _csrf_ok(request: Request, csrf_token: str) -> bool:
 class AuthenticationMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         path = request.url.path
-        if path in {"/auth/login", "/auth/session"} or request.method == "OPTIONS":
+        if path in {"/auth/login", "/auth/session", "/livez"} or request.method == "OPTIONS":
+            return await call_next(request)
+        # Temporary local-development bypass. Production keeps enforcing auth.
+        if auth_bypass_enabled():
+            request.state.auth_user = _DEV_BYPASS_USER
+            request.state.auth_csrf_token = "local-dev-bypass"
             return await call_next(request)
         repository: AuthenticationRepository | None = getattr(request.app.state, "auth", None)
         if repository is None:
@@ -168,17 +204,23 @@ async def login(payload: LoginPayload, request: Request, response: Response):
     if user is None:
         normalized = payload.username.strip().casefold()[:64]
         retry_after = repository.login_retry_after(normalized, address)
+        _audit(repository, "login.rate_limited" if retry_after is not None else "login.failure",
+               actor=normalized, address=address)
         if retry_after is not None:
             response.headers["Retry-After"] = str(retry_after)
             raise HTTPException(429, "Too many sign-in attempts. Try again later.", headers={"Retry-After": str(retry_after)})
         raise HTTPException(401, "Invalid username or password.")
     token, csrf_token, expires_at = await asyncio.to_thread(repository.create_session, user.user_id)
+    _audit(repository, "login.success", actor=user.username, target=user.user_id, address=address)
     _set_session_cookie(response, token, expires_at)
     return {"user": user.public(), "csrf_token": csrf_token, "expires_at": expires_at.isoformat()}
 
 
 @router.get("/session")
 async def current_session(request: Request):
+    if auth_bypass_enabled():
+        return {"user": _DEV_BYPASS_USER.public(), "csrf_token": "local-dev-bypass",
+                "expires_at": None}
     repository: AuthenticationRepository = request.app.state.auth
     token = request.cookies.get(cookie_name())
     session = await asyncio.to_thread(repository.session_user, token)
@@ -191,7 +233,11 @@ async def current_session(request: Request):
 @router.post("/logout")
 async def logout(request: Request, response: Response):
     repository: AuthenticationRepository = request.app.state.auth
+    user = getattr(request.state, "auth_user", None)
     await asyncio.to_thread(repository.revoke_session, request.cookies.get(cookie_name()))
+    if user is not None:
+        _audit(repository, "logout", actor=user.username, target=user.user_id,
+               address=request.client.host if request.client else None)
     response.delete_cookie(cookie_name(), path="/", secure=cookie_name() == COOKIE_NAME,
                            httponly=True, samesite="strict")
     return {"ok": True}
@@ -208,8 +254,12 @@ async def change_password(payload: PasswordChangePayload, request: Request, resp
     session = await asyncio.to_thread(repository.change_password, user.user_id,
                                       payload.current_password, payload.new_password)
     if session is None:
+        _audit(repository, "password.change_failure", actor=user.username, target=user.user_id,
+               address=request.client.host if request.client else None)
         raise HTTPException(401, "Current password was not accepted.")
     token, csrf_token, expires_at = session
+    _audit(repository, "password.change", actor=user.username, target=user.user_id,
+           address=request.client.host if request.client else None)
     _set_session_cookie(response, token, expires_at)
     return {"user": user.public(), "csrf_token": csrf_token, "expires_at": expires_at.isoformat()}
 
@@ -230,6 +280,8 @@ async def create_user(payload: UserCreatePayload, request: Request):
                                        payload.password, payload.role)
     except ValueError as exc:
         raise HTTPException(409 if "already exists" in str(exc) else 422, str(exc)) from exc
+    _audit(repository, "user.create", actor=request.state.auth_user.username, target=user.user_id,
+           address=request.client.host if request.client else None, detail=f"role={user.role}")
     return user.public()
 
 
@@ -246,4 +298,16 @@ async def update_user(user_id: str, payload: UserUpdatePayload, request: Request
         raise HTTPException(409, str(exc)) from exc
     if user is None:
         raise HTTPException(404, "User not found.")
+    _audit(repository, "user.update", actor=actor.username, target=user.user_id,
+           address=request.client.host if request.client else None,
+           detail=f"role={user.role} active={user.active}")
     return user.public()
+
+
+@router.get("/audit")
+async def list_audit(request: Request, limit: int = 100):
+    """Administrator-visible authentication and account event log."""
+    require_admin(request)
+    items = await asyncio.to_thread(request.app.state.auth.list_audit,
+                                    limit=min(max(limit, 1), 500))
+    return {"items": items}

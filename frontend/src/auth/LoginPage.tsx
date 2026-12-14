@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { ApiError } from '../api/client';
+import { BRAND_NAME, BRAND_TAGLINE, BrandLockup } from '../components/Brand';
 import { useAuth } from './AuthContext';
 
 export function LoginPage() {
@@ -24,8 +25,10 @@ export function LoginPage() {
 
   return <main className="auth-page">
     <section className="auth-card" aria-labelledby="login-heading">
+      <div className="auth-brand"><BrandLockup /></div>
       <span className="eyebrow">PRIVATE WORKSPACE</span>
-      <h1 id="login-heading">Sign in to Signal Desk</h1>
+      <h1 id="login-heading">Sign in to {BRAND_NAME}</h1>
+      <p className="auth-tagline">{BRAND_TAGLINE}</p>
       <p>Use an account provisioned by your workspace administrator.</p>
       <form onSubmit={(event) => void submit(event)}>
         <label htmlFor="login-username">Username</label>
@@ -39,7 +42,7 @@ export function LoginPage() {
           {pending ? 'Signing in…' : 'Sign in'}
         </button>
       </form>
-      <small>Analysis workspace only · no account or order access</small>
+      <small>{BRAND_NAME} · analysis workspace only · no account or order access</small>
     </section>
   </main>;
 }

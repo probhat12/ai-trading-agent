@@ -1,0 +1,40 @@
+[Unit]
+Description=BANKRUPT AI backend (FastAPI + scheduler)
+Documentation=file:/opt/bankrupt-ai/docs/DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bankrupt
+Group=bankrupt
+WorkingDirectory=/opt/bankrupt-ai/backend
+EnvironmentFile=/etc/bankrupt-ai/backend.env
+Environment=PYTHONUNBUFFERED=1
+# One worker only: the scheduler lease prevents duplicate work, but in-process
+# rate limiting and the SQLite single-writer model assume one backend worker.
+ExecStart=/opt/bankrupt-ai/venv/bin/uvicorn app.main:app \
+  --host 127.0.0.1 --port 8000 --workers 1 \
+  --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening. ProtectSystem=strict makes everything read-only except the
+# paths explicitly listed; the databases live on the persistent volume.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bankrupt-ai
+UMask=0077
+LimitNOFILE=4096
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bankrupt-ai
+
+[Install]
+WantedBy=multi-user.target

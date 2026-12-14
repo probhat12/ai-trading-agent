@@ -15,20 +15,27 @@ from conftest import login
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
-def test_normalizers_preserve_execution_and_counterparty_details():
+def test_normalizers_store_one_aggressor_observation_without_counterparty():
     hl = normalize_hyperliquid_trade({"coin": "BTC", "users": ["0x" + "a" * 40, "0x" + "b" * 40],
         "px": "100000", "sz": "3", "time": 1767225600000, "hash": "h1", "tid": 77, "side": "B"},
         observed_at=NOW, threshold=250_000)
-    assert len(hl) == 2 and all(e.event_kind == WhaleEventKind.TRADE for e in hl)
-    assert hl[0].direction == "buy" and hl[1].direction == "sell"
+    assert len(hl) == 1 and hl[0].event_kind == WhaleEventKind.TRADE
+    assert hl[0].direction == "buy" and hl[0].wallet == "0x" + "a" * 40
     assert hl[0].executed_size == 3 and hl[0].notional_usd == 300_000 and hl[0].alert
-    assert hl[0].wallet != hl[1].wallet and hl[0].source_reference == "h1"
+    assert hl[0].source_reference == "h1" and hl[0].details["counterparty_stored"] is False
+
+    # The taker on the sell side is the second account, and only it is stored.
+    sell = normalize_hyperliquid_trade({"coin": "BTC", "users": ["0x" + "a" * 40, "0x" + "b" * 40],
+        "px": "100000", "sz": "3", "time": 1767225600000, "hash": "h1", "tid": 78, "side": "A"},
+        observed_at=NOW, threshold=250_000)
+    assert [e.wallet for e in sell] == ["0x" + "b" * 40] and sell[0].direction == "sell"
 
     lighter = normalize_lighter_trade({"trade_id": 44, "market_id": 0, "market_symbol": "BTC",
         "size": "2", "price": "50000", "usd_amount": "100000", "timestamp": 1767225600,
         "ask_account_id": 10, "bid_account_id": 20}, observed_at=NOW, threshold=75_000)
-    assert [e.wallet for e in lighter] == ["20", "10"]
-    assert [e.direction for e in lighter] == ["buy", "sell"]
+    assert [e.wallet for e in lighter] == ["20"]
+    assert [e.direction for e in lighter] == ["buy"]
+    assert lighter[0].details["counterparty_stored"] is False
     assert all(e.event_kind == WhaleEventKind.TRADE and e.quality == WhaleQuality.EXCHANGE_REPORTED for e in lighter)
 
 
@@ -38,6 +45,41 @@ def test_trade_volume_never_creates_open_positions_and_invalid_data_is_dropped()
     assert normalize_lighter_trade({"trade_id": 1, "market_symbol": "BTC", "size": 50, "price": 100,
         "timestamp": 1767225600, "ask_account_id": 1, "bid_account_id": 2},
         observed_at=NOW, threshold=1)[0].event_kind == WhaleEventKind.TRADE
+
+
+def test_retention_archives_rows_before_deleting_and_keeps_recent_events(tmp_path):
+    import gzip
+    import json
+    repo = WhaleRepository(tmp_path / "whales.sqlite", retention_days=1,
+                           archive_dir=tmp_path / "archive")
+    def trade(event_id, at):
+        return WhaleEvent(event_id=event_id, exchange=WhaleExchange.HYPERLIQUID,
+            event_kind="trade", wallet="0x" + "a" * 40, instrument="BTC", direction="buy",
+            executed_size=1, notional_usd=100, occurred_at=at, observed_at=at,
+            source="public trades", quality=WhaleQuality.EXCHANGE_REPORTED)
+    old, recent = trade("old", NOW - timedelta(days=2)), trade("recent", NOW)
+    repo.save_batch(WhaleExchange.HYPERLIQUID, events=[old, recent], positions=[],
+                    attempted_at=NOW, succeeded_at=NOW)
+    summary = repo.archive_and_prune(now=NOW)
+    assert summary["verified"] is True and summary["archived"] == 1
+    rows, total = repo.list_events()
+    assert total == 1 and rows[0].event_id == "recent"
+    with gzip.open(summary["archive_path"], "rt", encoding="utf-8") as handle:
+        archived = [json.loads(line) for line in handle]
+    assert [row["event_id"] for row in archived] == ["old"]
+
+
+def test_default_retention_keeps_old_events_without_archiving(tmp_path):
+    repo = WhaleRepository(tmp_path / "whales.sqlite")
+    old = WhaleEvent(event_id="old", exchange=WhaleExchange.HYPERLIQUID, event_kind="trade",
+        wallet="0x" + "a" * 40, instrument="BTC", direction="buy", executed_size=1,
+        occurred_at=NOW - timedelta(days=10),
+        observed_at=NOW, source="public trades", quality=WhaleQuality.EXCHANGE_REPORTED)
+    repo.save_batch(WhaleExchange.HYPERLIQUID, events=[old], positions=[],
+                    attempted_at=NOW, succeeded_at=NOW)
+    summary = repo.archive_and_prune(now=NOW)
+    assert summary["archived"] == 0 and summary["verified"] is True
+    assert repo.list_events()[1] == 1
 
 
 def test_snapshot_deltas_and_closures_are_only_from_verified_complete_snapshots(tmp_path):
@@ -90,14 +132,14 @@ def test_lighter_pagination_uses_last_seen_trade_and_reports_gaps():
     adapter = FakeLighter([{"order_book_details": []}, {"trades": [record(12), record(11), record(10)], "next_cursor": "older"}])
     events, positions, complete, cursors = asyncio.run(adapter.poll(
         settings=WhaleSettings(lighter_market_ids=(7,)), wallets=[], cursors={"7": "10"}, now=NOW))
-    assert len(events) == 4 and positions == [] and complete == [] and cursors == {"7": "12"}
+    assert len(events) == 2 and positions == [] and complete == [] and cursors == {"7": "12"}
     assert adapter.calls[1][0] == "trades" and "cursor" not in adapter.calls[1][1]
 
     adapter = FakeLighter([{"order_book_details": []},
         {"trades": [record(12), record(11)], "next_cursor": "older"}])
     events, positions, complete, cursors = asyncio.run(adapter.poll(
         settings=WhaleSettings(lighter_market_ids=(7,)), wallets=[], cursors={}, now=NOW))
-    assert len(events) == 4 and cursors == {"7": "12"}
+    assert len(events) == 2 and cursors == {"7": "12"}
     assert len(adapter.calls) == 2  # Initial seed is bounded; no historical backfill.
 
     adapter = FakeLighter([{"order_book_details": []}] + [{"trades": [record(i) for i in range(600, 500, -1)], "next_cursor": "page2"} for _ in range(6)])
@@ -132,7 +174,7 @@ def test_lighter_live_public_poll_maps_account_positions_without_private_liquida
     events, positions, complete, cursors = asyncio.run(adapter.poll(
         settings=WhaleSettings(lighter_market_ids=(7,)), wallets=[tracked], cursors={}, now=NOW))
     trades = [event for event in events if event.event_kind == WhaleEventKind.TRADE]
-    assert len(trades) == 2 and {event.wallet for event in trades} == {"31", "32"}
+    assert len(trades) == 1 and {event.wallet for event in trades} == {"31"}
     assert {event.instrument for event in trades} == {"ETH"}
     assert len(positions) == 1 and positions[0].direction == "short"
     assert positions[0].size == 2 and positions[0].notional_usd == 100000
@@ -170,7 +212,7 @@ def test_event_history_reports_repeated_wallet_activity(tmp_path):
     other = normalize_lighter_trade({"trade_id": 15, "market_symbol": "BTC", "size": 1, "price": 10,
         "timestamp": 1767225601, "ask_account_id": 1, "bid_account_id": 2}, observed_at=NOW, threshold=1000)
     repo.save_batch(WhaleExchange.LIGHTER, events=events+other, positions=[], attempted_at=NOW, succeeded_at=NOW)
-    rows, total = repo.list_events(wallet="1")
+    rows, total = repo.list_events(wallet="2")
     assert total == 2 and all(row.repeat_count == 2 for row in rows)
 
 
@@ -220,7 +262,7 @@ def test_collection_recovers_after_provider_downtime_without_losing_cursor(tmp_p
         async def aclose(self): pass
     repo = WhaleRepository(tmp_path / "recovery.sqlite")
     lighter = RecoveringLighter()
-    service = WhaleService(repo, WhaleSettings(enabled=True),
+    service = WhaleService(repo, WhaleSettings(enabled=True, min_trade_usd=1),
         hyperliquid=HealthyHyperliquid(), lighter=lighter)
     asyncio.run(service.collect_once())
     failed = {row.exchange: row for row in repo.health(enabled=True, notes=coverage_notes(WhaleSettings()))}
@@ -267,9 +309,131 @@ def test_service_isolates_provider_failures_and_reports_limitations(tmp_path):
     assert "tracked" in health[WhaleExchange.LIGHTER].coverage_note
 
 
+def test_small_trades_fold_into_hourly_summaries_instead_of_rows(tmp_path):
+    repo = WhaleRepository(tmp_path / "selective.sqlite")
+    base = datetime(2026, 1, 1, 10, 15, tzinfo=timezone.utc)
+    def trade(event_id, notional, at=base):
+        return WhaleEvent(event_id=event_id, exchange=WhaleExchange.HYPERLIQUID,
+            event_kind="trade", wallet="0x" + "a" * 40, instrument="BTC", direction="buy",
+            executed_size=1, notional_usd=notional, occurred_at=at, observed_at=at,
+            source="public trades", quality=WhaleQuality.EXCHANGE_REPORTED)
+    stored = repo.save_batch(WhaleExchange.HYPERLIQUID, attempted_at=base, succeeded_at=base,
+        positions=[], min_trade_usd=25_000,
+        events=[trade("big", 80_000), trade("small-1", 1_000),
+                trade("small-2", 3_000, base + timedelta(minutes=20))])
+    assert stored == 1
+    rows, total = repo.list_events()
+    assert total == 1 and rows[0].event_id == "big"
+    summary = repo.list_trade_summaries()
+    assert len(summary) == 1
+    assert summary[0]["trade_count"] == 2 and summary[0]["notional_usd"] == 4_000
+    assert summary[0]["max_notional_usd"] == 3_000
+    assert summary[0]["bucket_start"].startswith("2026-01-01T10:00:00")
+
+    # The floor is configurable: lowering it stores the same trade as a row again.
+    repo.save_batch(WhaleExchange.HYPERLIQUID, attempted_at=base, succeeded_at=base,
+        positions=[], min_trade_usd=500, events=[trade("small-3", 1_000)])
+    assert repo.list_events()[1] == 2
+
+
+def test_backup_is_verified_and_prune_requires_a_verified_backup(tmp_path, monkeypatch):
+    import sqlite3
+    from pathlib import Path
+    repo = WhaleRepository(tmp_path / "backup.sqlite", retention_days=1,
+                           archive_dir=tmp_path / "archive")
+    old = WhaleEvent(event_id="old", exchange=WhaleExchange.HYPERLIQUID, event_kind="trade",
+        wallet="0x" + "a" * 40, instrument="BTC", direction="buy", executed_size=1,
+        notional_usd=900_000, occurred_at=NOW - timedelta(days=3), observed_at=NOW,
+        source="public trades", quality=WhaleQuality.EXCHANGE_REPORTED)
+    repo.save_batch(WhaleExchange.HYPERLIQUID, events=[old], positions=[], attempted_at=NOW,
+                    succeeded_at=NOW)
+    backup = repo.backup_database(now=NOW)
+    assert backup["verified"] is True and backup["integrity"] == "ok"
+    assert Path(backup["path"]).exists()
+    assert Path(backup["path"] + ".sha256").read_text().startswith(backup["sha256"])
+    with sqlite3.connect(backup["path"]) as copy:
+        assert copy.execute("SELECT COUNT(*) FROM whale_events").fetchone()[0] == 1
+
+    summary = repo.archive_and_prune(now=NOW)
+    assert summary["verified"] is True and summary["archived"] == 1
+    assert summary["backup"]["verified"] is True
+    assert repo.list_events()[1] == 0
+
+    # A failed snapshot must abort the delete, leaving rows untouched.
+    again = WhaleEvent(event_id="old-2", exchange=WhaleExchange.HYPERLIQUID, event_kind="trade",
+        wallet="0x" + "a" * 40, instrument="BTC", direction="buy", executed_size=1,
+        notional_usd=900_000, occurred_at=NOW - timedelta(days=3), observed_at=NOW,
+        source="public trades", quality=WhaleQuality.EXCHANGE_REPORTED)
+    repo.save_batch(WhaleExchange.HYPERLIQUID, events=[again], positions=[], attempted_at=NOW,
+                    succeeded_at=NOW)
+    monkeypatch.setattr(repo, "backup_database", lambda **_: {"verified": False})
+    aborted = repo.archive_and_prune(now=NOW)
+    assert aborted["verified"] is False and aborted["reason"] == "backup_verification_failed"
+    assert aborted["archived"] == 0 and repo.list_events()[1] == 1
+
+
+def test_storage_status_and_cleanup_plan_never_delete(tmp_path):
+    repo = WhaleRepository(tmp_path / "storage.sqlite", retention_days=1,
+                           archive_dir=tmp_path / "archive")
+    def trade(event_id, at):
+        return WhaleEvent(event_id=event_id, exchange=WhaleExchange.HYPERLIQUID,
+            event_kind="trade", wallet="0x" + "a" * 40, instrument="BTC", direction="buy",
+            executed_size=1, notional_usd=100, occurred_at=at, observed_at=at,
+            source="public trades", quality=WhaleQuality.EXCHANGE_REPORTED)
+    repo.save_batch(WhaleExchange.HYPERLIQUID, attempted_at=NOW, succeeded_at=NOW, positions=[],
+        events=[trade("old", NOW - timedelta(days=2)), trade("recent", NOW)])
+    status = repo.storage_status(max_database_mb=1)
+    assert status["event_count"] == 2 and status["database_bytes"] > 0
+    assert status["total_bytes"] >= status["database_bytes"]
+    assert status["over_cap"] == (status["total_bytes"] > 1024 * 1024)
+    assert status["retention_days"] == 1
+    plan = repo.cleanup_plan(now=NOW)
+    assert plan["events_eligible"] == 1 and plan["delete_performed"] is False
+    assert repo.list_events()[1] == 2
+
+
+def test_selection_settings_are_configurable_and_validated(monkeypatch):
+    monkeypatch.setenv("WHALE_MIN_TRADE_USD", "50000")
+    monkeypatch.setenv("WHALE_RETENTION_DAYS", "7")
+    monkeypatch.setenv("WHALE_MAX_DB_MB", "512")
+    monkeypatch.setenv("WHALE_AUTO_PRUNE", "true")
+    settings = WhaleSettings.from_env()
+    assert settings.min_trade_usd == 50_000 and settings.retention_days == 7
+    assert settings.max_database_mb == 512 and settings.auto_prune is True
+    monkeypatch.setenv("WHALE_MIN_TRADE_USD", "300000")
+    try:
+        WhaleSettings.from_env()
+        assert False, "a storage floor above the alert threshold must be rejected"
+    except ValueError:
+        pass
+
+
+def test_whale_storage_and_summary_routes_keep_existing_api_shape(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "signals.sqlite"))
+    monkeypatch.setenv("WHALE_DB_PATH", str(tmp_path / "whales.sqlite"))
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("WHALE_INTELLIGENCE_ENABLED", raising=False)
+    monkeypatch.delenv("SIGNAL_SCHEDULER_ENABLED", raising=False)
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get("/whales/storage").status_code == 401
+        login(client)
+        storage = client.get("/whales/storage")
+        assert storage.status_code == 200
+        body = storage.json()
+        assert {"status", "cleanup_plan", "retention"} <= set(body)
+        assert body["cleanup_plan"]["delete_performed"] is False
+        assert body["retention"]["auto_prune"] in (True, False)
+        summaries = client.get("/whales/summaries")
+        assert summaries.status_code == 200 and summaries.json()["items"] == []
+        health = client.get("/whales/health").json()
+        assert health["items"] and health["storage"]["event_count"] == 0
+        assert health["min_trade_usd"] > 0 and health["auto_prune"] is False
+
+
 def test_whale_routes_require_authentication_and_admin_for_tracking(monkeypatch, tmp_path):
     monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "signals.sqlite"))
     monkeypatch.setenv("WHALE_DB_PATH", str(tmp_path / "whales.sqlite"))
+    monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.delenv("WHALE_INTELLIGENCE_ENABLED", raising=False)
     monkeypatch.delenv("SIGNAL_SCHEDULER_ENABLED", raising=False)
     with TestClient(app, base_url="https://testserver") as client:

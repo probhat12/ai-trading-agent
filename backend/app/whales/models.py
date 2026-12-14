@@ -88,6 +88,8 @@ class WhalePosition(BaseModel):
     entry_price: float | None = Field(default=None, gt=0)
     mark_price: float | None = Field(default=None, gt=0)
     notional_usd: float | None = Field(default=None, ge=0)
+    leverage: float | None = Field(default=None, ge=0)
+    estimated_margin_usd: float | None = Field(default=None, ge=0)
     observed_at: datetime
     source: str
     verified: Literal[True] = True
@@ -120,9 +122,22 @@ class WhaleSettings(BaseModel):
     refresh_interval_seconds: int = Field(default=180, ge=60, le=3600)
     large_trade_usd: float = Field(default=250_000, gt=0)
     large_position_usd: float = Field(default=1_000_000, gt=0)
+    min_trade_usd: float = Field(default=25_000, gt=0)
     hyperliquid_coins: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE", "XRP", "DOGE")
     lighter_market_ids: tuple[int, ...] = (0, 1)
+    lighter_enabled: bool = True
+    retention_days: int = Field(default=180, ge=1, le=3650)
     max_tracked_wallets: int = Field(default=100, ge=1, le=1000)
+    max_database_mb: int = Field(default=2048, ge=64)
+    auto_prune: bool = False
+
+    @field_validator("min_trade_usd")
+    @classmethod
+    def threshold_not_above_alert(cls, value: float, info):
+        large = info.data.get("large_trade_usd")
+        if large is not None and value > large:
+            raise ValueError("WHALE_MIN_TRADE_USD must not exceed WHALE_LARGE_TRADE_USD")
+        return value
 
     @field_validator("lighter_market_ids")
     @classmethod
@@ -136,11 +151,20 @@ class WhaleSettings(BaseModel):
         enabled = os.getenv("WHALE_INTELLIGENCE_ENABLED", "false").strip().casefold()
         if enabled not in {"true", "false"}:
             raise ValueError("WHALE_INTELLIGENCE_ENABLED must be true or false")
+        lighter = os.getenv("WHALE_LIGHTER_ENABLED", "true").strip().casefold()
+        if lighter not in {"true", "false"}:
+            raise ValueError("WHALE_LIGHTER_ENABLED must be true or false")
+        auto_prune = os.getenv("WHALE_AUTO_PRUNE", "false").strip().casefold()
+        if auto_prune not in {"true", "false"}:
+            raise ValueError("WHALE_AUTO_PRUNE must be true or false")
         try:
             interval = int(os.getenv("WHALE_REFRESH_INTERVAL_SECONDS", "180"))
             large_trade = float(os.getenv("WHALE_LARGE_TRADE_USD", "250000"))
             large_position = float(os.getenv("WHALE_LARGE_POSITION_USD", "1000000"))
+            min_trade = float(os.getenv("WHALE_MIN_TRADE_USD", "25000"))
             max_wallets = int(os.getenv("WHALE_MAX_TRACKED_WALLETS", "100"))
+            retention_days = int(os.getenv("WHALE_RETENTION_DAYS", "180"))
+            max_database_mb = int(os.getenv("WHALE_MAX_DB_MB", "2048"))
             coins = tuple(dict.fromkeys(v.strip().upper() for v in os.getenv(
                 "WHALE_HYPERLIQUID_COINS", "BTC,ETH,SOL,HYPE,XRP,DOGE").split(",") if v.strip()))
             market_ids = tuple(dict.fromkeys(int(v.strip()) for v in os.getenv(
@@ -149,8 +173,11 @@ class WhaleSettings(BaseModel):
             raise ValueError("whale polling settings contain an invalid number") from exc
         return cls(enabled=enabled == "true", refresh_interval_seconds=interval,
                    large_trade_usd=large_trade, large_position_usd=large_position,
+                   min_trade_usd=min_trade,
                    hyperliquid_coins=coins, lighter_market_ids=market_ids,
-                   max_tracked_wallets=max_wallets)
+                   lighter_enabled=lighter == "true", retention_days=retention_days,
+                   max_tracked_wallets=max_wallets, max_database_mb=max_database_mb,
+                   auto_prune=auto_prune == "true")
 
 
 def normalize_wallet(exchange: WhaleExchange, value: str) -> str:

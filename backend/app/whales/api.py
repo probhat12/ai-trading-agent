@@ -45,14 +45,26 @@ async def health(request: Request):
         item["stale_after_seconds"] = stale_after_seconds
         item["is_stale"] = bool(enabled and (last_success_at is None or
             last_success_at < now - timedelta(seconds=stale_after_seconds)))
+        if item["exchange"] == WhaleExchange.LIGHTER.value and not request.app.state.whale_settings.lighter_enabled:
+            # Paused deliberately: keep the stored cursor and history, stop polling.
+            item["enabled"] = False
+            item["availability"] = "disabled"
+            item["is_stale"] = False
     if service is not None:
         for item in items:
             if item["exchange"] == WhaleExchange.HYPERLIQUID.value:
                 item["public_trade_stream_status"] = service.stream_status
                 item["public_trade_stream_last_connected_at"] = service.stream_last_connected_at.isoformat() if service.stream_last_connected_at else None
                 item["public_trade_stream_error_type"] = service.stream_error_type
+    try:
+        storage = _repository(request).storage_status(
+            max_database_mb=request.app.state.whale_settings.max_database_mb)
+    except Exception:
+        storage = None
     return {"enabled": enabled, "availability": "unavailable" if request.app.state.whale_startup_error else ("available" if enabled else "disabled"),
-            "last_error_type": request.app.state.whale_startup_error, "items": items}
+            "last_error_type": request.app.state.whale_startup_error, "items": items,
+            "min_trade_usd": request.app.state.whale_settings.min_trade_usd,
+            "auto_prune": request.app.state.whale_settings.auto_prune, "storage": storage}
 
 
 @router.get("/events")
@@ -76,6 +88,32 @@ async def positions(request: Request, exchange: WhaleExchange | None = None,
     return {"items": [x.model_dump(mode="json") for x in _repository(request).list_positions(
         exchange=exchange.value if exchange else None, wallet=wallet, limit=limit)],
         "coverage": "Verified current positions for tracked accounts only; not an exchange-wide ranking."}
+
+
+@router.get("/storage")
+async def storage(request: Request):
+    """Read-only storage footprint, thresholds and the dry-run cleanup plan."""
+    repository = _repository(request)
+    now = utc_now()
+    settings = request.app.state.whale_settings
+    return {"status": repository.storage_status(max_database_mb=settings.max_database_mb),
+            "cleanup_plan": repository.cleanup_plan(now=now),
+            "retention": {"days": settings.retention_days, "auto_prune": settings.auto_prune,
+                          "min_trade_usd": settings.min_trade_usd,
+                          "archive_dir": repository.archive_dir,
+                          "note": "Cleanup is never automatic unless WHALE_AUTO_PRUNE=true; run the maintenance CLI for a verified backup and archive."}}
+
+
+@router.get("/summaries")
+async def summaries(request: Request, exchange: WhaleExchange | None = None,
+                     instrument: str | None = Query(None, max_length=100),
+                     since: datetime | None = None, limit: int = Query(200, ge=1, le=1000)):
+    if since is not None and (since.tzinfo is None or since.utcoffset() is None):
+        raise HTTPException(422, "Time filters must include a timezone.")
+    items = _repository(request).list_trade_summaries(
+        exchange=exchange.value if exchange else None, instrument=instrument, since=since, limit=limit)
+    return {"items": items, "limit": limit,
+            "note": "Hourly aggregates of public trades below the stored-event threshold; no wallet addresses."}
 
 
 @router.get("/wallets")

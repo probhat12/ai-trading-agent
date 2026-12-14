@@ -99,6 +99,11 @@ class LifecycleEvent(BaseModel):
     signal_id: str
     event_type: str
     occurred_at: datetime
+    # ``occurred_at`` is the market time the event happened (for example the
+    # close of the candle that breached the stop). ``detected_at`` is when this
+    # process actually observed it, which can be much later after downtime or
+    # during a historical replay. Older rows predate the column and stay NULL.
+    detected_at: datetime | None = None
     candle_key: str | None = None
     details: dict[str, Any] = Field(default_factory=dict)
 

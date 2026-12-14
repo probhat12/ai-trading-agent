@@ -1,0 +1,141 @@
+/*
+ * Central theme tokens. Every surface, border, text and accent colour used by
+ * the app resolves through these variables so the light theme only has to
+ * override this one block. The dark values preserve the original appearance.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg: #090d12;
+  --bg-deep: #0b1118;
+  --chrome-bg: rgba(9, 13, 18, .92);
+  --nav-bg: rgba(13, 19, 26, .97);
+  --sidebar-bg: #0c1117;
+  --surface: #10161e;
+  --surface-raised: #131b25;
+  --surface-soft: #0d131a;
+  --surface-inset: #0c131a;
+  --surface-translucent: rgba(9, 15, 22, .52);
+  --control-bg: #141c26;
+  --control-bg-hover: #18222e;
+  --avatar-bg: #151f2a;
+  --track: #1d2935;
+  --chart-bg: #0a1017;
+  --status-strip-from: rgba(17, 25, 34, .98);
+  --status-strip-to: rgba(13, 19, 26, .95);
+  --disclaimer-bg: rgba(14, 20, 27, .6);
+  --hover-tint: rgba(255, 255, 255, .035);
+  --skeleton-from: #10161e;
+  --skeleton-mid: #151e28;
+  --skeleton-to: #10161e;
+
+  /* Lines */
+  --line: #202a36;
+  --line-soft: #19232e;
+  --line-strong: #263341;
+  --line-hover: #354657;
+  --separator: #435160;
+  --spinner-track: #31404c;
+
+  /* Typography */
+  --text-strong: #f0f4f8;
+  --text: #e8edf4;
+  --text-body: #c1cbd5;
+  --text-hover: #d3dce7;
+  --muted: #8794a4;
+  --faint: #657486;
+
+  /* Brand accents */
+  --mint: #4cd6a2;
+  --mint-text: #62d8aa;
+  --blue: #65a8ff;
+  --blue-text: #81b9ff;
+  --blue-hover: #a6ceff;
+  --violet: #aa91ff;
+  --amber: #eab968;
+  --amber-text: #edc16d;
+  --amber-muted: #b1a080;
+  --red: #f08083;
+  --red-text: #efa0a1;
+  --red-muted: #a2868a;
+  --info: #83a9bb;
+  --chart-up: #4cd6a2;
+  --chart-down: #f08083;
+  --ema20: #65a8ff;
+  --ema50: #eab968;
+  --ema200: #aa91ff;
+  --selection-text: #07110e;
+
+  /* Shape */
+  --radius: 14px;
+  --shadow: 0 16px 40px rgba(0, 0, 0, .18);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg: #f2f5f8;
+  --bg-deep: #ffffff;
+  --chrome-bg: rgba(255, 255, 255, .92);
+  --nav-bg: rgba(255, 255, 255, .97);
+  --sidebar-bg: #ffffff;
+  --surface: #ffffff;
+  --surface-raised: #fbfcfe;
+  --surface-soft: #f4f7fa;
+  --surface-inset: #f7f9fc;
+  --surface-translucent: #ffffff;
+  --control-bg: #ffffff;
+  --control-bg-hover: #eef2f7;
+  --avatar-bg: #eef2f7;
+  --track: #e3e9f0;
+  --chart-bg: #ffffff;
+  --status-strip-from: rgba(255, 255, 255, .98);
+  --status-strip-to: rgba(247, 249, 252, .96);
+  --disclaimer-bg: #f6f8fa;
+  --hover-tint: rgba(15, 30, 45, .05);
+  --skeleton-from: #eef2f6;
+  --skeleton-mid: #f7f9fb;
+  --skeleton-to: #eef2f6;
+
+  /* Lines */
+  --line: #d9e1ea;
+  --line-soft: #e6ecf2;
+  --line-strong: #cbd5e1;
+  --line-hover: #aab8c8;
+  --separator: #c3ced9;
+  --spinner-track: #ccd7e2;
+
+  /* Typography */
+  --text-strong: #0d1620;
+  --text: #1b2733;
+  --text-body: #33414f;
+  --text-hover: #1f2c39;
+  --muted: #5b6a79;
+  --faint: #75838f;
+
+  /* Brand accents: same hues, darkened for contrast on white */
+  --mint: #0f9d6e;
+  --mint-text: #0a8058;
+  --blue: #2470cc;
+  --blue-text: #1a63c0;
+  --blue-hover: #14508f;
+  --violet: #6b52c8;
+  --amber: #a9720f;
+  --amber-text: #8f610b;
+  --amber-muted: #7c6a4f;
+  --red: #c53c40;
+  --red-text: #a52f33;
+  --red-muted: #8a6a6c;
+  --info: #5b7f93;
+  --chart-up: #0f9d6e;
+  --chart-down: #c53c40;
+  --ema20: #2470cc;
+  --ema50: #a9720f;
+  --ema200: #6b52c8;
+  --selection-text: #ffffff;
+
+  /* Shape */
+  --shadow: 0 10px 28px rgba(16, 32, 48, .07), 0 1px 2px rgba(16, 32, 48, .05);
+}

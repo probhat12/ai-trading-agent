@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json, os, sqlite3, uuid
 from contextlib import contextmanager
+from math import isfinite
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -78,15 +79,57 @@ class SignalRepository:
             CREATE TABLE IF NOT EXISTS signal_generation_keys(
               dedupe_key TEXT PRIMARY KEY, signal_id TEXT NOT NULL UNIQUE REFERENCES signals(signal_id)
             );
+            CREATE TABLE IF NOT EXISTS signal_publications(
+              signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
+              provider TEXT NOT NULL, quote_price REAL, quote_timestamp TEXT,
+              quote_received_at TEXT, quote_age_seconds REAL, entry_status TEXT NOT NULL,
+              actionable INTEGER NOT NULL, reason TEXT, checked_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS signal_creation_checks(
+              signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
+              evaluated_at TEXT NOT NULL, method TEXT NOT NULL, detail TEXT
+            );
             CREATE TABLE IF NOT EXISTS scheduler_leases(
               lease_name TEXT PRIMARY KEY, owner_id TEXT NOT NULL, expires_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS scan_diagnostics(
+              scan_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, completed_at TEXT NOT NULL,
+              attempted INTEGER NOT NULL, assets_scanned INTEGER NOT NULL,
+              actionable INTEGER NOT NULL, rejected INTEGER NOT NULL,
+              unavailable INTEGER NOT NULL, condition_stats TEXT NOT NULL,
+              discovered INTEGER NOT NULL DEFAULT 0, supported INTEGER NOT NULL DEFAULT 0,
+              skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+              skipped_details TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_diagnostics_completed ON scan_diagnostics(completed_at DESC);
+            -- Per-asset results of the most recent scan cycle. Only the latest
+            -- cycle is retained so a 300-second loop cannot grow this table.
+            CREATE TABLE IF NOT EXISTS scan_results(
+              scan_id TEXT NOT NULL, scanned_at TEXT NOT NULL, symbol TEXT NOT NULL,
+              market_type TEXT NOT NULL, asset_class TEXT NOT NULL, status TEXT NOT NULL,
+              direction TEXT, failed_condition TEXT, reason TEXT,
+              PRIMARY KEY(scan_id, symbol, market_type)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_results_scan ON scan_results(scan_id,symbol);
             CREATE TRIGGER IF NOT EXISTS signals_no_update BEFORE UPDATE ON signals BEGIN SELECT RAISE(ABORT,'signal history is immutable'); END;
             CREATE TRIGGER IF NOT EXISTS signals_no_delete BEFORE DELETE ON signals BEGIN SELECT RAISE(ABORT,'signal history is immutable'); END;
             CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON signal_events BEGIN SELECT RAISE(ABORT,'signal events are append-only'); END;
             CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON signal_events BEGIN SELECT RAISE(ABORT,'signal events are append-only'); END;
             INSERT OR IGNORE INTO notification_settings(setting_key,setting_value) VALUES('enabled','false'),('wait_enabled','false');
             """)
+            # Additive migration for databases created before coverage fields existed.
+            existing = {row[1] for row in db.execute("PRAGMA table_info(scan_diagnostics)")}
+            for column in ("discovered", "supported", "skipped", "failed"):
+                if column not in existing:
+                    db.execute(f"ALTER TABLE scan_diagnostics ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+            if "skipped_details" not in existing:
+                db.execute("ALTER TABLE scan_diagnostics ADD COLUMN skipped_details TEXT NOT NULL DEFAULT '[]'")
+            # Additive migration: events now keep the market time and the time
+            # this process detected the event as separate values. Existing rows
+            # keep NULL detection time and are never rewritten.
+            event_columns = {row[1] for row in db.execute("PRAGMA table_info(signal_events)")}
+            if "detected_at" not in event_columns:
+                db.execute("ALTER TABLE signal_events ADD COLUMN detected_at TEXT")
             if os.getenv("TELEGRAM_NOTIFICATIONS_ENABLED", "false").casefold() == "true":
                 db.execute("INSERT OR IGNORE INTO notification_settings VALUES('enabled','true')")
             # A process may have stopped after Telegram accepted a request but
@@ -112,7 +155,7 @@ class SignalRepository:
                 db.execute("INSERT INTO signal_generation_keys VALUES(?,?)",(dedupe_key,signal_id))
             db.execute("INSERT INTO signal_lifecycle VALUES(?,?,?)",(signal_id,SignalStatus.ACTIVE.value,_dt(current)))
             event_id=str(uuid.uuid4())
-            db.execute("INSERT INTO signal_events VALUES(?,?,?,?,?,?,?)",(event_id,signal_id,"created",_dt(current),None,"created",_json({"direction":request.direction.value})))
+            db.execute("INSERT INTO signal_events(event_id,signal_id,event_type,occurred_at,detected_at,candle_key,dedupe_key,details) VALUES(?,?,?,?,?,?,?,?)",(event_id,signal_id,"created",_dt(current),_dt(current),None,"created",_json({"direction":request.direction.value})))
             self._enqueue(db,signal_id,event_id,"created",{},current)
             db.execute("COMMIT")
         return self.get_signal(signal_id)
@@ -146,14 +189,24 @@ class SignalRepository:
             row=db.execute("SELECT * FROM signals WHERE signal_id=?",(signal_id,)).fetchone()
             return self._record(db,row) if row else None
 
-    def list_signals(self, *, offset=0,limit=50,direction=None,status=None,symbol=None,market_type=None,since=None,until=None):
+    def list_signals(self, *, offset=0,limit=50,direction=None,status=None,symbol=None,market_type=None,since=None,until=None,actionable_only=True,expires_after=None):
         clauses=[]; args=[]
-        if direction: clauses.append("s.direction=?");args.append(direction.value if hasattr(direction,"value") else direction)
+        direction_value = direction.value if hasattr(direction,"value") else direction
+        if direction_value: clauses.append("s.direction=?");args.append(direction_value)
+        # The main feed shows only qualified LONG/SHORT setups with a complete
+        # risk plan. WAIT rows remain queryable by asking for direction=WAIT.
+        if not direction_value and actionable_only:
+            clauses.append("s.direction IN ('LONG','SHORT')")
+        if direction_value in ("LONG", "SHORT") or (direction_value is None and actionable_only):
+            # Require a complete, valid risk plan before a setup is displayable.
+            clauses.append("(s.entry_low IS NOT NULL AND s.entry_high IS NOT NULL AND s.stop_loss IS NOT NULL AND s.target1 IS NOT NULL AND s.target2 IS NOT NULL AND s.risk_per_unit IS NOT NULL AND s.risk_per_unit > 0 AND s.reward_risk IS NOT NULL AND s.reward_risk > 0)")
         if status: clauses.append("l.status=?");args.append(status.value if hasattr(status,"value") else status)
         if symbol: clauses.append("s.symbol=?");args.append(symbol)
         if market_type: clauses.append("s.market_type=?");args.append(market_type.value if hasattr(market_type,"value") else market_type)
         if since: clauses.append("s.created_at>=?");args.append(_dt(since))
         if until: clauses.append("s.created_at<?");args.append(_dt(until))
+        # A setup whose validity window has elapsed is history, not a live feed item.
+        if expires_after: clauses.append("s.expires_at>?");args.append(_dt(expires_after))
         where=" WHERE "+" AND ".join(clauses) if clauses else ""
         with self._db() as db:
             rows=db.execute(f"SELECT s.* FROM signals s JOIN signal_lifecycle l USING(signal_id){where} ORDER BY s.created_at DESC LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
@@ -163,7 +216,35 @@ class SignalRepository:
     def events(self,signal_id):
         with self._db() as db:
             rows=db.execute("SELECT * FROM signal_events WHERE signal_id=? ORDER BY occurred_at,event_id",(signal_id,)).fetchall()
-            return [LifecycleEvent(event_id=r["event_id"],signal_id=signal_id,event_type=r["event_type"],occurred_at=_parse_dt(r["occurred_at"]),candle_key=r["candle_key"],details=_dict(r["details"])) for r in rows]
+            return [LifecycleEvent(event_id=r["event_id"],signal_id=signal_id,event_type=r["event_type"],occurred_at=_parse_dt(r["occurred_at"]),detected_at=_parse_dt(r["detected_at"]) if r["detected_at"] else None,candle_key=r["candle_key"],details=_dict(r["details"])) for r in rows]
+
+    def record_publication(self,signal_id,*,provider,quote_price,quote_timestamp,quote_received_at,quote_age_seconds,entry_status,actionable,reason,checked_at):
+        """Store the live-quote check that authorised publishing an actionable signal."""
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO signal_publications VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (signal_id,provider,quote_price,_dt(quote_timestamp) if quote_timestamp else None,
+                 _dt(quote_received_at) if quote_received_at else None,quote_age_seconds,entry_status,
+                 int(bool(actionable)),reason,_dt(checked_at)))
+
+    def publication(self,signal_id):
+        with self._db() as db:
+            row=db.execute("SELECT * FROM signal_publications WHERE signal_id=?",(signal_id,)).fetchone()
+        if row is None: return None
+        return {"provider":row["provider"],"quote_price":row["quote_price"],
+                "quote_timestamp":row["quote_timestamp"],"quote_received_at":row["quote_received_at"],
+                "quote_age_seconds":row["quote_age_seconds"],"entry_status":row["entry_status"],
+                "actionable":bool(row["actionable"]),"reason":row["reason"],"checked_at":row["checked_at"]}
+
+    def creation_candle_checked(self,signal_id) -> bool:
+        with self._db() as db:
+            return db.execute("SELECT 1 FROM signal_creation_checks WHERE signal_id=?",(signal_id,)).fetchone() is not None
+
+    def mark_creation_candle_checked(self,signal_id,*,now=None,method,detail=None):
+        """Record that the post-publication remainder of the creation bar was handled."""
+        current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self._db() as db:
+            db.execute("INSERT OR IGNORE INTO signal_creation_checks VALUES(?,?,?,?)",
+                (signal_id,_dt(current),method,detail))
 
     def set_notification_settings(self, *, enabled: bool | None=None, wait_enabled: bool | None=None):
         with self._db() as db:
@@ -179,6 +260,67 @@ class SignalRepository:
     def notification_settings(self):
         with self._db() as db: rows=dict(db.execute("SELECT setting_key,setting_value FROM notification_settings").fetchall())
         return {k:v=="true" for k,v in rows.items()}
+
+    def record_scan_diagnostics(self, *, started_at, completed_at, attempted, assets_scanned, actionable, rejected, unavailable, condition_stats, discovered=0, supported=0, skipped=0, failed=0, skipped_details=(), keep=200):
+        """Store one aggregate scan snapshot; WAIT evaluations never become signals.
+
+        Returns the scan identifier so the per-asset rows of the same cycle can
+        be stored against it.
+        """
+        scan_id=str(uuid.uuid4())
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO scan_diagnostics("
+                       "scan_id,started_at,completed_at,attempted,assets_scanned,actionable,rejected,unavailable,"
+                       "condition_stats,discovered,supported,skipped,failed,skipped_details) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (scan_id,_dt(started_at),_dt(completed_at),int(attempted),int(assets_scanned),int(actionable),int(rejected),int(unavailable),_json(condition_stats),int(discovered),int(supported),int(skipped),int(failed),_json(list(skipped_details))))
+            if keep > 0:
+                db.execute("DELETE FROM scan_diagnostics WHERE scan_id NOT IN (SELECT scan_id FROM scan_diagnostics ORDER BY completed_at DESC LIMIT ?)",(int(keep),))
+        return scan_id
+
+    def latest_scan_diagnostics(self):
+        with self._db() as db:
+            row=db.execute("SELECT * FROM scan_diagnostics ORDER BY completed_at DESC LIMIT 1").fetchone()
+        if row is None: return None
+        return {"started_at":row["started_at"],"completed_at":row["completed_at"],
+                "attempted":row["attempted"],"assets_scanned":row["assets_scanned"],
+                "actionable":row["actionable"],"rejected_candidates":row["rejected"],
+                "unavailable_assets":row["unavailable"],"condition_stats":_dict(row["condition_stats"]),
+                "discovered":row["discovered"],"supported":row["supported"],
+                "skipped_assets":row["skipped"],"failed_assets":row["failed"],
+                "skipped_details":_dict(row["skipped_details"]) if row["skipped_details"] else []}
+
+    def replace_scan_results(self, *, scan_id: str, scanned_at: datetime, rows):
+        """Replace the retained per-asset scan snapshot with the newest cycle.
+
+        Only the latest cycle is kept; the aggregate history lives in
+        ``scan_diagnostics``. Rows describe what the scanner saw, not a signal.
+        """
+        payload=[]
+        for row in rows:
+            symbol=str(row["symbol"])
+            market=row["market_type"]
+            market=market.value if hasattr(market,"value") else str(market)
+            payload.append((str(scan_id),_dt(scanned_at),symbol,market,
+                            str(row.get("asset_class") or market),str(row["status"]),
+                            row.get("direction"),row.get("failed_condition"),
+                            (str(row["reason"])[:400] if row.get("reason") else None)))
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM scan_results")
+            db.executemany("INSERT OR REPLACE INTO scan_results VALUES(?,?,?,?,?,?,?,?,?)",payload)
+            db.execute("COMMIT")
+
+    def latest_scan_results(self):
+        """Per-asset rows of the retained cycle, plus the cycle it belongs to."""
+        with self._db() as db:
+            rows=db.execute("SELECT * FROM scan_results ORDER BY symbol").fetchall()
+        if not rows: return None
+        return {"scan_id":rows[0]["scan_id"],"scanned_at":rows[0]["scanned_at"],
+                "items":[{"symbol":r["symbol"],"market_type":r["market_type"],
+                          "asset_class":r["asset_class"],"status":r["status"],
+                          "direction":r["direction"],"failed_condition":r["failed_condition"],
+                          "reason":r["reason"]} for r in rows]}
 
     def record_market_status(self, *, source,symbol,market_type,timeframe,availability,as_of=None,received_at=None,reason=None,now=None):
         current=_dt(now or datetime.now(timezone.utc))
@@ -212,7 +354,7 @@ class SignalRepository:
             rows=db.execute("SELECT s.signal_id,s.expires_at FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE l.status='active' AND s.expires_at<=?",(_dt(current),)).fetchall()
             for row in rows:
                 expiry=_parse_dt(row["expires_at"])
-                self._transition(db,row["signal_id"],SignalStatus.EXPIRED,expiry,"expired",None,{"reason":"signal expiry time elapsed"})
+                self._transition(db,row["signal_id"],SignalStatus.EXPIRED,expiry,"expired",None,{"reason":"signal expiry time elapsed"},detected_at=current)
                 changed.append(row["signal_id"])
             db.execute("COMMIT")
         return changed
@@ -225,22 +367,27 @@ class SignalRepository:
             row=db.execute("SELECT status FROM signal_lifecycle WHERE signal_id=?",(signal_id,)).fetchone()
             if not row: db.execute("ROLLBACK");return None
             if row["status"]!="active": db.execute("COMMIT");return self.get_signal(signal_id)
-            self._transition(db,signal_id,SignalStatus.INVALIDATED,current,"invalidated",None,{"reason":reason})
+            self._transition(db,signal_id,SignalStatus.INVALIDATED,current,"invalidated",None,{"reason":reason},detected_at=current)
             db.execute("COMMIT")
         return self.get_signal(signal_id)
 
-    def _transition(self,db,signal_id,status,when,event_type,candle_key,details):
+    def _transition(self,db,signal_id,status,when,event_type,candle_key,details,detected_at=None):
         dedupe=f"{event_type}:{candle_key or _dt(when)}"
         event_id=str(uuid.uuid4())
-        inserted=db.execute("INSERT OR IGNORE INTO signal_events VALUES(?,?,?,?,?,?,?)",(event_id,signal_id,event_type,_dt(when),candle_key,dedupe,_json(details))).rowcount
+        detected=detected_at or datetime.now(timezone.utc)
+        inserted=db.execute("INSERT OR IGNORE INTO signal_events(event_id,signal_id,event_type,occurred_at,detected_at,candle_key,dedupe_key,details) VALUES(?,?,?,?,?,?,?,?)",(event_id,signal_id,event_type,_dt(when),_dt(detected),candle_key,dedupe,_json(details))).rowcount
         if inserted:
             db.execute("UPDATE signal_lifecycle SET status=?,updated_at=? WHERE signal_id=?",(status.value,_dt(when),signal_id))
             self._enqueue(db,signal_id,event_id,event_type,details,when)
 
     def evaluate_candle(self,signal_id: str,candle: OHLCVCandle,*,now=None,max_age=timedelta(minutes=45),replay_verified=False):
+        """Apply the published stop/target rules to one completed 15m bar.
+
+        The stop is a touch rule: a LONG is stopped out when the completed bar's
+        low is at or below the stop; a SHORT when its high is at or above it.
+        The bar does not need to close beyond the level.
+        """
         current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        signal=self.get_signal(signal_id)
-        if not signal: return None
         signal=self.get_signal(signal_id)
         if signal is None or signal.status != SignalStatus.ACTIVE: return signal
         # Reject untrusted, unfinished, future, mismatched, and stale bars before DB state changes.
@@ -263,17 +410,63 @@ class SignalRepository:
             if not row or row["status"]!="active" or row["direction"]==Decision.WAIT.value:
                 db.execute("COMMIT");return self.get_signal(signal_id)
             if _dt(candle.close_time)>row["expires_at"]:
-                self._transition(db,signal_id,SignalStatus.EXPIRED,_parse_dt(row["expires_at"]),"expired",candle_key,{"reason":"candle is after signal expiry"})
+                self._transition(db,signal_id,SignalStatus.EXPIRED,_parse_dt(row["expires_at"]),"expired",candle_key,{"reason":"candle is after signal expiry"},detected_at=current)
             else:
-                direction=row["direction"]; stop=row["stop_loss"]; target=row["target1"]
-                stop_hit=(float(candle.low)<=stop) if direction==Decision.LONG.value else (float(candle.high)>=stop)
-                target_hit=(float(candle.high)>=target) if direction==Decision.LONG.value else (float(candle.low)<=target)
-                if stop_hit:
-                    self._transition(db,signal_id,SignalStatus.STOPPED_OUT,candle.close_time,"stopped_out",candle_key,{"stop_loss":stop,"target1_also_touched":bool(target_hit),"conservative_same_candle_rule":bool(target_hit)})
-                elif target_hit:
-                    self._transition(db,signal_id,SignalStatus.TARGET_REACHED,candle.close_time,"target_reached",candle_key,{"target":target})
+                self._apply_outcome(db,signal_id,row,low=candle.low,high=candle.high,close=candle.close,
+                                    when=candle.close_time,candle_key=candle_key,detected_at=current)
             db.execute("COMMIT")
         return self.get_signal(signal_id)
+
+    def evaluate_partial_window(self,signal_id,*,low,high,close,observed_from,close_time,source,now=None):
+        """Evaluate the post-publication minutes of the signal's creation bar.
+
+        The 15m feed only exposes completed bars, so the bar that was still
+        forming when the signal was published is skipped by ``evaluate_candle``.
+        This method applies the identical stop/target rules to the aggregated
+        part of that bar that traded *after* ``signal.created_at``. It refuses
+        any window that starts before publication, so no pre-publication price
+        can influence the lifecycle.
+        """
+        current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        signal=self.get_signal(signal_id)
+        if signal is None or signal.status != SignalStatus.ACTIVE: return signal
+        window_start=_parse_dt(observed_from) if isinstance(observed_from,str) else observed_from.astimezone(timezone.utc)
+        window_end=_parse_dt(close_time) if isinstance(close_time,str) else close_time.astimezone(timezone.utc)
+        if window_start < signal.created_at: return signal
+        if window_end <= window_start or window_end > current: return signal
+        if window_end - window_start > timeframe_delta("15m"): return signal
+        if source != signal.data_sources.get("15m"): return signal
+        values=(float(low),float(high),float(close))
+        if not all(isfinite(value) for value in values) or values[0] > values[1]: return signal
+        bar_start=window_end-timeframe_delta("15m")
+        candle_key=f"{source}|{signal.symbol}|15m|{_dt(bar_start)}"
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT s.*,l.status FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE s.signal_id=?",(signal_id,)).fetchone()
+            if not row or row["status"]!="active" or row["direction"]==Decision.WAIT.value:
+                db.execute("COMMIT");return self.get_signal(signal_id)
+            if _dt(window_end)>row["expires_at"]:
+                self._transition(db,signal_id,SignalStatus.EXPIRED,_parse_dt(row["expires_at"]),"expired",candle_key,{"reason":"post-publication window is after signal expiry"},detected_at=current)
+            else:
+                self._apply_outcome(db,signal_id,row,low=low,high=high,close=close,when=window_end,
+                                    candle_key=candle_key,detected_at=current,
+                                    extra={"partial_creation_bar":True,"observed_from":_dt(window_start)})
+            db.execute("COMMIT")
+        return self.get_signal(signal_id)
+
+    def _apply_outcome(self,db,signal_id,row,*,low,high,close,when,candle_key,detected_at,extra=None):
+        """Shared stop/target decision so both bar and partial-window paths agree."""
+        direction=row["direction"]; stop=row["stop_loss"]; target=row["target1"]
+        stop_hit=(float(low)<=stop) if direction==Decision.LONG.value else (float(high)>=stop)
+        target_hit=(float(high)>=target) if direction==Decision.LONG.value else (float(low)<=target)
+        trigger_rule="completed_15m_low_at_or_below_stop" if direction==Decision.LONG.value else "completed_15m_high_at_or_above_stop"
+        observed={"candle_low":float(low),"candle_high":float(high),"candle_close":float(close),
+                  "trigger_rule":trigger_rule,"partial_creation_bar":False}
+        observed.update(extra or {})
+        if stop_hit:
+            self._transition(db,signal_id,SignalStatus.STOPPED_OUT,when,"stopped_out",candle_key,{"stop_loss":stop,"target1_also_touched":bool(target_hit),"conservative_same_candle_rule":bool(target_hit),**observed},detected_at=detected_at)
+        elif target_hit:
+            self._transition(db,signal_id,SignalStatus.TARGET_REACHED,when,"target_reached",candle_key,{"target":target,**observed},detected_at=detected_at)
 
     def _enqueue(self,db,signal_id,event_id,event_type,details,when):
         prefs=dict(db.execute("SELECT setting_key,setting_value FROM notification_settings").fetchall())
