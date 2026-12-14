@@ -451,7 +451,8 @@ Checked, only file names and patterns; no secret values were read or printed:
   ignored by `.gitignore` line 19.
 - No tracked file matches AWS key IDs, `sk-` keys, PEM private keys, or a
   literal Telegram token.
-- The rehearsal password (`staging-only-password-42`) does not appear in the
+- The rehearsal password is recorded only as the placeholder
+  `<staging-rehearsal-password>`. No real credential value appears in the
   repository or in this document.
 - `deployment/env.production.example` contains placeholders only.
 
