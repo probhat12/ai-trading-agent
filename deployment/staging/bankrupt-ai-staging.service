@@ -1,0 +1,66 @@
+# BANKRUPT AI - staging backend (systemd unit, temporary staging only).
+# Never install this unit over bankrupt-ai.service, and never point it at the
+# production code, environment file, virtual environment or database paths.
+#
+# Staging copy:     /opt/bankrupt-ai-staging
+# Staging venv:     /opt/bankrupt-ai-staging/venv
+# Staging env file: /etc/bankrupt-ai/backend-staging.env
+# Staging data:     /var/lib/bankrupt-ai-staging
+# Staging user:     bankrupt-staging (dedicated, never the production user)
+# Production:       /opt/bankrupt-ai, port 8000 (left unchanged)
+
+[Unit]
+Description=BANKRUPT AI staging backend (FastAPI, API only)
+Documentation=file:/opt/bankrupt-ai-staging/docs/staging-deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bankrupt-staging
+Group=bankrupt-staging
+WorkingDirectory=/opt/bankrupt-ai-staging/backend
+EnvironmentFile=/etc/bankrupt-ai/backend-staging.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Configuration comes from EnvironmentFile only. app.main also reads a stray
+# .env from the working directory or the repository root when this is unset,
+# so pin it here as a second guard against a copied production .env.
+Environment=BANKRUPT_SKIP_LOCAL_ENV=1
+# One worker: the in-process rate limiter and the SQLite write model assume it.
+# Loopback only: a Cloudflare Quick Tunnel reaches this port from 127.0.0.1 and
+# no public listener is opened on 8001.
+ExecStart=/opt/bankrupt-ai-staging/venv/bin/uvicorn app.main:app \
+  --host 127.0.0.1 --port 8001 --workers 1 \
+  --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening. ProtectSystem=strict makes everything read-only except the staging
+# data directory. InaccessiblePaths hides production code, data, backups and
+# the whole /etc/bankrupt-ai directory (production and staging env files) even
+# if the OS permissions would otherwise allow reads. systemd loads
+# EnvironmentFile before it applies the service sandbox.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+InaccessiblePaths=-/opt/bankrupt-ai -/var/lib/bankrupt-ai -/var/backups/bankrupt-ai -/etc/bankrupt-ai
+ReadWritePaths=/var/lib/bankrupt-ai-staging
+UMask=0077
+LimitNOFILE=4096
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bankrupt-ai-staging
+
+[Install]
+WantedBy=multi-user.target

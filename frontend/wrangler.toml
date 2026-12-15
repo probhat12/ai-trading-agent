@@ -1,0 +1,20 @@
+# BANKRUPT AI - Cloudflare Pages project (temporary staging only).
+# Production is the loopback backend on 127.0.0.1:8000. No nginx is installed
+# on the current Arogyam host; deployment/nginx.conf is kept for a later launch.
+# This file is committed: never put provider keys, passwords or tunnel tokens
+# in it. Runtime secrets belong on the EC2 backend, not in the browser.
+
+name = "bankrupt-ai-staging"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Exact current Cloudflare Quick Tunnel origin, HTTPS, no trailing slash.
+# It must be the same hostname as APP_TRUSTED_HOSTS in
+# /etc/bankrupt-ai/backend-staging.env. A new tunnel gives a new hostname:
+# run deployment/staging/pin-tunnel-host.sh to validate and pin the backend
+# value, set the same value in the Pages project variable, and restart the
+# staging unit. Never a trycloudflare wildcard, and never plain HTTP.
+BACKEND_ORIGIN = "https://replace-with-generated-tunnel-host.trycloudflare.com"
+
+# The Pages Function in functions/api/[[path]].ts needs no KV, D1 or R2.
