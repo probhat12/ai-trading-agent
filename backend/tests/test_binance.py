@@ -1,4 +1,5 @@
 import asyncio
+import os
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -107,9 +108,41 @@ def test_http_retries_transient_network_error():
     asyncio.run(run())
 
 
+def test_http_caps_retry_after_wait(monkeypatch):
+    import time as _time
+    delays = []
+    async def fake_sleep(delay):
+        delays.append(delay)
+    monkeypatch.setattr("app.data.http.asyncio.sleep", fake_sleep)
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(429, headers={"Retry-After": "120"})))
+        helper = AsyncJSONClient(client=client, max_retries=1, backoff_cap=8.0)
+        with pytest.raises(RateLimitError) as exc:
+            await helper.get_json("https://unit.invalid", params={})
+        assert exc.value.retry_after == 120
+        await client.aclose()
+    asyncio.run(run())
+    assert delays == [8.0]
+
+
+def test_http_deadline_stops_slow_retries(monkeypatch):
+    async def run():
+        calls = 0
+        def handler(request):
+            nonlocal calls
+            calls += 1
+            raise httpx.ConnectTimeout("slow", request=request)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        helper = AsyncJSONClient(client=client, max_retries=5, timeout=0.2, deadline_seconds=0.3)
+        with pytest.raises(ProviderError):
+            await helper.get_json("https://unit.invalid", params={})
+        await client.aclose()
+        return calls
+    assert asyncio.run(run()) <= 2
+
+
 @pytest.mark.integration
 def test_public_binance_data():
-    import os
     if os.getenv("RUN_MARKET_DATA_INTEGRATION") != "1":
         pytest.skip("set RUN_MARKET_DATA_INTEGRATION=1 to query Binance public data")
     async def checked():

@@ -25,6 +25,11 @@ CANONICAL_BASELINE_ID = "stage3.baseline"
 CANONICAL_BASELINE_VERSION = "1.0.0"
 CANONICAL_BASELINE_KEY = f"{CANONICAL_BASELINE_ID}@{CANONICAL_BASELINE_VERSION}"
 _CANONICAL_BASELINE_PARAMETERS = {"rule_set": "stage3.baseline", "rule_changes": []}
+CONTEXTUAL_STRATEGY_ID = "contextual.market_analysis"
+CONTEXTUAL_STRATEGY_VERSION = "1.0.0"
+CONTEXTUAL_STRATEGY_KEY = f"{CONTEXTUAL_STRATEGY_ID}@{CONTEXTUAL_STRATEGY_VERSION}"
+_CONTEXTUAL_STRATEGY_PARAMETERS = {"rule_set": "contextual_market_analysis_v1",
+                                   "rule_changes": ["structure", "liquidity", "volume", "regime", "multi_timeframe"]}
 StrategyAnalyzer = Callable[..., AnalysisResult]
 
 
@@ -97,6 +102,13 @@ def engine_implementation_fingerprint() -> str:
         "models.market": app_root / "models" / "market.py",
         "strategies.context": app_root / "strategies" / "context.py",
         "strategies.versions": Path(__file__).resolve(),
+        "analysis.engine": app_root / "analysis" / "engine.py",
+        "analysis.structure": app_root / "analysis" / "structure.py",
+        "analysis.liquidity": app_root / "analysis" / "liquidity.py",
+        "analysis.volume": app_root / "analysis" / "volume.py",
+        "analysis.regime": app_root / "analysis" / "regime.py",
+        "analysis.multitimeframe": app_root / "analysis" / "multitimeframe.py",
+        "analysis.decision": app_root / "analysis" / "decision.py",
     }
     digests = {name: sha256(path.read_bytes()).hexdigest() for name, path in sorted(files.items())}
     return fingerprint({"files": digests, "python_implementation": sys.implementation.name,
@@ -113,6 +125,21 @@ def _baseline_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
     return analyze_market(hourly=hourly, fifteen_minute=fifteen_minute,
                           five_minute=five_minute, config=config, now=now,
                           indicator_cache=indicator_cache)
+
+
+def _contextual_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
+                         five_minute: CandleBatch | None, config: StrategyConfig,
+                         parameters: Mapping[str, Any], now: datetime,
+                         indicator_cache: dict | None,
+                         external_context: Sequence[ExternalContext]) -> AnalysisResult:
+    """Stateless adapter to the contextual analyst used by the live scheduler."""
+    # Imported lazily because analysis.decision imports the strategy engine,
+    # which imports this registry module at package init time.
+    from app.analysis.engine import analyze_contextual_market
+    # External context objects are not the news-title list this engine reads;
+    # historical runs stay deterministic and free of look-ahead context.
+    return analyze_contextual_market(hourly=hourly, fifteen_minute=fifteen_minute,
+                                     five_minute=five_minute, config=config, now=now)
 
 
 @dataclass(frozen=True)
@@ -241,6 +268,11 @@ def build_default_registry() -> StrategyRegistry:
         strategy_id=EXPERIMENT_A_ID, version=EXPERIMENT_A_VERSION,
         description="Stage 3 rules plus a completed-1h EMA50/EMA200 separation filter.",
         parameters=EXPERIMENT_A_PARAMETERS, analyzer=experiment_a_analyzer))
+    registry.register(StrategyVersion.create(
+        strategy_id=CONTEXTUAL_STRATEGY_ID, version=CONTEXTUAL_STRATEGY_VERSION,
+        description="Contextual signal engine: BOS/CHOCH structure, liquidity sweeps, "
+                    "volume, market regime and multi-timeframe alignment.",
+        parameters=_CONTEXTUAL_STRATEGY_PARAMETERS, analyzer=_contextual_analyzer))
     reserved = (
         ("experiment.b.momentum_ablation", "Reserved slot for separate RSI/MACD ablation experiments."),
         ("experiment.c.structural_risk", "Reserved slot for structural-risk eligibility."),

@@ -43,6 +43,21 @@ def test_registered_baseline_matches_existing_backtest_output_exactly():
     assert versioned.to_dict() == existing.to_dict()
 
 
+def test_contextual_engine_is_registered_beside_the_canonical_baseline():
+    from app.strategies.versions import CONTEXTUAL_STRATEGY_ID, CONTEXTUAL_STRATEGY_VERSION
+    baseline = DEFAULT_REGISTRY.get("stage3.baseline", "1.0.0")
+    contextual = DEFAULT_REGISTRY.get(CONTEXTUAL_STRATEGY_ID, CONTEXTUAL_STRATEGY_VERSION)
+    assert baseline.canonical_baseline and baseline.executable
+    assert contextual.executable and contextual.analyzer is not baseline.analyzer
+    assert baseline.key in {version.key for version in DEFAULT_REGISTRY.executable()}
+    assert contextual.key in {version.key for version in DEFAULT_REGISTRY.executable()}
+    report = evaluate_backtest(dataset(), BacktestConfig(walk_forward_folds=1),
+                               start=ANCHOR, end=ANCHOR + timedelta(hours=1),
+                               strategy_version=contextual)
+    assert report.strategy_name == contextual.key
+    assert report.overall.metrics["total_signals"] > 0
+
+
 def test_registry_separates_versions_and_reserves_slots():
     registry = StrategyRegistry()
     v1 = StrategyVersion.create(strategy_id="test.strategy", version="1.0", description="one", parameters={"x": 1}, analyzer=lambda **kwargs: None)

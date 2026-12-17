@@ -242,6 +242,68 @@ export interface ScannerCoverageBucket {
 }
 
 // Mirrors GET /scanner.
+// Mirrors GET /market/collection (derived scheduler candle metrics, not signals).
+export interface MarketCollectionItem {
+  market_type: string;
+  symbol: string;
+  asset_class: string;
+  instrument_id: string | null;
+  provider: string;
+  price: number | null;
+  change_24h_percent: number | null;
+  volume_24h: number | null;
+  volatility_percent: number | null;
+  liquidity_usd: number | null;
+  candles_as_of: string | null;
+  data_age_seconds: number | null;
+  status: string;
+  reason: string | null;
+  updated_at: string;
+  freshness_seconds: number | null;
+}
+
+export interface MarketCollectionClassCoverage {
+  instruments: number;
+  collected: number;
+  partial: number;
+  unavailable: number;
+  stale: number;
+  failed: number;
+}
+
+export interface MarketCollectionCycle {
+  cycle_id: string;
+  started_at: string;
+  completed_at: string;
+  attempted: number;
+  collected: number;
+  unavailable: number;
+  failed: number;
+  skipped: number;
+  crypto_collected: number;
+  forex_collected: number;
+  metals_collected: number;
+  universe_discovered: number;
+  universe_supported: number;
+  error_type: string | null;
+}
+
+export interface MarketCollectionResponse {
+  checked_at: string;
+  status: 'available' | 'stale' | 'degraded' | 'unavailable' | 'empty' | string;
+  is_stale: boolean;
+  data_age_seconds: number | null;
+  last_error_type: string | null;
+  coverage: {
+    instruments: number;
+    as_of: string;
+    classes: Record<string, MarketCollectionClassCoverage>;
+  };
+  latest_cycle: MarketCollectionCycle | null;
+  items: MarketCollectionItem[];
+  note: string;
+}
+
 export interface ScannerResponse {
   checked_at: string;
   scan: SignalScanStatus | null;
@@ -253,6 +315,54 @@ export interface ScannerResponse {
   note: string;
 }
 
+export interface PredictionRefreshHealth {
+  checked_at?: string | null;
+  updated?: number;
+  skipped?: number;
+  failed?: number;
+  total?: number;
+  last_error_type?: string | null;
+  error?: string | null;
+  [key: string]: unknown;
+}
+
+export interface PredictionJobHealth {
+  enabled: boolean;
+  availability: string;
+  mode: string;
+  refresh_interval_seconds: number | null;
+  scheduler: Record<string, unknown> | null;
+  stored: number;
+  horizon_stored: number;
+  last_refresh: PredictionRefreshHealth | null;
+  last_horizon_refresh: PredictionRefreshHealth | null;
+  last_horizon_evaluation: Record<string, unknown> | null;
+  calibration_available: boolean;
+  calibration_generated_at: string | null;
+}
+
+export interface MarketCollectionJobHealth {
+  mode: string;
+  status: string;
+  last_success_at: string | null;
+  last_attempt_at: string | null;
+  result_age_seconds: number | null;
+  collected_count: number;
+  partial_count: number;
+  stale_count: number;
+  failed_count: number;
+  unavailable_count: number;
+  universe_discovered: number;
+  universe_supported: number;
+  stale_after_seconds: number;
+  is_stale: boolean;
+  last_error_type: string | null;
+  enabled: boolean;
+  running: boolean;
+  availability: string;
+  recorded_count?: number;
+}
+
 export interface OperationalHealth {
   checked_at: string;
   backend: { status: string };
@@ -262,6 +372,8 @@ export interface OperationalHealth {
     news: { enabled: boolean; running: boolean; scheduler_status: string; availability: string; last_success_at: string | null; result_age_seconds: number | null; is_stale: boolean; last_error_type: string | null };
     whales: { enabled: boolean; running: boolean; availability: string; last_error_type: string | null; exchanges: WhaleHealth[]; hyperliquid_stream_status?: string; hyperliquid_stream_last_connected_at?: string | null };
     market_snapshots: { mode: string; status: string; last_success_at: string | null; last_attempt_at: string | null; result_age_seconds: number | null; cached_symbol_count: number; symbols_with_last_error: number };
+    predictions: PredictionJobHealth;
+    market_collection: MarketCollectionJobHealth;
   };
   market_data: { source_status_counts: Record<string, number> };
 }

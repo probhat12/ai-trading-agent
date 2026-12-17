@@ -13,8 +13,9 @@ from app.models.market import CandleBatch, MarketType, OHLCVCandle, timeframe_de
 
 
 CRYPTO_WATCHLIST = ("BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT")
-# XAG/USD is the Twelve Data spot-silver reference, distinct from tokenized gold.
-FOREX_WATCHLIST = ("EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "XAG/USD")
+# XAU/USD and XAG/USD are Twelve Data spot-metal references, distinct from
+# tokenized gold XAUT/USDT. They share the forex adapter and are classified as metals.
+FOREX_WATCHLIST = ("EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "XAU/USD", "XAG/USD")
 METAL_BASES = frozenset({"XAG", "XAU", "XAUT", "XPT", "XPD"})
 
 
@@ -117,6 +118,8 @@ class AnalysisResult:
     plan: SignalPlan | None = None
     diagnostics: tuple[ConditionCheck, ...] = ()
     failed_condition: str | None = None
+    # Full contextual assessment when the contextual analyst produced this result.
+    contextual: object | None = None
 
 
 def _wait(

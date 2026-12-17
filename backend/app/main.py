@@ -20,6 +20,9 @@ from app.data.instrument_registry import InstrumentRegistry
 from app.data.binance_snapshots import BinanceSpotSnapshots
 from app.data.candles import CandleService, DEFAULT_LIMIT, DEFAULT_TIMEFRAME, MAX_LIMIT
 from app.data.crypto_universe import CryptoUniverse
+from app.data.market_collection import (
+    MarketCollectionRepository, MarketCollectionService,
+)
 from app.data.errors import ProviderError, RateLimitError
 from app.data.market_snapshots import MarketSnapshotRepository, MarketSnapshotService, MAX_INSTRUMENTS
 from app.data.provider_budget import BudgetExhausted
@@ -97,6 +100,11 @@ async def lifespan(app: FastAPI):
     app.state.registry = InstrumentRegistry()
     app.state.crypto_universe = CryptoUniverse(app.state.registry)
     app.state.signals = SignalRepository()
+    # Market collection shares the signal database with its own additive tables.
+    # Use the resolved path value instead of assuming every repository exposes .path.
+    app.state.market_collection_repository = MarketCollectionRepository(signal_path)
+    app.state.market_collection = MarketCollectionService(
+        app.state.market_collection_repository)
     app.state.candle_service = CandleService(signal_repository=app.state.signals)
     app.state.quote_service = QuoteService()
     # Predictions live in a dedicated sidecar database: no existing table is
@@ -159,6 +167,7 @@ async def lifespan(app: FastAPI):
             news_repository=app.state.news_repository, news_settings=app.state.news_settings,
             whale_repository=app.state.whale_repository, whale_settings=app.state.whale_settings,
             universe=app.state.crypto_universe,
+            collection=app.state.market_collection,
             max_concurrency=int(os.getenv("SIGNAL_SCAN_CONCURRENCY", "5")),
             signal_cooldown_seconds=float(os.getenv("SIGNAL_COOLDOWN_SECONDS", "900")),
             prediction_service=(app.state.prediction_service
@@ -288,6 +297,7 @@ def operational_health():
         "news": database_status(getattr(app.state, "news_repository", None)),
         "whales": database_status(getattr(app.state, "whale_repository", None)),
         "predictions": database_status(getattr(app.state, "prediction_repository", None)),
+        "market_collection": database_status(getattr(app.state, "market_collection_repository", None)),
     }
     backend_status = "healthy" if databases["authentication"] == "available" and databases["signals"] == "available" else "degraded"
 
@@ -405,11 +415,34 @@ def operational_health():
     except Exception:
         availability = {"available": 0, "stale": 0, "unavailable": 0}
 
+    try:
+        collection_job = app.state.market_collection.status(now=now)
+    except Exception:
+        collection_job = {"mode": "scheduler", "status": "unavailable",
+                          "last_success_at": None, "last_attempt_at": None,
+                          "result_age_seconds": None, "collected_count": 0,
+                          "partial_count": 0, "stale_count": 0, "failed_count": 0,
+                          "unavailable_count": 0,
+                          "universe_discovered": 0, "universe_supported": 0,
+                          "stale_after_seconds": 900.0, "is_stale": True,
+                          "last_error_type": "StatusUnavailable"}
+    collection_job["enabled"] = signal_enabled
+    collection_job["running"] = task_running(getattr(app.state, "scheduler_task", None))
+    if not signal_enabled:
+        collection_job["availability"] = "disabled"
+    elif collection_job.get("status") == "unavailable":
+        collection_job["availability"] = "unavailable"
+    elif collection_job.get("status") == "empty":
+        collection_job["availability"] = "degraded" if collection_job["running"] else "unavailable"
+    else:
+        collection_job["availability"] = collection_job.get("status")
+
     return {"checked_at": now.isoformat(), "backend": {"status": backend_status},
             "databases": databases,
             "jobs": {"signals": {**signal_job, "last_signal_generation_at": last_signal_generation},
                      "news": news_job, "whales": whale_job, "market_snapshots": snapshot_job,
-                     "predictions": _prediction_job()},
+                     "predictions": _prediction_job(),
+                     "market_collection": collection_job},
             "providers": {"twelvedata": forex_metrics_snapshot(now=now)},
             "market_data": {"source_status_counts": availability}}
 
@@ -606,6 +639,19 @@ async def invalidate_signal(signal_id: str, payload: InvalidationRequest):
     if record is None: raise HTTPException(404,"Signal not found.")
     delivery=await app.state.telegram.dispatch_pending()
     return {"signal":record.model_dump(mode="json"),"notifications":delivery}
+
+@app.get("/market/collection")
+async def market_collection(limit: int = Query(300, ge=1, le=500),
+                            market: str | None = Query(None, pattern="^(crypto|forex|metals)$")):
+    """Latest collected market metrics derived from scheduler candles."""
+    try:
+        return await asyncio.to_thread(
+            app.state.market_collection.snapshot, limit=limit, market=market)
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Market collection snapshot failed: %s", type(exc).__name__)
+        raise HTTPException(503, "Market collection data is unavailable.") from exc
+
 
 @app.get("/market/movers")
 async def market_movers(limit: int = Query(5, ge=1, le=10)):

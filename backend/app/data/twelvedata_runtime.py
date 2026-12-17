@@ -225,9 +225,11 @@ class QuotaGovernedForex:
                 self.metrics.budget_denied += 1
                 raise
         try:
-            batch = await self._provider().fetch_candles(
-                symbol, timeframe, outputsize=outputsize, completed_only=completed_only,
-                max_age=max_age, now=now, start_at=start_at, end_at=end_at)
+            batch = await asyncio.wait_for(
+                self._provider().fetch_candles(
+                    symbol, timeframe, outputsize=outputsize, completed_only=completed_only,
+                    max_age=max_age, now=now, start_at=start_at, end_at=end_at),
+                timeout=25.0)
         except Exception as exc:
             # The credit was already spent on this attempt; record it as a failure.
             self.metrics.failures += 1
@@ -259,7 +261,7 @@ class QuotaGovernedForex:
                 self.metrics.budget_denied += 1
                 raise
         try:
-            quote = await self._provider().fetch_quote(symbol, now=now)
+            quote = await asyncio.wait_for(self._provider().fetch_quote(symbol, now=now), timeout=25.0)
         except Exception as exc:
             self.metrics.failures += 1
             self.metrics.last_error_type = type(exc).__name__
@@ -283,8 +285,9 @@ class QuotaGovernedForex:
                 self.metrics.budget_denied += 1
                 raise
         try:
-            batch = await self._provider().fetch_historical_candles(
-                symbol, timeframe, start, end, now=now)
+            batch = await asyncio.wait_for(
+                self._provider().fetch_historical_candles(
+                    symbol, timeframe, start, end, now=now), timeout=25.0)
         except Exception as exc:
             self.metrics.failures += 1
             self.metrics.last_error_type = type(exc).__name__

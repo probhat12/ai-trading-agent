@@ -76,7 +76,7 @@ def test_open_session_respects_refresh_cadence_between_cycles(monkeypatch, tmp_p
     asyncio.run(scheduler.run_once())
     first_forex = len(forex_calls)
     asyncio.run(scheduler.run_once())
-    assert first_forex == 14  # six FX pairs plus XAG/USD silver, two timeframes
+    assert first_forex == 16  # six FX pairs plus XAU/USD and XAG/USD metals, two timeframes
     assert len(forex_calls) == first_forex  # deferred: no extra credits spent
     assert len(binance_calls) == 16  # crypto is unaffected by the forex cadence
     assert scheduler.monitoring_status()["forex_status"] == "deferred"
@@ -93,7 +93,7 @@ def test_budget_denial_is_an_expected_outcome_not_a_failed_cycle(monkeypatch, tm
     assert result["status"] == "completed"
     status = scheduler.monitoring_status()
     assert status["forex_status"] == "budget_exhausted"
-    assert status["last_cycle"]["budget_denied"] == 7
+    assert status["last_cycle"]["budget_denied"] == 8
     assert status["last_cycle"]["failed"] == 0
     assert status["failed_instrument_count"] == 0
     assert repo.market_status(source="twelvedata_fx", symbol="EUR/USD",

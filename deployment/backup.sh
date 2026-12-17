@@ -2,7 +2,7 @@
 # Consistent SQLite backup + verification + retention pruning.
 # Run as the `bankrupt` user from cron/systemd (see backup.timer).
 # Environment comes from the systemd unit; for a manual run:
-#   sudo -u bankrupt env $(cat /etc/bankrupt-ai/backend.env | xargs) ./backup.sh
+#   sudo -u bankrupt bash -c 'set -a; . /etc/bankrupt-ai/backend.env; set +a; /opt/bankrupt-ai/deployment/backup.sh'
 set -euo pipefail
 
 BACKEND_DIR="${BACKEND_DIR:-/opt/bankrupt-ai/backend}"

@@ -134,3 +134,30 @@ def test_search_does_not_wait_for_optional_market_enrichment():
         assert results[0].current_price is None and results[0].data_status == "unavailable"
         assert [call[0] for call in client.calls] == ["https://api.coingecko.com/api/v3/search"]
     asyncio.run(run())
+
+
+def test_concurrent_reads_of_same_cache_key_share_one_provider_call():
+    async def run():
+        calls = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowClient:
+            async def get_json(self, url, *, params, headers=None):
+                calls.append(url)
+                started.set()
+                await release.wait()
+                return {"symbols": [{"symbol": "XAUTUSDT", "status": "TRADING",
+                                     "isSpotTradingAllowed": True}]}
+
+        registry = InstrumentRegistry(http_client=SlowClient())
+        first = asyncio.create_task(registry.binance_spot_symbols(now=NOW))
+        second = asyncio.create_task(registry.tokenized_metals(now=NOW))
+        await started.wait()
+        await asyncio.sleep(0.01)
+        release.set()
+        listed, metals = await asyncio.gather(first, second)
+        assert len(calls) == 1
+        assert "XAUTUSDT" in listed
+        assert metals[0].provider_symbol == "XAUT/USDT"
+    asyncio.run(run())

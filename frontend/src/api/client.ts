@@ -1,4 +1,4 @@
-import type { AuditEntry, AuthSession, AuthUser, CandleIndicators, CandleResponse, ChartSignalMarker, Decision, ForexMarketSession, HorizonDirection, HorizonHistory, HorizonKey, HorizonOverview, HorizonPrediction, Instrument, LifecycleEvent, MarketCandle, MarketDataSource, MarketDataSources, MarketMover, MarketMovers, MarketPrediction, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, MarketTimeframes, NewsEvent, NewsStatus, OperationalHealth, Page, PredictionDirection, PredictionHistory, PredictionOverview, PredictionPerformance, ProviderBudgetStatus, ProviderRequestMetrics, Quote, QuoteResponse, QuoteStatus, ScanConditionStat, ScannerAssetClass, ScannerCoverageBucket, ScannerItem, ScannerResponse, SignalDetail,
+import type { AuditEntry, AuthSession, AuthUser, CandleIndicators, CandleResponse, ChartSignalMarker, Decision, ForexMarketSession, HorizonDirection, HorizonHistory, HorizonKey, HorizonOverview, HorizonPrediction, Instrument, LifecycleEvent, MarketCandle, MarketCollectionItem, MarketCollectionResponse, MarketDataSource, MarketDataSources, MarketMover, MarketMovers, MarketPrediction, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, MarketTimeframes, NewsEvent, NewsStatus, OperationalHealth, Page, PredictionDirection, PredictionHistory, PredictionOverview, PredictionPerformance, ProviderBudgetStatus, ProviderRequestMetrics, Quote, QuoteResponse, QuoteStatus, ScanConditionStat, ScannerAssetClass, ScannerCoverageBucket, ScannerItem, ScannerResponse, SignalDetail,
   SignalScanStatus, SignalPublication, SignalRecord, SignalScanDiagnostics, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleStorageStatus, WhaleTradeSummary, WhaleWallet } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
@@ -241,6 +241,75 @@ const SCANNER_CLASSES = new Set(['crypto', 'forex', 'metals']);
 const SCANNER_STATUSES = new Set(['generated', 'rejected', 'skipped', 'failed', 'unavailable',
   'market_closed', 'budget_denied', 'cooldown', 'quote_unavailable', 'entry_invalidated']);
 
+function validateMarketCollection(value: unknown): MarketCollectionResponse {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !isObject(value.coverage) ||
+      !isString(value.note) || !Array.isArray(value.items) ||
+      !(value.latest_cycle === null || isObject(value.latest_cycle))) {
+    throw new Error('Invalid market collection');
+  }
+  const coverage = value.coverage;
+  if (!isObject(coverage.classes) || !Number.isInteger(coverage.instruments) ||
+      (coverage.instruments as number) < 0 || !isTimestamp(coverage.as_of)) {
+    throw new Error('Invalid market collection coverage');
+  }
+  const classCoverage: Record<string, MarketCollectionResponse['coverage']['classes'][string]> = {};
+  for (const [name, bucket] of Object.entries(coverage.classes)) {
+    if (!isObject(bucket) ||
+        ['instruments', 'collected', 'unavailable', 'stale']
+          .some((field) => !Number.isInteger(bucket[field]) || (bucket[field] as number) < 0)) {
+      throw new Error('Invalid market collection class coverage');
+    }
+    const optionalCount = (field: string) => {
+      const count = bucket[field] ?? 0;
+      if (!Number.isInteger(count) || (count as number) < 0) {
+        throw new Error('Invalid market collection class coverage');
+      }
+      return count as number;
+    };
+    classCoverage[name] = {
+      instruments: bucket.instruments as number,
+      collected: bucket.collected as number,
+      partial: optionalCount('partial'),
+      unavailable: bucket.unavailable as number,
+      stale: bucket.stale as number,
+      failed: optionalCount('failed'),
+    };
+  }
+  if (value.is_stale !== undefined && typeof value.is_stale !== 'boolean') {
+    throw new Error('Invalid market collection freshness');
+  }
+  if (value.status !== undefined && !isString(value.status)) {
+    throw new Error('Invalid market collection status');
+  }
+  if (value.last_error_type !== undefined && !isNullableString(value.last_error_type)) {
+    throw new Error('Invalid market collection error');
+  }
+  if (value.data_age_seconds !== undefined && !isNullableNumber(value.data_age_seconds)) {
+    throw new Error('Invalid market collection age');
+  }
+  const items = value.items.map((row): MarketCollectionItem => {
+    if (!isObject(row) || !isString(row.symbol) || !isString(row.market_type) ||
+        !isString(row.asset_class) || !isString(row.provider) || !isString(row.status) ||
+        !isString(row.updated_at) || !isNullableString(row.instrument_id) ||
+        !isNullableString(row.reason) || !isNullableTimestamp(row.candles_as_of) ||
+        !isNullableNumber(row.price) || !isNullableNumber(row.change_24h_percent) ||
+        !isNullableNumber(row.volume_24h) || !isNullableNumber(row.volatility_percent) ||
+        !isNullableNumber(row.liquidity_usd) || !isNullableNumber(row.data_age_seconds) ||
+        !isNullableNumber(row.freshness_seconds)) {
+      throw new Error('Invalid market collection item');
+    }
+    return row as unknown as MarketCollectionItem;
+  });
+  return { checked_at: value.checked_at as string,
+    status: (value.status as string | undefined) ?? 'empty',
+    is_stale: (value.is_stale as boolean | undefined) ?? false,
+    data_age_seconds: (value.data_age_seconds as number | null | undefined) ?? null,
+    last_error_type: (value.last_error_type as string | null | undefined) ?? null,
+    coverage: { ...coverage, classes: classCoverage } as MarketCollectionResponse['coverage'],
+    latest_cycle: value.latest_cycle as MarketCollectionResponse['latest_cycle'],
+    items, note: value.note as string };
+}
+
 function validateScanner(value: unknown): ScannerResponse {
   if (!isObject(value) || !isTimestamp(value.checked_at) || !Array.isArray(value.items) ||
       typeof value.truncated !== 'boolean' || !isString(value.note) || !isObject(value.coverage) ||
@@ -300,7 +369,8 @@ function validateOperationalHealth(value: unknown): OperationalHealth {
   if (!isObject(value) || !isTimestamp(value.checked_at) || !isObject(value.backend) || !isString(value.backend.status) ||
       !isObject(value.databases) || !Object.values(value.databases).every(isString) || !isObject(value.jobs) ||
       !isObject(value.jobs.signals) || !isObject(value.jobs.news) || !isObject(value.jobs.whales) ||
-      !isObject(value.jobs.market_snapshots) || !isObject(value.market_data) || !isObject(value.market_data.source_status_counts)) {
+      !isObject(value.jobs.market_snapshots) || !isObject(value.jobs.predictions) ||
+      !isObject(value.jobs.market_collection) || !isObject(value.market_data) || !isObject(value.market_data.source_status_counts)) {
     throw new Error('Invalid operational health');
   }
   const signal = value.jobs.signals;
@@ -325,6 +395,30 @@ function validateOperationalHealth(value: unknown): OperationalHealth {
       !isNullableTimestamp(snapshot.last_attempt_at) || !isNullableNumber(snapshot.result_age_seconds) ||
       !Number.isInteger(snapshot.cached_symbol_count) || !Number.isInteger(snapshot.symbols_with_last_error)) {
     throw new Error('Invalid snapshot health');
+  }
+  const predictions = value.jobs.predictions;
+  if (typeof predictions.enabled !== 'boolean' || !isString(predictions.availability) ||
+      !isString(predictions.mode) || !isNullableNumber(predictions.refresh_interval_seconds) ||
+      !(predictions.scheduler === null || isUnknownRecord(predictions.scheduler)) ||
+      !Number.isInteger(predictions.stored) || !Number.isInteger(predictions.horizon_stored) ||
+      !(predictions.last_refresh === null || isUnknownRecord(predictions.last_refresh)) ||
+      !(predictions.last_horizon_refresh === null || isUnknownRecord(predictions.last_horizon_refresh)) ||
+      !(predictions.last_horizon_evaluation === null || isUnknownRecord(predictions.last_horizon_evaluation)) ||
+      typeof predictions.calibration_available !== 'boolean' ||
+      !isNullableString(predictions.calibration_generated_at)) {
+    throw new Error('Invalid prediction automation health');
+  }
+  const collection = value.jobs.market_collection;
+  if (!isString(collection.mode) || !isString(collection.status) ||
+      !isNullableTimestamp(collection.last_success_at) || !isNullableTimestamp(collection.last_attempt_at) ||
+      !isNullableNumber(collection.result_age_seconds) || !Number.isInteger(collection.collected_count) ||
+      !Number.isInteger(collection.partial_count) || !Number.isInteger(collection.stale_count) ||
+      !Number.isInteger(collection.failed_count) || !Number.isInteger(collection.unavailable_count) ||
+      !Number.isInteger(collection.universe_discovered) || !Number.isInteger(collection.universe_supported) ||
+      typeof collection.stale_after_seconds !== 'number' || typeof collection.is_stale !== 'boolean' ||
+      !isNullableString(collection.last_error_type) || typeof collection.enabled !== 'boolean' ||
+      typeof collection.running !== 'boolean' || !isString(collection.availability)) {
+    throw new Error('Invalid market collection health');
   }
   const exchanges = whales.exchanges.map((entry) => validateWhaleHealth({ enabled: whales.enabled,
     availability: whales.availability, last_error_type: whales.last_error_type, items: [entry] }).items[0]!);
@@ -785,6 +879,9 @@ export const api = {
   scanner: (market?: ScannerAssetClass | 'all', options: RequestOptions = {}) =>
     getJson<ScannerResponse>('/scanner', validateScanner,
       { market: market && market !== 'all' ? market : undefined }, options.signal),
+  marketCollection: (market?: ScannerAssetClass, limit?: number, options: RequestOptions = {}) =>
+    getJson<MarketCollectionResponse>('/market/collection', validateMarketCollection,
+      { market, limit }, options.signal),
   signalDetail: (signalId: string, options: RequestOptions = {}) =>
     getJson<SignalDetail>(`/signals/${encodeURIComponent(signalId)}`, validateSignalDetail, undefined, options.signal),
   marketQuotes: (symbols: string[], market: 'crypto' | 'forex' | 'auto' = 'auto', options: RequestOptions = {}) =>

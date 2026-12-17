@@ -53,6 +53,9 @@ Thumbs.db
 backtest-artifacts/
 research-artifacts/
 
+# Local UI screenshots (never committed)
+screenshots/
+
 # SQLite runtime files and backup checksums
 *.sqlite3-wal
 *.sqlite3-shm

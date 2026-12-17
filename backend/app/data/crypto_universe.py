@@ -161,9 +161,15 @@ class CryptoUniverse:
                 and current - self._snapshot.as_of < self.refresh_interval):
             return self._snapshot
         try:
-            coins = await self.registry.crypto_top(now=current)
-            listed = await self.registry.binance_spot_symbols(now=current)
-            metals_instruments = await self.registry.tokenized_metals(now=current)
+            # The three registry reads are independent (and cache-backed), so run
+            # them together. A cold first cycle previously paid three sequential
+            # timeout budgets before any symbol was scanned.
+            import asyncio as _asyncio
+            coins, listed, metals_instruments = await _asyncio.gather(
+                self.registry.crypto_top(now=current),
+                self.registry.binance_spot_symbols(now=current),
+                self.registry.tokenized_metals(now=current),
+            )
         except Exception as exc:
             self.last_error_type = type(exc).__name__
             if self._snapshot is not None:

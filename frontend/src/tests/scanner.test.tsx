@@ -1,10 +1,10 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
-import type { ScannerResponse } from '../api/contracts';
+import type { MarketCollectionResponse, ScannerResponse } from '../api/contracts';
 import { ScannerPage } from '../pages/ScannerPage';
 
-vi.mock('../api/client', () => ({ api: { scanner: vi.fn() } }));
+vi.mock('../api/client', () => ({ api: { scanner: vi.fn(), marketCollection: vi.fn() } }));
 const apiMock = vi.mocked(api);
 
 function response(overrides: Partial<ScannerResponse> = {}): ScannerResponse {
@@ -44,8 +44,36 @@ function response(overrides: Partial<ScannerResponse> = {}): ScannerResponse {
   };
 }
 
+function collection(overrides: Partial<MarketCollectionResponse> = {}): MarketCollectionResponse {
+  return {
+    checked_at: '2026-01-01T00:10:00Z',
+    status: 'available',
+    is_stale: false,
+    data_age_seconds: 120,
+    last_error_type: null,
+    coverage: {
+      instruments: 5, as_of: '2026-01-01T00:10:00Z',
+      classes: {
+        crypto: { instruments: 3, collected: 2, partial: 0, unavailable: 1, stale: 0, failed: 0 },
+        forex: { instruments: 1, collected: 0, partial: 0, unavailable: 1, stale: 0, failed: 0 },
+        metals: { instruments: 1, collected: 1, partial: 0, unavailable: 0, stale: 0, failed: 0 },
+      },
+    },
+    latest_cycle: {
+      cycle_id: 'cycle-1', started_at: '2026-01-01T00:09:30Z',
+      completed_at: '2026-01-01T00:09:58Z', attempted: 5, collected: 3,
+      unavailable: 2, failed: 0, skipped: 0, crypto_collected: 2, forex_collected: 0,
+      metals_collected: 1, universe_discovered: 100, universe_supported: 51, error_type: null,
+    },
+    items: [],
+    note: 'Market collection stores derived metrics. It is not a signal.',
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
   apiMock.scanner.mockResolvedValue(response());
+  apiMock.marketCollection.mockResolvedValue(collection());
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
@@ -53,6 +81,9 @@ describe('multi-market scanner', () => {
   it('shows per-market coverage and one labelled row per instrument', async () => {
     render(<ScannerPage />);
     expect(await screen.findByRole('heading', { name: 'Scanner' })).toBeInTheDocument();
+    const cryptoCollection = await screen.findByLabelText('Crypto collection coverage');
+    expect(within(cryptoCollection).getByText('COLLECTED').parentElement).toHaveTextContent('2');
+    expect(await screen.findByText(/universe 51\/100 supported/)).toBeInTheDocument();
     const cryptoCoverage = await screen.findByLabelText('CRYPTO scan coverage');
     expect(within(cryptoCoverage).getByText('ACTIONABLE').parentElement).toHaveTextContent('1');
     expect(within(cryptoCoverage).getByText('UNAVAILABLE').parentElement).toHaveTextContent('1');
@@ -100,5 +131,72 @@ describe('multi-market scanner', () => {
     expect(await screen.findByText('Scanner results unavailable')).toBeInTheDocument();
     expect(screen.getByText('The API returned HTTP 503.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('shows the empty collection state before any data is collected', async () => {
+    apiMock.marketCollection.mockResolvedValue(collection({
+      status: 'empty', is_stale: false, latest_cycle: null,
+      coverage: { instruments: 0, as_of: '2026-01-01T00:10:00Z', classes: {} },
+    }));
+    render(<ScannerPage />);
+    expect(await screen.findByText('No market data collected yet')).toBeInTheDocument();
+    expect(screen.getByText('No data yet')).toBeInTheDocument();
+  });
+
+  it('shows a stale warning and the last collection error', async () => {
+    apiMock.marketCollection.mockResolvedValue(collection({
+      status: 'stale', is_stale: true, last_error_type: 'StaleMarketData',
+    }));
+    render(<ScannerPage />);
+    expect(await screen.findByText(/Market data is stale/)).toBeInTheDocument();
+    expect(screen.getByText(/Last collection error: StaleMarketData/)).toBeInTheDocument();
+  });
+
+  it('reports collection loading failure without hiding scanner results', async () => {
+    apiMock.marketCollection.mockRejectedValue(new Error('HTTP 503'));
+    render(<ScannerPage />);
+    expect(await screen.findByText('Market collection unavailable')).toBeInTheDocument();
+    expect(screen.getByText('HTTP 503')).toBeInTheDocument();
+    expect(await screen.findByRole('table')).toBeInTheDocument();
+  });
+
+  it('renders collected metrics and keeps stale and missing values honest', async () => {
+    apiMock.marketCollection.mockResolvedValue(collection({
+      items: [
+        { market_type: 'crypto', symbol: 'BTC/USDT', asset_class: 'crypto',
+          instrument_id: null, provider: 'binance_spot', price: 61750,
+          change_24h_percent: 1.8, volume_24h: 12000, volatility_percent: 1.25,
+          liquidity_usd: 750000000, candles_as_of: '2026-01-01T00:00:00Z',
+          data_age_seconds: 600, status: 'collected', reason: null,
+          updated_at: '2026-01-01T00:09:58Z', freshness_seconds: 600 },
+        { market_type: 'forex', symbol: 'EUR/USD', asset_class: 'forex',
+          instrument_id: null, provider: 'twelvedata_fx', price: 1.0842,
+          change_24h_percent: -0.25, volume_24h: null, volatility_percent: null,
+          liquidity_usd: null, candles_as_of: '2026-01-01T00:00:00Z',
+          data_age_seconds: 600, status: 'partial', reason: 'volume_unavailable',
+          updated_at: '2026-01-01T00:09:58Z', freshness_seconds: 600 },
+        { market_type: 'crypto', symbol: 'SOL/USDT', asset_class: 'crypto',
+          instrument_id: null, provider: 'binance_spot', price: null,
+          change_24h_percent: null, volume_24h: null, volatility_percent: null,
+          liquidity_usd: null, candles_as_of: null, data_age_seconds: null,
+          status: 'unavailable', reason: 'no completed candles',
+          updated_at: '2026-01-01T00:09:58Z', freshness_seconds: null },
+      ],
+    }));
+    render(<ScannerPage />);
+    const table = await screen.findByRole('table', { name: 'Collected market metrics' });
+    const btc = within(table).getByText('BTC/USDT').closest('tr')!;
+    expect(within(btc).getByText('Collected')).toBeInTheDocument();
+    expect(btc).toHaveTextContent('61,750');
+    expect(btc).toHaveTextContent('+1.80%');
+    const forex = within(table).getByText('EUR/USD').closest('tr')!;
+    expect(within(forex).getByText('Partial')).toBeInTheDocument();
+    // Missing provider volume and liquidity stay as a dash, never zero or estimated.
+    expect(within(forex).getAllByText('—').length).toBeGreaterThanOrEqual(3);
+    expect(within(forex).getByText('volume unavailable')).toBeInTheDocument();
+    const sol = within(table).getByText('SOL/USDT').closest('tr')!;
+    expect(within(sol).getByText('Unavailable')).toBeInTheDocument();
+    expect(within(sol).getByText('no completed candles')).toBeInTheDocument();
+    expect(screen.getByText(/A dash means the provider does not report that value/)).toBeInTheDocument();
   });
 });

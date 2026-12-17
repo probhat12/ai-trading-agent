@@ -3,6 +3,7 @@
 Reference prices from CoinGecko are discovery metadata only and never candles.
 """
 from __future__ import annotations
+import asyncio
 import os
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -29,22 +30,46 @@ class TTLCache:
 
 class InstrumentRegistry:
     def __init__(self, *, http_client=None, coingecko_api_key: str | None = None, twelvedata_api_key: str | None = None):
-        self.http = http_client or AsyncJSONClient()
+        # Discovery lists can be large; one retry and a short deadline keep a
+        # cold start bounded while cached refreshes stay fast.
+        self.http = http_client or AsyncJSONClient(timeout=10.0, max_retries=1, backoff_cap=2.0, deadline_seconds=25.0)
         self.owns_http = http_client is None
         self.cg_key = coingecko_api_key or os.getenv("COINGECKO_DEMO_API_KEY")
         self.td_key = twelvedata_api_key or os.getenv("TWELVEDATA_API_KEY")
         self.cache = TTLCache()
+        # Concurrent cold reads of the same cache key share one provider call.
+        self._inflight: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Task]] = {}
 
     def _cg_headers(self):
         return {"x-cg-demo-api-key": self.cg_key} if self.cg_key else None
+
+    async def _fetch(self, key: str, url: str, *, params: dict, ttl: timedelta, headers, current: datetime):
+        value = await self.http.get_json(url, params=params, headers=headers)
+        self.cache.put(key, value, current)
+        return value
 
     async def _get(self, key: str, url: str, *, params: dict, ttl: timedelta, headers=None, now=None):
         current = now or datetime.now(timezone.utc)
         cached = self.cache.get(key, ttl, current)
         if cached is not None: return cached
-        value = await self.http.get_json(url, params=params, headers=headers)
-        self.cache.put(key, value, current)
-        return value
+        loop = asyncio.get_running_loop()
+        entry = self._inflight.get(key)
+        if entry is not None and entry[0] is loop and not entry[1].done():
+            # A concurrent caller is already fetching this key; reuse its result.
+            return await asyncio.shield(entry[1])
+        task = asyncio.create_task(self._fetch(
+            key, url, params=params, ttl=ttl, headers=headers, current=current))
+        self._inflight[key] = (loop, task)
+        def _cleanup(done, flight_key=key, flight_loop=loop):
+            try:
+                done.exception()
+            except BaseException:
+                pass
+            active = self._inflight.get(flight_key)
+            if active is not None and active[0] is flight_loop and active[1] is done:
+                self._inflight.pop(flight_key, None)
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     async def crypto_top(self, *, now=None) -> list[Instrument]:
         current = now or datetime.now(timezone.utc)

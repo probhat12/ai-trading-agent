@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import type { ScannerAssetClass, ScannerItem, ScannerResponse } from '../api/contracts';
+import type { MarketCollectionItem, MarketCollectionResponse, ScannerAssetClass, ScannerItem, ScannerResponse } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
 // The scanner only changes after a completed candle window, so poll gently.
@@ -68,8 +68,111 @@ function ScanRow({ item }: { item: ScannerItem }) {
   </tr>;
 }
 
+const COLLECTION_STATUS_LABELS: Record<string, string> = {
+  available: 'Collecting', stale: 'Data stale', degraded: 'Degraded',
+  unavailable: 'Unavailable', empty: 'No data yet',
+};
+
+const ITEM_STATUS_LABELS: Record<string, string> = {
+  collected: 'Collected', partial: 'Partial', stale: 'Stale',
+  failed: 'Failed', unavailable: 'Unavailable',
+};
+
+function itemTone(status: string) {
+  if (status === 'collected') return 'tag tone-good';
+  if (status === 'partial' || status === 'stale') return 'tag tone-warn';
+  return 'tag tone-muted';
+}
+
+function formatMetric(value: number | null, options?: Intl.NumberFormatOptions) {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return new Intl.NumberFormat(undefined, options ?? { maximumSignificantDigits: 7 }).format(value);
+}
+
+function formatChange(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value > 0 ? '+' : ''}${value.toFixed(2)}%`;
+}
+
+function CollectionRow({ item }: { item: MarketCollectionItem }) {
+  return <tr>
+    <td><strong>{item.symbol}</strong><small>{CLASS_LABELS[item.asset_class] ?? item.asset_class} · {item.provider}</small></td>
+    <td><span className={itemTone(item.status)}>{ITEM_STATUS_LABELS[item.status] ?? item.status.replaceAll('_', ' ')}</span>
+      {item.reason && <small>{item.reason.replaceAll('_', ' ')}</small>}
+      {item.status !== 'collected' && !item.reason && <small>not counted as fresh collected data</small>}</td>
+    <td>{formatMetric(item.price)}</td>
+    <td>{formatChange(item.change_24h_percent)}</td>
+    <td>{formatMetric(item.volume_24h, { notation: 'compact', maximumFractionDigits: 2 })}</td>
+    <td>{item.volatility_percent === null ? '—' : `${item.volatility_percent.toFixed(2)}%`}</td>
+    <td>{formatMetric(item.liquidity_usd, { style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 2 })}</td>
+    <td>{formatTimestamp(item.candles_as_of)}</td>
+  </tr>;
+}
+
+function collectionTone(status: string) {
+  if (status === 'available') return 'tag tone-good';
+  if (status === 'stale' || status === 'degraded') return 'tag tone-warn';
+  return 'tag tone-muted';
+}
+
+function CollectionCard({ data }: { data: MarketCollectionResponse }) {
+  const cycle = data.latest_cycle;
+  const status = data.status || 'empty';
+  const instrumentLabel = data.coverage.instruments === 1 ? 'instrument' : 'instruments';
+  const stale = data.is_stale || status === 'stale';
+  return <div className="panel" aria-label="Market collection">
+    <div className="panel-heading"><div><span className="eyebrow">MARKET COLLECTION</span>
+      <h2>{data.coverage.instruments === 0
+        ? 'No market data collected yet'
+        : `${data.coverage.instruments} ${instrumentLabel} tracked`}</h2></div>
+      <div className="collection-status">
+        <span className={collectionTone(status)}>{COLLECTION_STATUS_LABELS[status] ?? status.replaceAll('_', ' ')}</span>
+        <span className="count-chip">{formatTimestamp(cycle?.completed_at ?? data.checked_at)}</span>
+      </div>
+    </div>
+    {data.coverage.instruments > 0 && <div className="scanner-coverage">
+      {Object.entries(data.coverage.classes).map(([name, bucket]) =>
+        <div key={name} className="scan-summary" aria-label={`${CLASS_LABELS[name] ?? name} collection coverage`}>
+          <div><small>{(CLASS_LABELS[name] ?? name).toUpperCase()}</small><strong>{bucket.instruments}</strong></div>
+          <div><small>COLLECTED</small><strong>{bucket.collected}</strong></div>
+          <div><small>PARTIAL</small><strong>{bucket.partial}</strong></div>
+          <div><small>STALE</small><strong>{bucket.stale}</strong></div>
+          <div><small>FAILED</small><strong>{bucket.failed}</strong></div>
+          <div><small>UNAVAILABLE</small><strong>{bucket.unavailable}</strong></div>
+        </div>)}
+    </div>}
+    {stale && <p className="panel-footnote" role="status">
+      Market data is stale. The last completed candle timestamp is not fresh enough to count as collected data.
+    </p>}
+    {data.last_error_type && <p className="panel-footnote">
+      Last collection error: {data.last_error_type}.
+    </p>}
+    {cycle && <p className="panel-footnote">
+      Last cycle: {cycle.collected} collected from {cycle.attempted} attempted · unavailable: {cycle.unavailable} · failed: {cycle.failed} · skipped: {cycle.skipped}
+      {cycle.error_type ? ` · error: ${cycle.error_type}` : ''}
+      {cycle.universe_discovered > 0 ? ` · universe ${cycle.universe_supported}/${cycle.universe_discovered} supported` : ''}
+    </p>}
+    {data.items.length > 0 && <>
+      <div className="table-scroll"><table className="admin-table" aria-label="Collected market metrics">
+        <thead><tr>
+          <th scope="col">Instrument</th><th scope="col">Status</th><th scope="col">Price</th>
+          <th scope="col">24h change</th><th scope="col">24h volume</th>
+          <th scope="col">Volatility</th><th scope="col">Est. liquidity</th>
+          <th scope="col">Data as of</th>
+        </tr></thead>
+        <tbody>{data.items.map((item) => <CollectionRow key={`${item.market_type}:${item.symbol}`} item={item} />)}</tbody>
+      </table></div>
+      <p className="panel-footnote">Metrics come from completed scheduler candles. A dash means the provider does not report that value; it is never estimated. Stale, partial, failed and unavailable rows are not counted as fresh collected data.</p>
+    </>}
+    <p className="panel-footnote">{data.note}</p>
+  </div>;
+}
+
 export function ScannerPage() {
   const [state, setState] = useState<ScanState>({ status: 'loading' });
+  const [collection, setCollection] = useState<MarketCollectionResponse | null>(null);
+  const [collectionError, setCollectionError] = useState<string | null>(null);
+  const [collectionLoading, setCollectionLoading] = useState(true);
   const [market, setMarket] = useState<ScannerAssetClass | 'all'>('all');
   const [refresh, setRefresh] = useState(0);
 
@@ -83,6 +186,28 @@ export function ScannerPage() {
       .catch((error: unknown) => { if (active) setState({ status: 'error', error }); });
     const timer = window.setInterval(() => setRefresh((value) => value + 1), REFRESH_MS);
     return () => { active = false; window.clearInterval(timer); };
+  }, [market, refresh]);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof api.marketCollection !== 'function') {
+      setCollectionLoading(false);
+      return;
+    }
+    setCollectionLoading(true);
+    api.marketCollection(market === 'all' ? undefined : market)
+      .then((data) => {
+        if (!active) return;
+        setCollection(data);
+        setCollectionError(null);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setCollection(null);
+        setCollectionError(error instanceof Error ? error.message : 'Market collection status is unavailable.');
+      })
+      .finally(() => { if (active) setCollectionLoading(false); });
+    return () => { active = false; };
   }, [market, refresh]);
 
   const data = state.status === 'ready' ? state.data : null;
@@ -112,6 +237,13 @@ export function ScannerPage() {
         <input readOnly value={formatTimestamp(data?.scan_completed_at)} />
       </label>
     </div>
+
+    {collectionLoading && !collection
+      ? <div className="panel"><LoadingState label="Loading market collection" /></div>
+      : collectionError
+        ? <div className="panel"><ErrorState title="Market collection unavailable"
+            detail={collectionError} onRetry={reload} /></div>
+        : collection ? <CollectionCard data={collection} /> : null}
 
     {state.status === 'loading' ? <div className="panel"><LoadingState label="Loading scanner results" /></div>
       : state.status === 'error' ? <div className="panel"><ErrorState

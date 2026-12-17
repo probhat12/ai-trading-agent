@@ -10,6 +10,7 @@ vi.mock('../api/client', () => ({
     authSession: vi.fn(), authLogin: vi.fn(), authLogout: vi.fn(),
     instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
     latestSignals: vi.fn(), signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), marketMovers: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(), marketQuotes: vi.fn(),
+    predictions: vi.fn(), horizonPredictions: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
 }));
@@ -32,18 +33,29 @@ function renderAt(path = '/') {
   return render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
 }
 
+const healthPayload = { checked_at: '2026-01-01T00:00:00Z', backend: { status: 'healthy' },
+  databases: { authentication: 'available', signals: 'available', market_snapshots: 'available', news: 'available', whales: 'available' },
+  jobs: { signals: { enabled: false, running: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, last_completed_at: null, last_signal_generation_at: null, last_error_type: null, cycle_count: 0, failed_instrument_count: 0, notification_failure_count: 0, last_cycle: null },
+    news: { enabled: false, running: false, scheduler_status: 'disabled', availability: 'disabled', last_success_at: null, result_age_seconds: null, is_stale: false, last_error_type: null },
+    whales: { enabled: false, running: false, availability: 'disabled', last_error_type: null, exchanges: [] },
+    market_snapshots: { mode: 'on_demand', status: 'never_successful', last_success_at: null, last_attempt_at: null, result_age_seconds: null, cached_symbol_count: 0, symbols_with_last_error: 0 },
+    predictions: { enabled: true, availability: 'running', mode: 'scheduler+on_demand', refresh_interval_seconds: 300, scheduler: null, stored: 57, horizon_stored: 171,
+      last_refresh: { checked_at: '2026-01-01T00:00:00Z', updated: 57, skipped: 0, failed: 0, total: 57, last_error_type: null },
+      last_horizon_refresh: { checked_at: '2026-01-01T00:00:00Z', updated: 57, skipped: 0, failed: 0, total: 57, last_error_type: null },
+      last_horizon_evaluation: { pending: 0, evaluated: 0, unavailable: 0, still_pending: 0, fetch_failed: 0 },
+      calibration_available: false, calibration_generated_at: null },
+    market_collection: { mode: 'scheduler', status: 'degraded', last_success_at: '2026-01-01T00:00:00Z', last_attempt_at: '2026-01-01T00:00:00Z', result_age_seconds: 30,
+      collected_count: 57, partial_count: 0, stale_count: 0, failed_count: 8, unavailable_count: 0,
+      universe_discovered: 100, universe_supported: 57, stale_after_seconds: 900, is_stale: false,
+      last_error_type: 'ValueError', enabled: true, running: true, availability: 'degraded', recorded_count: 57 } },
+  market_data: { source_status_counts: { available: 0, stale: 0, unavailable: 0 } } };
+
 beforeEach(() => {
   localValues.clear();
   Object.defineProperty(window, 'localStorage', { configurable: true, value: localStore });
   mocks.authSession.mockResolvedValue({ user: { user_id: 'admin-1', username: 'test-admin', role: 'admin', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'test-csrf' });
   mocks.authLogout.mockResolvedValue(true);
-  mocks.operationalHealth.mockResolvedValue({ checked_at: '2026-01-01T00:00:00Z', backend: { status: 'healthy' },
-    databases: { authentication: 'available', signals: 'available', market_snapshots: 'available', news: 'available', whales: 'available' },
-    jobs: { signals: { enabled: false, running: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, last_completed_at: null, last_signal_generation_at: null, last_error_type: null, cycle_count: 0, failed_instrument_count: 0, notification_failure_count: 0, last_cycle: null },
-      news: { enabled: false, running: false, scheduler_status: 'disabled', availability: 'disabled', last_success_at: null, result_age_seconds: null, is_stale: false, last_error_type: null },
-      whales: { enabled: false, running: false, availability: 'disabled', last_error_type: null, exchanges: [] },
-      market_snapshots: { mode: 'on_demand', status: 'never_successful', last_success_at: null, last_attempt_at: null, result_age_seconds: null, cached_symbol_count: 0, symbols_with_last_error: 0 } },
-    market_data: { source_status_counts: { available: 0, stale: 0, unavailable: 0 } } });
+  mocks.operationalHealth.mockResolvedValue(healthPayload);
   mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
   mocks.newsEvents.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
   mocks.signalDiagnostics.mockResolvedValue({ scan: null, stored_wait_evaluations: 0 });
@@ -52,6 +64,8 @@ beforeEach(() => {
     { symbol: 'BTC/USDT', market: 'crypto', price: 65000, bid: 64999.5, ask: 65000.5, change_pct: 1.2, source: 'binance_spot', timestamp: '2026-01-01T00:00:00Z', received_at: '2026-01-01T00:00:02Z', is_stale: false, status: 'live', reason: null },
     { symbol: 'EUR/USD', market: 'forex', price: 1.0842, bid: null, ask: null, change_pct: null, source: 'twelvedata_fx', timestamp: null, received_at: null, is_stale: true, status: 'unavailable', reason: 'The forex market is closed; no provider request was made.' },
   ] });
+  mocks.predictions.mockResolvedValue({ items: [], count: 0, benchmarks: ['BTC/USDT', 'ETH/USDT'], last_updated: null, calibration: { generated_at: null, symbols: [], available: false }, note: 'Not trading signals.' });
+  mocks.horizonPredictions.mockResolvedValue({ items: [], count: 0, symbols: [], benchmarks: ['BTC/USDT', 'ETH/USDT'], horizons: ['1h', '4h', '24h'], model_version: 'v1', strategy_version: 'frozen', probability: { available: false, note: 'Not calibrated.' }, note: 'Not trading signals.' });
 });
 afterEach(() => { cleanup(); localValues.clear(); vi.clearAllMocks(); });
 
@@ -92,6 +106,32 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByRole('heading', { name: 'Application and provider health' }, { timeout: 5000 })).toBeInTheDocument();
     expect(screen.getByText('never successful')).toBeInTheDocument();
     expect(screen.getByText('signals: available')).toBeInTheDocument();
+    expect(screen.getByText('57 15m rows · 171 horizon rows')).toBeInTheDocument();
+    expect(screen.getByText('57 collected · 8 failed · 0 stale · 0 unavailable')).toBeInTheDocument();
+    expect(screen.getByText('Latest collection error: ValueError')).toBeInTheDocument();
+  });
+
+  it('marks stale market collection and prediction errors as degraded', async () => {
+    setDashboardDefaults();
+    mocks.operationalHealth.mockResolvedValue({
+      ...healthPayload,
+      jobs: {
+        ...healthPayload.jobs,
+        predictions: {
+          ...healthPayload.jobs.predictions,
+          availability: 'unavailable',
+          last_refresh: { checked_at: '2026-01-01T00:00:00Z', updated: 0, skipped: 0, failed: 57, total: 57, error: 'Timeout' },
+        },
+        market_collection: {
+          ...healthPayload.jobs.market_collection,
+          status: 'stale', availability: 'stale', is_stale: true, stale_count: 57, collected_count: 0,
+        },
+      },
+    });
+    renderAt();
+    expect(await screen.findByText('Collected market data is stale.')).toBeInTheDocument();
+    expect(screen.getByText('Latest prediction error: Timeout')).toBeInTheDocument();
+    expect(screen.getAllByText('unavailable').length).toBeGreaterThan(0);
   });
 
   it('shows a recoverable news API error', async () => {

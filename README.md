@@ -330,3 +330,7 @@ See [the Stage 7D guide](docs/stage7d-signal-news-reliability.md) for signal evi
 ## Stage 7E End-to-End Integration & Monitoring
 
 The authenticated `GET /health` response summarizes backend/database liveness separately from signal, GDELT, whale-exchange, and on-demand Binance snapshot status. See [the Stage 7E integration and Android local-server guide](docs/stage7e-integration-monitoring.md) for the data-flow map, scheduler recovery boundaries, persistent storage requirements, monitoring semantics, and final Android checklist. The health endpoint is session-protected; it is not an unauthenticated container probe.
+
+## Market universe and continuous collection
+
+The scheduler dynamically discovers the top 100 eligible cryptocurrencies from CoinGecko, maps each coin to a verified Binance Spot pair, and skips coins with no usable pair or duplicate claim. Major forex pairs and gold/silver references use the existing providers. Market metrics (price, 24h change, volume, volatility and estimated liquidity) are derived from the same completed candles the scheduler already fetches and stored in additive tables in the signal database, without a second scheduler or extra provider calls. `GET /market/collection` and `GET /health` expose collection coverage, freshness and cycle status; the Scanner page shows a collection card. See [docs/market-universe-collection.md](docs/market-universe-collection.md).

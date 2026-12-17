@@ -9,7 +9,10 @@ import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from app.analysis.engine import CONTEXTUAL_CONDITIONS, analyze_contextual_market
 from app.data.crypto_universe import CryptoUniverse
+from app.data.http import AsyncJSONClient
+from app.data.market_collection import asset_class_for, derive_metrics
 from app.data.market_hours import forex_market_state
 from app.data.provider_budget import BudgetExhausted
 from app.data.twelvedata_runtime import MarketClosed, forex_runtime
@@ -18,15 +21,14 @@ from app.predictions.service import assets_from_universe
 from app.signals.publication import PublicationCheck, assess_publication
 from app.signals.service import evaluate_active_market_data, signal_create_from_analysis
 from app.strategies.engine import (
-    CRYPTO_WATCHLIST, DIAGNOSTIC_CONDITIONS, FOREX_WATCHLIST, StrategyConfig,
-    _batch_problem, analyze_market,
+    CRYPTO_WATCHLIST, FOREX_WATCHLIST, StrategyConfig, _batch_problem,
 )
 
 logger = logging.getLogger(__name__)
 
 
 class SignalScheduler:
-    def __init__(self, repository, notifier, *, interval_seconds: float = 300, lease_seconds: int = 180, forex_refresh_seconds: float | None = None, forex_session=None, news_repository=None, news_settings=None, whale_repository=None, whale_settings=None, universe: CryptoUniverse | None = None, max_concurrency: int = 5, signal_cooldown_seconds: float = 0.0, prediction_service=None, prediction_interval_seconds: float = 300.0, quote_service=None):
+    def __init__(self, repository, notifier, *, interval_seconds: float = 300, lease_seconds: int = 180, forex_refresh_seconds: float | None = None, forex_session=None, news_repository=None, news_settings=None, whale_repository=None, whale_settings=None, universe: CryptoUniverse | None = None, collection=None, max_concurrency: int = 5, signal_cooldown_seconds: float = 0.0, prediction_service=None, prediction_interval_seconds: float = 300.0, quote_service=None):
         if interval_seconds <= 0 or lease_seconds <= 0:
             raise ValueError("scheduler intervals must be positive")
         raw_forex_interval = (forex_refresh_seconds if forex_refresh_seconds is not None
@@ -54,12 +56,25 @@ class SignalScheduler:
         # Discovery is injected by the application. Without it the scheduler keeps
         # the historical fixed watchlist, so offline tests never touch a provider.
         self.universe = universe
+        # Continuous market-data collection reuses the same candle requests and
+        # never creates a separate scheduler or extra provider calls.
+        self.collection = collection
+        self._instrument_by_symbol: dict[str, str] = {}
+        self._asset_class_by_symbol: dict[str, str] = {}
+        self._collection_error_type: str | None = None
+        self.last_collection: dict[str, object] | None = None
         # Predictions run after the signal scan and are independent of whether a
         # trade qualifies. They never create, loosen, or alter a signal.
         self.prediction_service = prediction_service
         if prediction_interval_seconds <= 0:
             raise ValueError("prediction refresh interval must be positive")
         self.prediction_interval_seconds = float(prediction_interval_seconds)
+        # One shared BinanceSpot snapshot client per cycle step is not enough:
+        # every symbol used to build (and close) a fresh HTTP client, so each
+        # symbol paid a new TLS handshake on both candle requests. The client is
+        # held on the scheduler and reused for every asset in a cycle.
+        self._binance_http: AsyncJSONClient | None = None
+        self._prediction_timeout_seconds = float(os.getenv("PREDICTION_REFRESH_TIMEOUT_SECONDS", "90"))
         self._last_prediction_refresh_at: datetime | None = None
         self.last_predictions: dict[str, object] | None = None
         self.last_horizons: dict[str, object] | None = None
@@ -68,7 +83,6 @@ class SignalScheduler:
         self._universe_symbols: set[str] = set()
         # Asset class per discovered symbol so tokenized metals are never
         # reported as plain crypto in the scanner output.
-        self._asset_class_by_symbol: dict[str, str] = {}
         self._last_signal_at: dict[str, datetime] = {}
         self.last_universe: dict[str, object] | None = None
         self.last_scan: dict[str, object] | None = None
@@ -236,6 +250,7 @@ class SignalScheduler:
                                          reason_by_symbol))
             except Exception as exc:
                 logger.warning("Scan diagnostics could not be stored: %s", type(exc).__name__)
+            await self._record_collection_cycle(scan_started, results, universe)
             if self.prediction_service is not None:
                 await self._refresh_predictions(universe, datetime.now(timezone.utc))
             try:
@@ -293,6 +308,8 @@ class SignalScheduler:
         self._universe_symbols = {asset.symbol for asset in snapshot.scan_targets()}
         self._asset_class_by_symbol = {asset.symbol: asset.asset_class
                                        for asset in snapshot.scan_targets()}
+        self._instrument_by_symbol = {asset.symbol: asset.instrument_id
+                                      for asset in snapshot.scan_targets()}
         self.last_universe = {"source": snapshot.source, "as_of": snapshot.as_of.isoformat(),
                              "discovered_count": snapshot.top100_count,
                              "supported_count": snapshot.supported_count,
@@ -317,6 +334,12 @@ class SignalScheduler:
                     return symbol, await self._analyze_instrument(symbol, market_type)
                 except Exception as exc:
                     logger.warning("Instrument scan failed for %s: %s", symbol, type(exc).__name__)
+                    await self._record_collection_status(
+                        symbol, market_type, "failed", reason=type(exc).__name__,
+                        error_type=type(exc).__name__,
+                        provider=("binance_spot" if market_type == MarketType.CRYPTO
+                                  else "twelvedata_fx"),
+                        now=datetime.now(timezone.utc))
                     return symbol, "failed"
 
         results = await asyncio.gather(*(one(symbol) for symbol in symbols))
@@ -372,7 +395,7 @@ class SignalScheduler:
     def _aggregate_conditions(entries) -> dict[str, dict[str, object]]:
         """Aggregate per-condition pass/fail counts from one scan cycle."""
         stats = {key: {"label": label, "passed": 0, "failed": 0, "not_evaluated": 0}
-                 for key, label in DIAGNOSTIC_CONDITIONS}
+                 for key, label in CONTEXTUAL_CONDITIONS}
         for entry in entries:
             conditions = entry.get("conditions") or {}
             for key in stats:
@@ -428,20 +451,138 @@ class SignalScheduler:
         self._last_prediction_refresh_at = now
         try:
             assets = assets_from_universe(universe)
-            self.last_predictions = await self.prediction_service.refresh(assets, now=now)
+            # A slow prediction provider must not delay the whole cycle. The
+            # deadline stops the refresh; stored predictions stay valid.
+            self.last_predictions = await asyncio.wait_for(
+                self.prediction_service.refresh(assets, now=now),
+                timeout=self._prediction_timeout_seconds)
             refresh_horizons = getattr(self.prediction_service, "refresh_horizons", None)
             if callable(refresh_horizons):
                 try:
-                    self.last_horizons = await refresh_horizons(assets, now=now)
+                    self.last_horizons = await asyncio.wait_for(
+                        refresh_horizons(assets, now=now),
+                        timeout=self._prediction_timeout_seconds)
                 except Exception as exc:
                     self.last_horizons = {"checked_at": now.isoformat(),
                                           "error": type(exc).__name__}
                     logger.warning("Horizon prediction refresh failed: %s",
                                    type(exc).__name__)
+        except asyncio.TimeoutError:
+            self.last_predictions = {"checked_at": now.isoformat(), "error": "Timeout"}
+            logger.warning("Prediction refresh timed out after %ss", self._prediction_timeout_seconds)
         except Exception as exc:
             self.last_predictions = {"checked_at": now.isoformat(),
                                      "error": type(exc).__name__}
             logger.warning("Prediction refresh failed: %s", type(exc).__name__)
+
+    def _asset_class(self, symbol: str, market_type: MarketType) -> str:
+        """Same category for metrics and cycle counts, including spot metals."""
+        return asset_class_for(symbol, market_type,
+                               self._asset_class_by_symbol.get(symbol))
+
+    async def _record_asset_metrics(self, symbol: str, market_type: MarketType,
+                                    hourly, fifteen, now: datetime) -> None:
+        """Store derived market metrics from candles already fetched for the scan."""
+        if self.collection is None:
+            return
+        try:
+            metrics = derive_metrics(
+                symbol, market_type, asset_class=self._asset_class(symbol, market_type),
+                instrument_id=self._instrument_by_symbol.get(symbol),
+                hourly=hourly, fifteen=fifteen, now=now,
+                stale_after_seconds=getattr(self.collection, "stale_after_seconds", None))
+        except Exception as exc:
+            self._collection_error_type = "MetricsDerivationFailed"
+            logger.warning("Market metrics could not be derived for %s: %s",
+                           symbol, type(exc).__name__)
+            return
+        try:
+            writer = getattr(self.collection, "record_metrics_async", None)
+            if callable(writer):
+                await writer(metrics)
+            else:
+                await asyncio.to_thread(self.collection.record_metrics, metrics)
+        except Exception as exc:
+            self._collection_error_type = "MetricsStorageFailed"
+            # Metrics are supplementary; a storage issue must not fail the scan.
+            logger.warning("Market metrics could not be recorded for %s: %s",
+                           symbol, type(exc).__name__)
+
+    async def _record_collection_status(self, symbol: str, market_type: MarketType,
+                                        status: str, *, reason: str | None,
+                                        error_type: str | None, provider: str,
+                                        now: datetime) -> None:
+        """Record failed/stale/unavailable state so old data is never shown as fresh."""
+        if self.collection is None:
+            return
+        writer = getattr(self.collection, "record_status_async", None)
+        sync_writer = getattr(self.collection, "record_status", None)
+        if not callable(writer) and not callable(sync_writer):
+            return
+        kwargs = dict(
+            market_type=market_type.value, symbol=symbol,
+            asset_class=self._asset_class(symbol, market_type),
+            instrument_id=self._instrument_by_symbol.get(symbol), provider=provider,
+            status=status, reason=reason, error_type=error_type, now=now,
+        )
+        try:
+            if callable(writer):
+                await writer(**kwargs)
+            else:
+                await asyncio.to_thread(sync_writer, **kwargs)
+            if status == "failed" and error_type:
+                # Keep the real provider error for the cycle summary instead of a
+                # generic failure label.
+                self._collection_error_type = error_type
+        except Exception as exc:
+            self._collection_error_type = "StatusStorageFailed"
+            logger.warning("Market collection status could not be recorded for %s: %s",
+                           symbol, type(exc).__name__)
+
+    async def _record_collection_cycle(self, started: datetime, results, universe) -> None:
+        if self.collection is None:
+            return
+        try:
+            counts = self._count_results(results)
+            by_class: dict[str, int] = {}
+            # These statuses all ran on fresh candles, so metrics were recorded.
+            collected_statuses = {"generated", "rejected", "unavailable",
+                                  "quote_unavailable", "entry_invalidated"}
+            for symbol, status in results:
+                if status not in collected_statuses:
+                    continue
+                market_type = (MarketType.FOREX if symbol in FOREX_WATCHLIST
+                               else MarketType.CRYPTO)
+                asset_class = self._asset_class(symbol, market_type)
+                by_class[asset_class] = by_class.get(asset_class, 0) + 1
+            collected = sum(by_class.values())
+            unavailable = len(results) - collected
+            cycle_error = self._collection_error_type
+            if cycle_error is None and counts["failed"] > 0:
+                cycle_error = "ProviderRequestFailed"
+            self._collection_error_type = None
+            kwargs = dict(
+                started_at=started, completed_at=datetime.now(timezone.utc),
+                attempted=len(results), collected=collected,
+                unavailable=unavailable - counts["failed"] - counts["market_closed"] - counts["budget_denied"],
+                failed=counts["failed"],
+                skipped=counts["market_closed"] + counts["budget_denied"],
+                crypto_collected=by_class.get("crypto", 0),
+                forex_collected=by_class.get("forex", 0),
+                metals_collected=by_class.get("metals", 0),
+                universe_discovered=(universe.top100_count if universe is not None else 0),
+                universe_supported=(universe.supported_count if universe is not None else 0),
+                error_type=cycle_error,
+            )
+            writer = getattr(self.collection, "record_cycle_async", None)
+            if callable(writer):
+                cycle_id = await writer(**kwargs)
+            else:
+                cycle_id = await asyncio.to_thread(self.collection.record_cycle, **kwargs)
+            self.last_collection = {"cycle_id": cycle_id, "collected": collected,
+                                    "attempted": len(results), "error_type": cycle_error}
+        except Exception as exc:
+            logger.warning("Market collection cycle could not be recorded: %s", type(exc).__name__)
 
     def _forex_refresh_due(self, now: datetime) -> bool:
         if self.last_forex_refresh_at is None:
@@ -463,8 +604,30 @@ class SignalScheduler:
                 "forex_status": self.last_forex_status,
                 "last_scan": self.last_scan,
                 "last_universe": self.last_universe,
+                "last_collection": (self.collection.status() if self.collection is not None
+                                    else self.last_collection),
                 "predictions": self.last_predictions,
                 "horizon_predictions": self.last_horizons}
+
+    def _fresh_news_headlines(self, symbol: str, market_type: MarketType, now: datetime) -> tuple[str, ...]:
+        """Return fresh instrument-matched titles for the contextual analyst."""
+        if market_type != MarketType.CRYPTO:
+            return ()
+        base = symbol.split("/", 1)[0].upper()
+        news_ids = {"BTC": "coingecko:bitcoin", "ETH": "coingecko:ethereum",
+                    "SOL": "coingecko:solana", "BNB": "coingecko:binancecoin"}
+        news_id = news_ids.get(base)
+        if not (self.news_repository is not None and self.news_settings is not None
+                and self.news_settings.enabled and news_id):
+            return ()
+        try:
+            items, _ = self.news_repository.list_events(now=now,
+                stale_after_hours=self.news_settings.stale_after_hours,
+                instrument_id=news_id, freshness="fresh", since=now-timedelta(hours=6), limit=3)
+            return tuple(item.title for item in items)
+        except Exception as exc:
+            logger.warning("News headlines unavailable for %s: %s", symbol, type(exc).__name__)
+            return ()
 
     def _external_context(self, symbol: str, market_type: MarketType, now: datetime) -> tuple[str, ...]:
         """Append bounded, fresh context. This data never changes the rule decision or plan."""
@@ -530,6 +693,20 @@ class SignalScheduler:
                     logger.warning("Whale context unavailable for %s: %s", symbol, type(exc).__name__)
         return tuple(context)
 
+    @staticmethod
+    async def _fetch_pair(first, second):
+        """Await two independent candle reads; surface the first failure in order."""
+        results = await asyncio.gather(first, second, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results[0], results[1]
+
+    async def _shared_binance_http(self) -> AsyncJSONClient:
+        if self._binance_http is None:
+            self._binance_http = AsyncJSONClient(timeout=10.0, max_retries=1, backoff_cap=2.0, deadline_seconds=25.0)
+        return self._binance_http
+
     async def _analyze_instrument(self, symbol: str, market_type: MarketType):
         # A per-symbol cooldown avoids re-downloading the same candles every cycle.
         # The durable per-candle dedupe key remains the final idempotency guard.
@@ -547,27 +724,43 @@ class SignalScheduler:
         try:
             if market_type == MarketType.CRYPTO:
                 from app.data.binance import BinanceMarketData
-                adapter = BinanceMarketData()
-                hourly = await adapter.fetch_klines(symbol, "1h", limit=size, completed_only=True)
-                fifteen = await adapter.fetch_klines(symbol, "15m", limit=size, completed_only=True)
+                try:
+                    adapter = BinanceMarketData(http_client=await self._shared_binance_http())
+                except TypeError:
+                    adapter = BinanceMarketData()
+                # Both timeframes are independent reads of the same symbol, so
+                # fetch them together. Same request count, half the wait.
+                hourly, fifteen = await self._fetch_pair(
+                    adapter.fetch_klines(symbol, "1h", limit=size, completed_only=True),
+                    adapter.fetch_klines(symbol, "15m", limit=size, completed_only=True))
             else:
                 # Shared governor: market-hours gate, completed-window cache and the
                 # centralized Twelve Data budget all apply before any HTTP request.
                 adapter = forex_runtime()
-                hourly = await adapter.fetch_candles(symbol, "1h", outputsize=size, completed_only=True)
-                fifteen = await adapter.fetch_candles(symbol, "15m", outputsize=size, completed_only=True)
+                hourly, fifteen = await self._fetch_pair(
+                    adapter.fetch_candles(symbol, "1h", outputsize=size, completed_only=True),
+                    adapter.fetch_candles(symbol, "15m", outputsize=size, completed_only=True))
             current = datetime.now(timezone.utc)
             for batch, timeframe, max_age in ((hourly, "1h", config.max_age_1h),
                                               (fifteen, "15m", config.max_age_15m)):
                 issue = _batch_problem(batch, symbol=symbol, market_type=market_type,
                                        timeframe=timeframe, now=current, max_age=max_age)
                 if issue or len(batch.candles) < config.minimum_bars:
+                    problem = issue or "insufficient completed candle history"
+                    stale = bool(issue and "stale" in issue)
                     self.repository.record_market_status(source=source, symbol=symbol,
                         market_type=market_type, timeframe=timeframe,
-                        availability="stale" if issue and "stale" in issue else "unavailable",
+                        availability="stale" if stale else "unavailable",
                         as_of=batch.candles[-1].close_time if batch.candles else None,
                         received_at=batch.candles[-1].received_at if batch.candles else None,
-                        reason=issue or "insufficient completed candle history", now=current)
+                        reason=problem, now=current)
+                    await self._record_collection_status(
+                        symbol, market_type, "stale" if stale else "unavailable",
+                        reason=problem,
+                        error_type=("StaleMarketData" if stale else
+                                    "InsufficientCandleHistory" if not issue else
+                                    "MarketDataUnavailable"),
+                        provider=source, now=current)
                     return "skipped"
             if hourly.candles[-1].source != fifteen.candles[-1].source:
                 for timeframe, batch in (("1h", hourly), ("15m", fifteen)):
@@ -576,25 +769,37 @@ class SignalScheduler:
                         market_type=market_type, timeframe=timeframe, availability="unavailable",
                         as_of=latest.close_time, received_at=latest.received_at,
                         reason="required timeframes use different providers", now=current)
+                await self._record_collection_status(
+                    symbol, market_type, "unavailable",
+                    reason="required timeframes use different providers",
+                    error_type="ProviderMismatch", provider=source, now=current)
                 return "skipped"
             for timeframe, batch in (("1h", hourly), ("15m", fifteen)):
                 latest = batch.candles[-1]
                 self.repository.record_market_status(source=source, symbol=symbol,
                     market_type=market_type, timeframe=timeframe, availability="available",
                     as_of=latest.close_time, received_at=latest.received_at, now=current)
+            await self._record_asset_metrics(symbol, market_type, hourly, fifteen, current)
             analysis_kwargs = {"hourly": hourly, "fifteen_minute": fifteen, "now": current}
             if market_type == MarketType.CRYPTO and symbol not in CRYPTO_WATCHLIST:
                 # Dynamically discovered symbols are validated against the last
                 # refreshed supported universe instead of a hard-coded list.
                 analysis_kwargs["universe"] = self._universe_symbols
-            analysis = analyze_market(**analysis_kwargs)
+            headlines = self._fresh_news_headlines(symbol, market_type, current)
+            if headlines:
+                analysis_kwargs["news_context"] = headlines
+            analysis = analyze_contextual_market(**analysis_kwargs)
             analysis = replace(analysis, reasons=analysis.reasons + self._external_context(symbol, market_type, current))
             if self._cycle_diagnostics is not None:
+                # Show the decision reason, not the generic first trace line.
+                contextual = getattr(analysis, "contextual", None)
+                reason_text = (getattr(contextual, "decision_reason", None)
+                               or (analysis.reasons[0] if analysis.reasons else None))
                 self._cycle_diagnostics.append({
                     "symbol": symbol,
                     "market_type": market_type.value,
                     "direction": analysis.direction.value,
-                    "reason": analysis.reasons[0] if analysis.reasons else None,
+                    "reason": reason_text,
                     "failed_condition": analysis.failed_condition or next(
                         (check.key for check in analysis.diagnostics if check.status == "failed"), None),
                     "conditions": {check.key: check.status for check in analysis.diagnostics},
@@ -631,6 +836,9 @@ class SignalScheduler:
             for timeframe in ("1h", "15m"):
                 self.repository.record_market_status(source=source, symbol=symbol, market_type=market_type,
                     timeframe=timeframe, availability="unavailable", reason=type(exc).__name__, now=when)
+            await self._record_collection_status(
+                symbol, market_type, "failed", reason=type(exc).__name__,
+                error_type=type(exc).__name__, provider=source, now=when)
             return "failed"
         finally:
             if adapter is not None:

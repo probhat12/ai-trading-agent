@@ -5,6 +5,7 @@ import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { InstrumentSearch } from '../components/InstrumentSearch';
 import { InstrumentWatchlist, type WatchlistResolution } from '../components/InstrumentWatchlist';
 import { StatusStrip } from '../components/StatusStrip';
+import { LivePredictionSummary } from '../components/LivePredictionSummary';
 import { useInstrumentWatchlist } from '../hooks/useInstrumentWatchlist';
 
 interface DashboardData {
@@ -79,7 +80,7 @@ function ageLabel(seconds: number | null) {
 }
 
 function statusTone(value: string) {
-  if (['available', 'supported', 'live', 'active', 'target_reached'].includes(value)) return 'tone-good';
+  if (['available', 'supported', 'live', 'active', 'running', 'target_reached'].includes(value)) return 'tone-good';
   if (['stale', 'degraded', 'indicative', 'discoverable'].includes(value)) return 'tone-warn';
   if (['LONG'].includes(value)) return 'tone-long';
   if (['SHORT'].includes(value)) return 'tone-short';
@@ -288,6 +289,12 @@ export function DashboardPage() {
     unavailable: scan.unavailable_assets ?? (scan.failed + scan.skipped + scan.market_closed + scan.budget_denied),
   } : null;
   const moverItems = data.movers ? (moverView === 'gainers' ? data.movers.gainers : data.movers.losers) : [];
+  const predictionHealth = data.health?.jobs.predictions ?? null;
+  const collectionHealth = data.health?.jobs.market_collection ?? null;
+  const predictionError = predictionHealth?.last_refresh?.last_error_type
+    ?? predictionHealth?.last_refresh?.error
+    ?? predictionHealth?.last_horizon_refresh?.last_error_type
+    ?? predictionHealth?.last_horizon_refresh?.error ?? null;
 
   if (loading && !data.apiAvailable) return <section className="page-content"><PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} stale={false} /><LoadingState label="Connecting to market services" /><DashboardSkeleton /></section>;
 
@@ -303,6 +310,7 @@ export function DashboardPage() {
       <MetricCard label="MARKET SERIES" value={marketCounts ? String(marketCounts.available).padStart(2, '0') : '—'} detail={marketCounts ? `${marketCounts.stale} stale · ${marketCounts.unavailable} unavailable` : 'No market status recorded'} icon="⌁" tone="mint" error={data.errors.market} onRetry={refreshDashboard} />
       <MetricCard label="NEWS INTELLIGENCE" value={data.news ? data.news.enabled ? data.news.availability.toUpperCase() : 'OFF' : '—'} detail={data.news ? `${data.news.cached_item_count} cached headlines` : 'Provider status unavailable'} icon="◉" tone="amber" error={data.errors.news} onRetry={refreshDashboard} />
     </div>
+    <LivePredictionSummary />
     <div className="dashboard-grid">
       <section className="panel signal-panel">
         <div className="panel-heading"><div><span className="eyebrow">SIGNAL FEED · ACTIONABLE ONLY</span><h2>Latest signals</h2></div><span className="count-chip">{data.signals ? (data.signalsTotal !== null && data.signalsTotal > data.signals.length ? `${data.signals.length} of ${data.signalsTotal} shown` : `${data.signals.length} shown`) : '—'}</span></div>
@@ -383,6 +391,8 @@ export function DashboardPage() {
         <div className="panel-heading"><div><span className="eyebrow">INTEGRATION MONITORING</span><h2>Application and provider health</h2></div><span className={`tag ${statusTone(data.health?.backend.status ?? 'unavailable')}`}>{data.health?.backend.status ?? 'unknown'}</span></div>
         {data.errors.health ? <ErrorState detail={data.errors.health} onRetry={() => void refreshDashboard()} /> : data.health ? <div className="operational-grid">
           <div><strong>Signal scheduler</strong><span className={`tag ${statusTone(data.health.jobs.signals.availability)}`}>{data.health.jobs.signals.availability}</span><small>Last complete cycle: {formatDate(data.health.jobs.signals.last_success_at)}</small><small>Latest stored signal: {formatDate(data.health.jobs.signals.last_signal_generation_at)}</small>{data.health.jobs.signals.failed_instrument_count > 0 && <small className="tone-short-text">{data.health.jobs.signals.failed_instrument_count} instrument update failures observed</small>}{data.health.jobs.signals.last_error_type && <small className="tone-short-text">Latest scheduler error: {data.health.jobs.signals.last_error_type}</small>}</div>
+          {predictionHealth && <div><strong>Predictions</strong><span className={`tag ${statusTone(predictionHealth.availability)}`}>{predictionHealth.availability}</span><small>{predictionHealth.stored} 15m rows · {predictionHealth.horizon_stored} horizon rows</small><small>Last refresh: {formatDate(predictionHealth.last_refresh?.checked_at)}</small>{predictionError && <small className="tone-short-text">Latest prediction error: {predictionError}</small>}</div>}
+          {collectionHealth && <div><strong>Market collection</strong><span className={`tag ${statusTone(collectionHealth.is_stale ? 'stale' : collectionHealth.status)}`}>{collectionHealth.is_stale ? 'stale' : collectionHealth.status}</span><small>{collectionHealth.collected_count} collected · {collectionHealth.failed_count} failed · {collectionHealth.stale_count} stale · {collectionHealth.unavailable_count} unavailable</small><small>Last attempt: {formatDate(collectionHealth.last_attempt_at)}</small>{collectionHealth.is_stale && <small className="tone-short-text">Collected market data is stale.</small>}{collectionHealth.last_error_type && <small className="tone-short-text">Latest collection error: {collectionHealth.last_error_type}</small>}</div>}
           <div><strong>News · GDELT</strong><span className={`tag ${statusTone(data.health.jobs.news.is_stale ? 'stale' : data.health.jobs.news.availability)}`}>{data.health.jobs.news.is_stale ? 'stale' : data.health.jobs.news.availability}</span><small>Last success: {formatDate(data.health.jobs.news.last_success_at)}</small>{data.health.jobs.news.last_error_type && <small className="tone-short-text">Latest provider error: {data.health.jobs.news.last_error_type}</small>}</div>
           {data.health.jobs.whales.exchanges.map((exchange) => <div key={exchange.exchange}><strong>{exchange.exchange === 'hyperliquid' ? 'Hyperliquid' : 'Lighter'}</strong><span className={`tag ${statusTone(exchange.is_stale ? 'stale' : exchange.availability)}`}>{exchange.is_stale ? 'stale' : exchange.availability}</span><small>Last success: {formatDate(exchange.last_success_at)}</small>{exchange.last_error_type && <small className="tone-short-text">Latest provider error: {exchange.last_error_type}</small>}{exchange.exchange === 'hyperliquid' && data.health?.jobs.whales.hyperliquid_stream_status && <small>Public trade stream: {data.health?.jobs.whales.hyperliquid_stream_status}</small>}</div>)}
           <div><strong>Binance snapshots</strong><span className={`tag ${statusTone(data.health.jobs.market_snapshots.status)}`}>{data.health.jobs.market_snapshots.status.replaceAll('_', ' ')}</span><small>On-demand · last success: {formatDate(data.health.jobs.market_snapshots.last_success_at)}</small>{data.health.jobs.market_snapshots.symbols_with_last_error > 0 && <small className="tone-short-text">{data.health.jobs.market_snapshots.symbols_with_last_error} cached symbols have a latest refresh error</small>}</div>

@@ -126,6 +126,18 @@ describe('signal detail workspace', () => {
     expect(mockApi.marketQuotes).toHaveBeenCalledWith(['BTC/USDT'], 'crypto', expect.anything());
   });
 
+  it('shows the contextual engine reasoning for contextual signals', async () => {
+    const contextualSignal: SignalRecord = {
+      ...signal, strategy_name: 'contextual_market_analysis_v1',
+      reasons: ['4h and 1h agree on a bullish direction.',
+        'The evidence balance is a count of recorded readings, not a probability.'],
+    };
+    mockApi.signalDetail.mockResolvedValue({ signal: contextualSignal, publication: null, events: [] });
+    detail();
+    expect(await screen.findByRole('heading', { name: 'Contextual reasoning' })).toBeInTheDocument();
+    expect(screen.getByText('4h and 1h agree on a bullish direction.')).toBeInTheDocument();
+  });
+
   it('separates the market event time from delayed backend detection', async () => {
     const stopped: LifecycleEvent = {
       event_id: 'stop', signal_id: 'sig-1', event_type: 'stopped_out',
