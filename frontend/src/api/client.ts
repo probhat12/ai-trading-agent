@@ -50,7 +50,7 @@ async function getJson<T>(path: string, validate: (value: unknown) => T,
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal: controller.signal,
-      credentials: 'same-origin',
+      credentials: 'include',
     });
     if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status, parseRetryAfter(response));
     let payload: unknown;
@@ -80,7 +80,7 @@ async function postJson<T>(path: string, body: unknown, validate: (value: unknow
   let response: Response;
   try {
     response = await fetch(buildApiUrl(path), {
-      method: 'POST', credentials: 'same-origin',
+      method: 'POST', credentials: 'include',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}) },
       body: JSON.stringify(body),
     });
@@ -95,7 +95,7 @@ async function postJson<T>(path: string, body: unknown, validate: (value: unknow
 
 async function patchJson<T>(path: string, body: unknown, validate: (value: unknown) => T, csrfToken: string): Promise<T> {
   let response: Response;
-  try { response = await fetch(buildApiUrl(path), { method: 'PATCH', credentials: 'same-origin',
+  try { response = await fetch(buildApiUrl(path), { method: 'PATCH', credentials: 'include',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); }
   catch { throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline'); }
   if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
