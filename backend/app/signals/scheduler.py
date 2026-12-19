@@ -9,7 +9,7 @@ import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from app.analysis.engine import CONTEXTUAL_CONDITIONS, analyze_contextual_market
+from app.analysis.precision import CONTEXTUAL_CONDITIONS, analyze_precision_market
 from app.data.crypto_universe import CryptoUniverse
 from app.data.http import AsyncJSONClient
 from app.data.market_collection import asset_class_for, derive_metrics
@@ -788,7 +788,7 @@ class SignalScheduler:
             headlines = self._fresh_news_headlines(symbol, market_type, current)
             if headlines:
                 analysis_kwargs["news_context"] = headlines
-            analysis = analyze_contextual_market(**analysis_kwargs)
+            analysis = analyze_precision_market(**analysis_kwargs)
             analysis = replace(analysis, reasons=analysis.reasons + self._external_context(symbol, market_type, current))
             if self._cycle_diagnostics is not None:
                 # Show the decision reason, not the generic first trace line.

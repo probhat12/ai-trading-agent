@@ -120,7 +120,7 @@ def test_scheduler_records_metrics_from_candles_it_already_fetched(monkeypatch, 
             data_age_seconds={"1h": 1, "15m": 1}, reasons=("fixture",),
             invalidation_conditions=("none",), diagnostics=_diagnostics())
 
-    monkeypatch.setattr(scheduler_module, "analyze_contextual_market", analysis)
+    monkeypatch.setattr(scheduler_module, "analyze_precision_market", analysis)
     repo = SignalRepository(tmp_path / "signals.sqlite")
     collection_repo = MarketCollectionRepository(tmp_path / "signals.sqlite")
     collection = MarketCollectionService(collection_repo)
@@ -227,7 +227,7 @@ def test_forex_failure_does_not_block_crypto_and_health_stays_degraded(monkeypat
             data_as_of={"1h": hourly.candles[-1].close_time, "15m": fifteen_minute.candles[-1].close_time},
             data_age_seconds={"1h": 1, "15m": 1}, reasons=("fixture",),
             invalidation_conditions=("none",), diagnostics=_diagnostics())
-    monkeypatch.setattr(scheduler_module, "analyze_contextual_market", analysis)
+    monkeypatch.setattr(scheduler_module, "analyze_precision_market", analysis)
     collection_repo = MarketCollectionRepository(tmp_path / "signals.sqlite")
     collection = MarketCollectionService(collection_repo)
     scheduler = SignalScheduler(SignalRepository(tmp_path / "signals.sqlite"), object(), collection=collection, forex_session=lambda now: {"open": True})

@@ -190,7 +190,7 @@ def test_scheduler_requires_completed_candles_before_analysis(monkeypatch, tmp_p
             return hourly if timeframe == "1h" else fifteen
         async def aclose(self): pass
     monkeypatch.setattr(binance, "BinanceMarketData", FakeBinance)
-    monkeypatch.setattr(scheduler_module, "analyze_contextual_market", lambda **kwargs: (_ for _ in ()).throw(AssertionError("strategy ran on unfinished candles")))
+    monkeypatch.setattr(scheduler_module, "analyze_precision_market", lambda **kwargs: (_ for _ in ()).throw(AssertionError("strategy ran on unfinished candles")))
     repo = SignalRepository(tmp_path / "signals.sqlite")
     scheduler = SignalScheduler(repo, object())
     assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "skipped"
@@ -278,7 +278,7 @@ def test_valid_fresh_candles_flow_through_scheduler_to_deduplicated_storage(monk
             data_age_seconds={"1h":1,"15m":1}, reasons=("fixture analysis evidence",),
             invalidation_conditions=("close below stop",),
             plan=SignalPlan(100, 101, 90, 110, 120, 11, 1.8, 2.8))
-    monkeypatch.setattr(scheduler_module, "analyze_contextual_market", analysis)
+    monkeypatch.setattr(scheduler_module, "analyze_precision_market", analysis)
 
     class LiveQuotes:
         async def get_quote(self, symbol, *, market=None, now=None):
@@ -329,7 +329,7 @@ def test_wait_scan_is_not_persisted_as_a_signal(monkeypatch, tmp_path):
             invalidation_conditions=("No trade plan exists while the decision is WAIT.",),
             diagnostics=_diagnostics(trend_1h=("passed", "bullish"),
                 confirmation_15m=("failed", "macd"), macd_direction=("failed", "bearish momentum")))
-    monkeypatch.setattr(scheduler_module, "analyze_contextual_market", analysis)
+    monkeypatch.setattr(scheduler_module, "analyze_precision_market", analysis)
     repo = SignalRepository(tmp_path / "signals.sqlite")
     scheduler = SignalScheduler(repo, object())
     scheduler._cycle_diagnostics = []

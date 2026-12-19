@@ -30,6 +30,14 @@ CONTEXTUAL_STRATEGY_VERSION = "1.0.0"
 CONTEXTUAL_STRATEGY_KEY = f"{CONTEXTUAL_STRATEGY_ID}@{CONTEXTUAL_STRATEGY_VERSION}"
 _CONTEXTUAL_STRATEGY_PARAMETERS = {"rule_set": "contextual_market_analysis_v1",
                                    "rule_changes": ["structure", "liquidity", "volume", "regime", "multi_timeframe"]}
+PRECISION_STRATEGY_ID = "contextual.market_analysis"
+PRECISION_STRATEGY_VERSION = "2.0.0"
+PRECISION_STRATEGY_KEY = f"{PRECISION_STRATEGY_ID}@{PRECISION_STRATEGY_VERSION}"
+_PRECISION_STRATEGY_PARAMETERS = {
+    "rule_set": "contextual_market_analysis_v2",
+    "rule_changes": ["full_htf_alignment", "fresh_15m_bos", "directional_liquidity_volume",
+                     "efficiency_regime_filter", "volatility_floor_and_stop_cap", "structural_targets_only"],
+}
 StrategyAnalyzer = Callable[..., AnalysisResult]
 
 
@@ -109,6 +117,7 @@ def engine_implementation_fingerprint() -> str:
         "analysis.regime": app_root / "analysis" / "regime.py",
         "analysis.multitimeframe": app_root / "analysis" / "multitimeframe.py",
         "analysis.decision": app_root / "analysis" / "decision.py",
+        "analysis.precision": app_root / "analysis" / "precision.py",
     }
     digests = {name: sha256(path.read_bytes()).hexdigest() for name, path in sorted(files.items())}
     return fingerprint({"files": digests, "python_implementation": sys.implementation.name,
@@ -140,6 +149,18 @@ def _contextual_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
     # historical runs stay deterministic and free of look-ahead context.
     return analyze_contextual_market(hourly=hourly, fifteen_minute=fifteen_minute,
                                      five_minute=five_minute, config=config, now=now)
+
+
+def _precision_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
+                        five_minute: CandleBatch | None, config: StrategyConfig,
+                        parameters: Mapping[str, Any], now: datetime,
+                        indicator_cache: dict | None,
+                        external_context: Sequence[ExternalContext]) -> AnalysisResult:
+    """Stateless adapter to the precision (v2) contextual analyst."""
+    # Imported lazily to avoid the analysis <-> strategies package import cycle.
+    from app.analysis.precision import analyze_precision_market
+    return analyze_precision_market(hourly=hourly, fifteen_minute=fifteen_minute,
+                                    five_minute=five_minute, config=config, now=now)
 
 
 @dataclass(frozen=True)
@@ -273,6 +294,12 @@ def build_default_registry() -> StrategyRegistry:
         description="Contextual signal engine: BOS/CHOCH structure, liquidity sweeps, "
                     "volume, market regime and multi-timeframe alignment.",
         parameters=_CONTEXTUAL_STRATEGY_PARAMETERS, analyzer=_contextual_analyzer))
+    registry.register(StrategyVersion.create(
+        strategy_id=PRECISION_STRATEGY_ID, version=PRECISION_STRATEGY_VERSION,
+        description="Precision contextual engine (v2): full 4h/1h/15m alignment, fresh 15m "
+                    "BOS/CHOCH, sweep/trap and volume gates, regime/volatility filters, "
+                    "structural stops and targets only.",
+        parameters=_PRECISION_STRATEGY_PARAMETERS, analyzer=_precision_analyzer))
     reserved = (
         ("experiment.b.momentum_ablation", "Reserved slot for separate RSI/MACD ablation experiments."),
         ("experiment.c.structural_risk", "Reserved slot for structural-risk eligibility."),

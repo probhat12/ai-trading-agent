@@ -319,7 +319,7 @@ def _install_long_analysis(monkeypatch):
             invalidation_conditions=("touch of stop",),
             plan=SignalPlan(100, 101, 90, 110, 120, 11, 1.8, 2.8))
 
-    monkeypatch.setattr(scheduler_module, "analyze_contextual_market", analysis)
+    monkeypatch.setattr(scheduler_module, "analyze_precision_market", analysis)
 
 
 def test_scheduler_refuses_to_publish_when_the_live_quote_is_unavailable(monkeypatch, tmp_path):
