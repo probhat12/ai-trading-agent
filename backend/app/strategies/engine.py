@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from math import isfinite
-from typing import Collection, Mapping, MutableMapping
+from typing import Any, Collection, Mapping, MutableMapping
 
-from app.indicators.technical import IndicatorSnapshot, analyze_candles
+from app.indicators.technical import IndicatorSnapshot, _CandleWindowKey, analyze_candles
 from app.models.market import CandleBatch, MarketType, OHLCVCandle, timeframe_delta
 
 
@@ -67,6 +67,22 @@ class SignalPlan:
     risk_per_unit: float
     reward_risk: float
     target2_reward_risk: float
+    # Optional risk-management fields added for the production signal pipeline.
+    # Defaults keep existing positional construction compatible.
+    target3: float | None = None
+    target3_reward_risk: float | None = None
+    stop_explanation: str = ""
+    stop_source: str = ""
+    stop_distance_percent: float | None = None
+    stop_atr_multiple: float | None = None
+    net_reward_risk: float | None = None
+    net_target2_reward_risk: float | None = None
+    net_target3_reward_risk: float | None = None
+    target1_source: str = ""
+    target2_source: str = ""
+    target3_source: str = ""
+    round_trip_cost_rate: float | None = None
+    risk_profile: dict[str, Any] | None = None
 
 
 # Entry conditions reported per asset so the scanner can publish pass/fail
@@ -163,7 +179,36 @@ def _market_for_symbol(symbol: str, universe: Collection[str] | None = None) -> 
     return None
 
 
+_BATCH_PROBLEM_CACHE: dict[tuple, tuple[CandleBatch, str | None]] = {}
+_CANDLE_SCAN_CACHE: dict[int, tuple] = {}
+_CANDLE_SCAN_CACHE_LIMIT = 8192
+
+
 def _batch_problem(
+    batch: CandleBatch,
+    *,
+    symbol: str,
+    market_type: MarketType,
+    timeframe: str,
+    now: datetime,
+    max_age: timedelta,
+) -> str | None:
+    # CandleBatch and its candles are immutable, so a result for the exact same
+    # object and inputs can be reused within a run. Keep a strong reference to
+    # the batch in the small bounded cache to prevent object-id reuse.
+    cache_key = (id(batch), symbol, market_type, timeframe, now, max_age)
+    cached = _BATCH_PROBLEM_CACHE.get(cache_key)
+    if cached is not None and cached[0] is batch:
+        return cached[1]
+    problem = _batch_problem_uncached(batch, symbol=symbol, market_type=market_type,
+                                      timeframe=timeframe, now=now, max_age=max_age)
+    if len(_BATCH_PROBLEM_CACHE) >= 8:
+        _BATCH_PROBLEM_CACHE.clear()
+    _BATCH_PROBLEM_CACHE[cache_key] = (batch, problem)
+    return problem
+
+
+def _batch_problem_uncached(
     batch: CandleBatch,
     *,
     symbol: str,
@@ -177,24 +222,66 @@ def _batch_problem(
     if batch.duplicate_count:
         return f"{timeframe} data contains duplicate intervals."
     items = batch.candles
-    if any(candle.symbol != symbol or candle.market_type != market_type for candle in items):
+    step = timeframe_delta(timeframe)
+    step_seconds = int(step.total_seconds())
+    isfinite_ = isfinite
+    inconsistent = expected_timeframe = unfinished = missing_source = False
+    future_receipt = nonfinite = unsorted = unaligned = mixed_sources = False
+    previous_open = None
+    first_source = items[0].source
+    scan_cache = _CANDLE_SCAN_CACHE
+    for candle in items:
+        entry = scan_cache.get(id(candle))
+        if entry is None or entry[0] is not candle:
+            open_time = candle.open_time
+            entry = (
+                candle, candle.symbol, candle.market_type, candle.timeframe,
+                open_time, candle.received_at, candle.is_closed, candle.source,
+                int(open_time.timestamp()),
+                not (isfinite_(float(candle.open)) and isfinite_(float(candle.high))
+                     and isfinite_(float(candle.low)) and isfinite_(float(candle.close))),
+            )
+            if len(scan_cache) >= _CANDLE_SCAN_CACHE_LIMIT:
+                scan_cache.clear()
+            scan_cache[id(candle)] = entry
+        (_, c_symbol, c_market, c_timeframe, open_time, received_at,
+         is_closed, source, open_seconds, candle_nonfinite) = entry
+        if c_symbol != symbol or c_market != market_type:
+            inconsistent = True
+        if c_timeframe != timeframe:
+            expected_timeframe = True
+        if not is_closed:
+            unfinished = True
+        if not source:
+            missing_source = True
+        if received_at > now:
+            future_receipt = True
+        if source != first_source:
+            mixed_sources = True
+        if candle_nonfinite:
+            nonfinite = True
+        if previous_open is not None and previous_open >= open_time:
+            unsorted = True
+        previous_open = open_time
+        if open_seconds % step_seconds:
+            unaligned = True
+    if inconsistent:
         return f"{timeframe} data has an inconsistent instrument or market type."
-    if any(candle.timeframe != timeframe for candle in items):
+    if expected_timeframe:
         return f"Expected {timeframe} candles."
-    if any(not candle.is_closed for candle in items):
+    if unfinished:
         return f"{timeframe} data includes an unfinished candle."
-    if any(not candle.source for candle in items):
+    if missing_source:
         return f"{timeframe} data source is missing."
-    if any(candle.received_at > now for candle in items):
+    if future_receipt:
         return f"{timeframe} receipt timestamp is in the future."
-    if len({candle.source for candle in items}) != 1:
+    if mixed_sources:
         return f"{timeframe} candles mix data providers."
-    if any(not isfinite(float(value)) for candle in items for value in (candle.open, candle.high, candle.low, candle.close)):
+    if nonfinite:
         return f"{timeframe} data contains a non-finite value."
-    if any(a.open_time >= b.open_time for a, b in zip(items, items[1:])):
+    if unsorted:
         return f"{timeframe} candles are unsorted or duplicated."
-    step_seconds = int(timeframe_delta(timeframe).total_seconds())
-    if any(int(c.open_time.timestamp()) % step_seconds for c in items):
+    if unaligned:
         return f"{timeframe} candle boundaries are not aligned to UTC intervals."
     if batch.missing_intervals:
         return f"{timeframe} data has missing intervals."
@@ -202,7 +289,6 @@ def _batch_problem(
     # Check cadence ourselves as a guard for callers constructing CandleBatch
     # without normalize_candles(). Crypto trades continuously. FX closes over
     # weekends, so only a bounded gap spanning Saturday/Sunday is allowed.
-    step = timeframe_delta(timeframe)
     for previous, current in zip(items, items[1:]):
         gap = current.open_time - previous.open_time
         if gap == step:
@@ -336,7 +422,7 @@ def analyze_market(
     def snapshot(batch: CandleBatch) -> IndicatorSnapshot:
         # Cache only exact immutable candle windows; validation above still runs
         # on every call before a cached indicator snapshot can be reused.
-        key=(cfg.minimum_bars,batch.candles)
+        key=("snapshot",cfg.minimum_bars,_CandleWindowKey(batch.candles))
         if indicator_cache is not None and key in indicator_cache:
             return indicator_cache[key]
         result=analyze_candles(batch,minimum_bars=cfg.minimum_bars)

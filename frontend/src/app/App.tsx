@@ -7,6 +7,7 @@ import { SignalsPage } from '../pages/SignalsPage';
 import { SignalDetailPage } from '../pages/SignalDetailPage';
 import { AnalyticsPage } from '../pages/AnalyticsPage';
 import { WhalesPage } from '../pages/WhalesPage';
+import { PerpetualsPage } from '../pages/PerpetualsPage';
 import { NewsPage } from '../pages/NewsPage';
 import { AdminPage } from '../pages/AdminPage';
 import { navigation } from './navigation';
@@ -31,13 +32,16 @@ function Glyph({ name }: { name: string }) {
     scan: 'M4 8V4h4 M16 4h4v4 M20 16v4h-4 M8 20H4v-4 M8 8h8v8H8z',
     whale: 'M3 12c0-4 3-7 8-7 4 0 7 2 8 5l2-2v6l-3-1c-1 4-4 7-8 7-4 0-7-3-7-8z M8 10h.01 M14 10h.01 M6 18l-2 2 M17 18l2 2',
     shield: 'M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z M9 12l2 2 4-4',
+    perps: 'M4 17l5-5 4 3 7-8 M15 7h5v5',
   };
   return <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name] ?? paths.grid} /></svg>;
 }
 
-function SidebarNav() {
+function SidebarNav({ mobile = false }: { mobile?: boolean }) {
   const auth = useAuth();
-  const items = navigation.filter((item) => !('adminOnly' in item && item.adminOnly) || auth.user?.role === 'admin');
+  const items = navigation.filter((item) =>
+    (!('adminOnly' in item && item.adminOnly) || auth.user?.role === 'admin')
+    && !(mobile && item.to === '/scanner'));
   return <nav className="sidebar-nav" aria-label="Primary navigation">
     {items.map((item) => <NavLink key={item.to} to={item.to} end={item.to === '/'} className={({ isActive }) => `nav-link${isActive ? ' is-active' : ''}`}>
       <Glyph name={item.icon} /><span>{item.label}</span>
@@ -80,7 +84,7 @@ function AuthenticatedApp() {
         <div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-sep">/</span><strong>{title}</strong></div>
         <div className="topbar-right"><ThemeSelector /><span className="local-badge"><span className="status-dot" />{auth.user.username}</span><span className="analysis-badge">READ ONLY</span><button className="button button-subtle auth-logout" onClick={() => { setLogoutError(null); void auth.logout().catch((error: unknown) => setLogoutError(error instanceof Error ? error.message : 'Sign-out failed.')); }}>Sign out</button></div>
       </header>
-      <div className="mobile-nav"><SidebarNav /></div>
+      <div className="mobile-nav"><SidebarNav mobile /></div>
       {logoutError && <p className="auth-inline-error" role="alert">{logoutError}</p>}
       <Suspense fallback={<p className="page-loading" role="status">Loading charts…</p>}>
       <Routes>
@@ -93,6 +97,7 @@ function AuthenticatedApp() {
         <Route path="/news" element={<NewsPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="/whales" element={<WhalesPage />} />
+        <Route path="/perpetuals" element={<PerpetualsPage />} />
         <Route path="/admin" element={<AdminPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

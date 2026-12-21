@@ -9,11 +9,22 @@ from typing import Any
 from app.models.market import MarketType, OHLCVCandle, timeframe_delta
 from .models import Decision, LifecycleEvent, SignalCreate, SignalRecord, SignalStatus
 
-SIGNAL_COLUMNS = "signal_id,instrument_id,symbol,market_type,direction,strategy_name,generated_at,created_at,expires_at,provider,data_sources,timeframe,data_as_of,data_age_seconds,indicators,reasons,invalidation_conditions,entry_low,entry_high,stop_loss,target1,target2,risk_per_unit,reward_risk,target2_reward_risk"
+SIGNAL_COLUMNS = "signal_id,instrument_id,symbol,market_type,direction,strategy_name,generated_at,created_at,expires_at,provider,data_sources,timeframe,data_as_of,data_age_seconds,indicators,reasons,invalidation_conditions,entry_low,entry_high,stop_loss,target1,target2,risk_per_unit,reward_risk,target2_reward_risk,target3,target3_reward_risk,stop_explanation,market_regime,risk_profile"
 def _dt(value: datetime) -> str: return value.astimezone(timezone.utc).isoformat()
 def _parse_dt(value: str) -> datetime: return datetime.fromisoformat(value).astimezone(timezone.utc)
 def _json(value: Any) -> str: return json.dumps(value, separators=(",",":"), sort_keys=True, allow_nan=False, default=lambda x: x.isoformat() if isinstance(x, datetime) else str(x))
 def _dict(value: str): return json.loads(value) if value else {}
+def _dict_or_none(value: str | None): return json.loads(value) if value else None
+
+class ActiveSignalConflict(ValueError):
+    """Raised when a new actionable setup conflicts with an active setup."""
+
+    def __init__(self, existing_signal_id: str, symbol: str, market_type: str):
+        self.existing_signal_id = existing_signal_id
+        self.symbol = symbol
+        self.market_type = market_type
+        super().__init__(f"active setup already exists for {market_type}:{symbol} ({existing_signal_id})")
+
 
 class SignalRepository:
     def __init__(self, database_path: str | Path | None = None):
@@ -45,7 +56,9 @@ class SignalRepository:
               data_as_of TEXT NOT NULL, data_age_seconds TEXT NOT NULL, indicators TEXT NOT NULL,
               reasons TEXT NOT NULL, invalidation_conditions TEXT NOT NULL,
               entry_low REAL, entry_high REAL, stop_loss REAL, target1 REAL, target2 REAL,
-              risk_per_unit REAL, reward_risk REAL, target2_reward_risk REAL
+              risk_per_unit REAL, reward_risk REAL, target2_reward_risk REAL,
+              target3 REAL, target3_reward_risk REAL, stop_explanation TEXT,
+              market_regime TEXT, risk_profile TEXT
             );
             CREATE TABLE IF NOT EXISTS signal_lifecycle(
               signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id), status TEXT NOT NULL,
@@ -130,19 +143,46 @@ class SignalRepository:
             event_columns = {row[1] for row in db.execute("PRAGMA table_info(signal_events)")}
             if "detected_at" not in event_columns:
                 db.execute("ALTER TABLE signal_events ADD COLUMN detected_at TEXT")
+            # Additive migration: risk-management fields. Older signal rows keep
+            # NULL values and stay readable; new rows carry the full risk view.
+            signal_columns = {row[1] for row in db.execute("PRAGMA table_info(signals)")}
+            for column, kind in (("target3", "REAL"), ("target3_reward_risk", "REAL"),
+                                 ("stop_explanation", "TEXT"), ("market_regime", "TEXT"),
+                                 ("risk_profile", "TEXT")):
+                if column not in signal_columns:
+                    db.execute(f"ALTER TABLE signals ADD COLUMN {column} {kind}")
             if os.getenv("TELEGRAM_NOTIFICATIONS_ENABLED", "false").casefold() == "true":
                 db.execute("INSERT OR IGNORE INTO notification_settings VALUES('enabled','true')")
             # A process may have stopped after Telegram accepted a request but
             # before the response was recorded. Never replay ambiguous sends.
             db.execute("UPDATE notification_outbox SET status='unknown',last_error='delivery outcome unknown after restart' WHERE status='sending'")
 
-    def create_signal(self, request: SignalCreate, *, now: datetime | None=None, dedupe_key: str | None=None) -> SignalRecord:
+    def signal_for_dedupe_key(self, dedupe_key: str) -> SignalRecord | None:
+        """Return the signal already stored for this per-candle dedupe key."""
+        with self._db() as db:
+            row=db.execute("SELECT signal_id FROM signal_generation_keys WHERE dedupe_key=?",(dedupe_key,)).fetchone()
+            return self.get_signal(row["signal_id"]) if row else None
+
+    def active_setup_for(self, symbol: str, market_type: MarketType | str, *, now: datetime | None=None, instrument_id: str | None=None) -> SignalRecord | None:
+        """Return the active, unexpired LONG/SHORT setup for this market identity."""
+        current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        market=market_type.value if hasattr(market_type,"value") else str(market_type)
+        with self._db() as db:
+            clauses=["s.symbol=?","s.market_type=?","l.status='active'","s.expires_at>?","s.direction IN ('LONG','SHORT')"]
+            args=[symbol,market,_dt(current)]
+            if instrument_id:
+                clauses.append("s.instrument_id=?")
+                args.append(instrument_id)
+            row=db.execute("SELECT s.* FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE "+" AND ".join(clauses)+" ORDER BY s.created_at DESC LIMIT 1",args).fetchone()
+            return self._record(db,row) if row else None
+
+    def create_signal(self, request: SignalCreate, *, now: datetime | None=None, dedupe_key: str | None=None, require_no_active: bool = False) -> SignalRecord:
         current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         signal_id=str(uuid.uuid4()); expires=request.expires_at or (request.generated_at+timedelta(days=7))
         sources=request.data_sources
         provider=next(iter(set(sources.values()))) if len(set(sources.values()))==1 and sources else ("mixed" if sources else "unknown")
         instrument_id=request.instrument_id or f"{request.market_type.value}:{request.symbol}"
-        values=(signal_id,instrument_id,request.symbol,request.market_type.value,request.direction.value,request.strategy_name,_dt(request.generated_at),_dt(current),_dt(expires),provider,_json(sources),request.timeframe,_json(request.data_as_of),_json(request.data_age_seconds),_json(request.indicators),_json(request.reasons),_json(request.invalidation_conditions),request.entry_low,request.entry_high,request.stop_loss,request.target1,request.target2,request.risk_per_unit,request.reward_risk,request.target2_reward_risk)
+        values=(signal_id,instrument_id,request.symbol,request.market_type.value,request.direction.value,request.strategy_name,_dt(request.generated_at),_dt(current),_dt(expires),provider,_json(sources),request.timeframe,_json(request.data_as_of),_json(request.data_age_seconds),_json(request.indicators),_json(request.reasons),_json(request.invalidation_conditions),request.entry_low,request.entry_high,request.stop_loss,request.target1,request.target2,request.risk_per_unit,request.reward_risk,request.target2_reward_risk,request.target3,request.target3_reward_risk,request.stop_explanation,request.market_regime,_json(request.risk_profile) if request.risk_profile is not None else None)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             if dedupe_key is not None:
@@ -150,6 +190,17 @@ class SignalRepository:
                 if existing:
                     db.execute("COMMIT")
                     return self.get_signal(existing["signal_id"])
+            # Concurrency-safe active-setup guard: BEGIN IMMEDIATE serializes
+            # writers, so two processes cannot both publish the same symbol.
+            if require_no_active and request.direction in (Decision.LONG, Decision.SHORT):
+                active=db.execute(
+                    "SELECT s.signal_id FROM signals s JOIN signal_lifecycle l USING(signal_id) "
+                    "WHERE s.symbol=? AND s.market_type=? AND s.direction IN ('LONG','SHORT') "
+                    "AND l.status='active' AND s.expires_at>? ORDER BY s.created_at DESC LIMIT 1",
+                    (request.symbol,request.market_type.value,_dt(current))).fetchone()
+                if active:
+                    db.execute("ROLLBACK")
+                    raise ActiveSignalConflict(active["signal_id"],request.symbol,request.market_type.value)
             db.execute(f"INSERT INTO signals({SIGNAL_COLUMNS}) VALUES({','.join('?' for _ in values)})",values)
             if dedupe_key is not None:
                 db.execute("INSERT INTO signal_generation_keys VALUES(?,?)",(dedupe_key,signal_id))
@@ -182,15 +233,20 @@ class SignalRepository:
 
     def _record(self, db, row):
         status=db.execute("SELECT status,updated_at FROM signal_lifecycle WHERE signal_id=?",(row["signal_id"],)).fetchone()
-        return SignalRecord(signal_id=row["signal_id"],instrument_id=row["instrument_id"],symbol=row["symbol"],market_type=row["market_type"],direction=row["direction"],strategy_name=row["strategy_name"],generated_at=_parse_dt(row["generated_at"]),created_at=_parse_dt(row["created_at"]),expires_at=_parse_dt(row["expires_at"]),status=status["status"],status_updated_at=_parse_dt(status["updated_at"]),provider=row["provider"],data_sources=_dict(row["data_sources"]),timeframe=row["timeframe"],data_as_of={k:_parse_dt(v) for k,v in _dict(row["data_as_of"]).items()},data_age_seconds=_dict(row["data_age_seconds"]),indicators=_dict(row["indicators"]),reasons=tuple(_dict(row["reasons"])),invalidation_conditions=tuple(_dict(row["invalidation_conditions"])),entry_low=row["entry_low"],entry_high=row["entry_high"],stop_loss=row["stop_loss"],target1=row["target1"],target2=row["target2"],risk_per_unit=row["risk_per_unit"],reward_risk=row["reward_risk"],target2_reward_risk=row["target2_reward_risk"])
+        return SignalRecord(signal_id=row["signal_id"],instrument_id=row["instrument_id"],symbol=row["symbol"],market_type=row["market_type"],direction=row["direction"],strategy_name=row["strategy_name"],generated_at=_parse_dt(row["generated_at"]),created_at=_parse_dt(row["created_at"]),expires_at=_parse_dt(row["expires_at"]),status=status["status"],status_updated_at=_parse_dt(status["updated_at"]),provider=row["provider"],data_sources=_dict(row["data_sources"]),timeframe=row["timeframe"],data_as_of={k:_parse_dt(v) for k,v in _dict(row["data_as_of"]).items()},data_age_seconds=_dict(row["data_age_seconds"]),indicators=_dict(row["indicators"]),reasons=tuple(_dict(row["reasons"])),invalidation_conditions=tuple(_dict(row["invalidation_conditions"])),entry_low=row["entry_low"],entry_high=row["entry_high"],stop_loss=row["stop_loss"],target1=row["target1"],target2=row["target2"],risk_per_unit=row["risk_per_unit"],reward_risk=row["reward_risk"],target2_reward_risk=row["target2_reward_risk"],target3=row["target3"],target3_reward_risk=row["target3_reward_risk"],stop_explanation=row["stop_explanation"],market_regime=row["market_regime"],risk_profile=_dict_or_none(row["risk_profile"]))
 
     def get_signal(self, signal_id: str) -> SignalRecord | None:
         with self._db() as db:
             row=db.execute("SELECT * FROM signals WHERE signal_id=?",(signal_id,)).fetchone()
             return self._record(db,row) if row else None
 
-    def list_signals(self, *, offset=0,limit=50,direction=None,status=None,symbol=None,market_type=None,since=None,until=None,actionable_only=True,expires_after=None):
+    def list_signals(self, *, offset=0,limit=50,direction=None,status=None,symbol=None,market_type=None,since=None,until=None,actionable_only=True,expires_after=None,live_only=False,historical_only=False):
         clauses=[]; args=[]
+        now=datetime.now(timezone.utc)
+        if live_only:
+            clauses.append("l.status='active' AND s.expires_at>?"); args.append(_dt(now))
+        if historical_only:
+            clauses.append("(l.status!='active' OR s.expires_at<=?)"); args.append(_dt(now))
         direction_value = direction.value if hasattr(direction,"value") else direction
         if direction_value: clauses.append("s.direction=?");args.append(direction_value)
         # The main feed shows only qualified LONG/SHORT setups with a complete

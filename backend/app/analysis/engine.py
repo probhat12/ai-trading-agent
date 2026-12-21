@@ -18,7 +18,7 @@ from app.analysis.multitimeframe import aggregate_candles, analyze_timeframes
 from app.analysis.regime import analyze_context
 from app.analysis.structure import detect_structure
 from app.analysis.volume import analyze_volume
-from app.indicators.technical import IndicatorSnapshot, analyze_candles
+from app.indicators.technical import IndicatorSnapshot, _CandleWindowKey, analyze_candles
 from app.models.market import CandleBatch, MarketType
 from app.strategies.engine import (
     AnalysisResult,
@@ -158,11 +158,37 @@ def analyze_contextual_market(
             return waiting(problem)
 
     indicators: dict[str, IndicatorSnapshot] = {}
+
+    def snapshot(batch: CandleBatch) -> IndicatorSnapshot:
+        key = ("snapshot", cfg.minimum_bars, _CandleWindowKey(batch.candles))
+        if indicator_cache is not None and key in indicator_cache:
+            return indicator_cache[key]
+        result = analyze_candles(batch, minimum_bars=cfg.minimum_bars)
+        if indicator_cache is not None:
+            if len(indicator_cache) >= 64:
+                oldest = next(iter(indicator_cache))
+                del indicator_cache[oldest]
+            indicator_cache[key] = result
+        return result
+
+    def aggregate(candles, factor: int, timeframe: str):
+        if indicator_cache is None:
+            return aggregate_candles(candles, factor, timeframe)
+        key = ("aggregate", factor, timeframe, _CandleWindowKey(candles))
+        if key in indicator_cache:
+            return indicator_cache[key]
+        result = aggregate_candles(candles, factor, timeframe)
+        if len(indicator_cache) >= 64:
+            oldest = next(iter(indicator_cache))
+            del indicator_cache[oldest]
+        indicator_cache[key] = result
+        return result
+
     try:
-        indicators["1h"] = analyze_candles(hourly, minimum_bars=cfg.minimum_bars)
-        indicators["15m"] = analyze_candles(fifteen_minute, minimum_bars=cfg.minimum_bars)
+        indicators["1h"] = snapshot(hourly)
+        indicators["15m"] = snapshot(fifteen_minute)
         if five_minute is not None and cfg.use_5m_entry_refinement:
-            indicators["5m"] = analyze_candles(five_minute, minimum_bars=cfg.minimum_bars)
+            indicators["5m"] = snapshot(five_minute)
     except ValueError as exc:
         return waiting(f"Indicator input is invalid: {exc}")
 
@@ -175,9 +201,15 @@ def analyze_contextual_market(
         trend_1h = "MIXED"
 
     try:
-        four_hour = aggregate_candles(hourly.candles, 4, "4h")
-        structure_1h = detect_structure(hourly.candles, atr_value=hourly_ind.atr14)
-        structure_15m = detect_structure(fifteen_minute.candles, atr_value=signal_ind.atr14)
+        four_hour = aggregate(hourly.candles, 4, "4h")
+        mtf = analyze_timeframes(hourly=hourly.candles, fifteen_minute=fifteen_minute.candles,
+                                 four_hour=four_hour, hourly_snapshot=hourly_ind,
+                                 fifteen_minute_snapshot=signal_ind)
+        structure_4h = mtf.higher.structure
+        structure_1h = mtf.primary.structure
+        structure_15m = mtf.entry.structure
+        if structure_1h is None or structure_15m is None:
+            raise ValueError("atr_value must be positive")
         liquidity = detect_liquidity(fifteen_minute.candles, atr_value=signal_ind.atr14,
                                      swings=structure_15m.swings)
         volume = analyze_volume(fifteen_minute.candles, swings=structure_15m.swings,
@@ -187,9 +219,6 @@ def analyze_contextual_market(
             structure_bias=structure_15m.bias, macd_histogram=signal_ind.macd.histogram,
             volume_available=volume.available, relative_volume=volume.relative_volume,
             news_headlines=news_context)
-        mtf = analyze_timeframes(hourly=hourly.candles, fifteen_minute=fifteen_minute.candles,
-                                 four_hour=four_hour)
-        structure_4h = mtf.higher.structure
         decision = decide(
             mtf=mtf, structure_4h=structure_4h, structure_1h=structure_1h,
             structure_15m=structure_15m, liquidity=liquidity, volume=volume, context=context,

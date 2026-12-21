@@ -38,6 +38,14 @@ _PRECISION_STRATEGY_PARAMETERS = {
     "rule_changes": ["full_htf_alignment", "fresh_15m_bos", "directional_liquidity_volume",
                      "efficiency_regime_filter", "volatility_floor_and_stop_cap", "structural_targets_only"],
 }
+PRECISION_V3_VERSION = "3.0.0"
+PRECISION_V3_STRATEGY_KEY = f"{PRECISION_STRATEGY_ID}@{PRECISION_V3_VERSION}"
+_PRECISION_V3_PARAMETERS = {
+    "rule_set": "contextual_market_analysis_v3_human_trader",
+    "rule_changes": ["htf_trend_with_range_allowed", "bos_or_sweep_trigger",
+                     "wider_fresh_bos_window", "cost_aware_minimum_stop",
+                     "three_targets_with_margin_guidance", "leverage_liquidation_check"],
+}
 StrategyAnalyzer = Callable[..., AnalysisResult]
 
 
@@ -118,6 +126,7 @@ def engine_implementation_fingerprint() -> str:
         "analysis.multitimeframe": app_root / "analysis" / "multitimeframe.py",
         "analysis.decision": app_root / "analysis" / "decision.py",
         "analysis.precision": app_root / "analysis" / "precision.py",
+        "analysis.precision_v3": app_root / "analysis" / "precision_v3.py",
     }
     digests = {name: sha256(path.read_bytes()).hexdigest() for name, path in sorted(files.items())}
     return fingerprint({"files": digests, "python_implementation": sys.implementation.name,
@@ -148,7 +157,8 @@ def _contextual_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
     # External context objects are not the news-title list this engine reads;
     # historical runs stay deterministic and free of look-ahead context.
     return analyze_contextual_market(hourly=hourly, fifteen_minute=fifteen_minute,
-                                     five_minute=five_minute, config=config, now=now)
+                                     five_minute=five_minute, config=config, now=now,
+                                     indicator_cache=indicator_cache)
 
 
 def _precision_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
@@ -160,7 +170,21 @@ def _precision_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
     # Imported lazily to avoid the analysis <-> strategies package import cycle.
     from app.analysis.precision import analyze_precision_market
     return analyze_precision_market(hourly=hourly, fifteen_minute=fifteen_minute,
-                                    five_minute=five_minute, config=config, now=now)
+                                    five_minute=five_minute, config=config, now=now,
+                                    indicator_cache=indicator_cache)
+
+
+def _precision_v3_analyzer(*, hourly: CandleBatch, fifteen_minute: CandleBatch,
+                           five_minute: CandleBatch | None, config: StrategyConfig,
+                           parameters: Mapping[str, Any], now: datetime,
+                           indicator_cache: dict | None,
+                           external_context: Sequence[ExternalContext]) -> AnalysisResult:
+    """Stateless adapter to the experimental human-trader precision (v3) analyst."""
+    # Imported lazily to avoid the analysis <-> strategies package import cycle.
+    from app.analysis.precision_v3 import analyze_precision_market_v3
+    return analyze_precision_market_v3(hourly=hourly, fifteen_minute=fifteen_minute,
+                                       five_minute=five_minute, config=config, now=now,
+                                       indicator_cache=indicator_cache)
 
 
 @dataclass(frozen=True)
@@ -300,6 +324,13 @@ def build_default_registry() -> StrategyRegistry:
                     "BOS/CHOCH, sweep/trap and volume gates, regime/volatility filters, "
                     "structural stops and targets only.",
         parameters=_PRECISION_STRATEGY_PARAMETERS, analyzer=_precision_analyzer))
+    registry.register(StrategyVersion.create(
+        strategy_id=PRECISION_STRATEGY_ID, version=PRECISION_V3_VERSION,
+        description="Experimental human-trader precision engine (v3): 1H/4H direction with "
+                    "range allowed, fresh 15M BOS or supporting liquidity sweep trigger, "
+                    "cost-aware volatility stop with 3 structural/measured targets and "
+                    "leverage/liquidation guidance. Separate from v2.",
+        parameters=_PRECISION_V3_PARAMETERS, analyzer=_precision_v3_analyzer))
     reserved = (
         ("experiment.b.momentum_ablation", "Reserved slot for separate RSI/MACD ablation experiments."),
         ("experiment.c.structural_risk", "Reserved slot for structural-risk eligibility."),

@@ -37,9 +37,13 @@ export function SignalHistoryCard({ signal }: { signal: SignalRecord }) {
         <span><small>STOP-LOSS</small>{price(signal.stop_loss)}</span>
         <span><small>TARGET 1</small>{price(signal.target1)}</span>
         <span><small>TARGET 2</small>{price(signal.target2)}</span>
+        <span><small>TARGET 3</small>{price(signal.target3 ?? null)}</span>
         <span><small>RISK / REWARD</small>{signal.reward_risk === null ? '—' : `${signal.reward_risk.toFixed(2)}R`}</span>
+        <span><small>NET R / R</small>{signal.risk_profile?.net_reward_risk == null ? '—' : `${signal.risk_profile.net_reward_risk.toFixed(2)}R`}</span>
+        {signal.market_regime && <span><small>REGIME</small>{signal.market_regime.replaceAll('_', ' ')}</span>}
       </>}
     </div>
+    {signal.stop_explanation && <p className="history-stop-note"><strong>Stop {price(signal.stop_loss)}:</strong> {signal.stop_explanation}</p>}
     <div className="history-card-bottom"><span>{signal.timeframe}</span><span title={formatTimestamp(signal.created_at)}>{formatTimestamp(signal.created_at)} · {ageSince(signal.created_at)}</span><span>{signal.provider}</span><Link className="detail-link" to={`/signals/${encodeURIComponent(signal.signal_id)}`}>View details <span aria-hidden="true">→</span></Link></div>
   </article>;
 }

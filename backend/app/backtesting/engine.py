@@ -257,12 +257,12 @@ def _aware(value,label):
 def _project(candles,decision_at,limit):
     selected=[c for c in candles if c.close_time<=decision_at][-limit:]
     return tuple(c.model_copy(update={"received_at":c.close_time}) for c in selected)
-
 def _window_batch(original:CandleBatch, candles, decision_at, limit):
     items=_project(candles,decision_at,limit)
     first_open=items[0].open_time if items else decision_at
     missing=tuple(t for t in original.missing_intervals if first_open<=t<decision_at)
-    return CandleBatch(candles=items,duplicate_count=0,missing_intervals=missing)
+    # Items are already validated immutable candles; avoid re-validating them.
+    return CandleBatch.model_construct(candles=items,duplicate_count=0,missing_intervals=missing)
 
 
 @dataclass(frozen=True)
@@ -287,7 +287,8 @@ class _IndexedCandleBatch:
         first_open=items[0].open_time if items else decision_at
         missing_left=bisect_left(self.missing_times,first_open)
         missing_right=bisect_left(self.missing_times,decision_at)
-        return CandleBatch(candles=items,duplicate_count=0,missing_intervals=self.missing_times[missing_left:missing_right])
+        # Items are already validated immutable candles; avoid re-validating them.
+        return CandleBatch.model_construct(candles=items,duplicate_count=0,missing_intervals=self.missing_times[missing_left:missing_right])
 
 
 class _BacktestHistory:

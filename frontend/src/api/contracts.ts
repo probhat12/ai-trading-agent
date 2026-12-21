@@ -1,6 +1,98 @@
 export type Decision = 'LONG' | 'SHORT' | 'WAIT';
 export type SignalStatus = 'active' | 'target_reached' | 'stopped_out' | 'invalidated' | 'expired';
 
+export interface PositionSizingView {
+  account_equity: number;
+  risk_percent: number;
+  risk_amount: number;
+  leverage: number;
+  entry_price: number;
+  stop_loss: number;
+  stop_distance: number;
+  stop_distance_percent: number;
+  cost_per_unit: number;
+  position_size: number;
+  notional_exposure: number;
+  required_margin: number;
+  available_margin: number;
+  free_margin_after: number;
+  gross_loss_at_stop: number;
+  estimated_loss_at_stop: number;
+  estimated_fees: number;
+  estimated_slippage: number;
+  estimated_spread: number;
+  estimated_total_costs: number;
+  estimated_gross_profit_tp1: number;
+  estimated_gross_profit_tp2: number;
+  estimated_gross_profit_tp3: number | null;
+  estimated_profit_tp1: number;
+  estimated_profit_tp2: number;
+  estimated_profit_tp3: number | null;
+  liquidation_price: number;
+  liquidation_move_percent: number;
+  stop_inside_safe_liquidation_buffer: boolean;
+  liquidation_warning: string | null;
+  suitable: boolean;
+  suitability_reason: string | null;
+}
+
+export interface RiskTargetView {
+  label: string;
+  price: number;
+  reward_risk: number | null;
+  net_reward_risk: number | null;
+  source: string;
+}
+
+export interface RiskProfile {
+  version: string;
+  disclaimer: string;
+  cost_model: Record<string, unknown>;
+  account_defaults: {
+    account_equity: number;
+    risk_percent: number;
+    risk_amount: number;
+    leverage_options: number[];
+  };
+  stop: {
+    price: number;
+    distance_percent: number;
+    atr_multiple: number | null;
+    source: string;
+    explanation: string;
+    never_hidden: boolean;
+  };
+  targets: RiskTargetView[];
+  net_reward_risk: number | null;
+  round_trip_cost_percent: number;
+  position_sizing: Record<string, PositionSizingView>;
+  suitable_leverages: string[];
+  market_context: {
+    regime?: string | null;
+    volatility_regime?: string | null;
+    atr_percent?: number | null;
+    efficiency_ratio?: number | null;
+    low_volatility_quality?: boolean;
+    low_volatility_threshold?: number;
+    notes?: string[];
+    multi_timeframe_alignment?: string | null;
+    multi_timeframe_summary?: string | null;
+    volume_available?: boolean | null;
+    relative_volume?: number | null;
+  };
+  portfolio_limits: {
+    max_open_positions?: number;
+    max_same_direction_positions?: number;
+    max_positions_per_symbol?: number;
+    max_correlated_positions?: number;
+    max_aggregate_risk_percent?: number;
+    [key: string]: unknown;
+  };
+  warnings: string[];
+  direction: string;
+  entry_reference_price: number;
+}
+
 // Mirrors app.signals.models.SignalRecord. Nullable plan values are valid for WAIT records.
 export interface SignalRecord {
   signal_id: string;
@@ -30,6 +122,11 @@ export interface SignalRecord {
   risk_per_unit: number | null;
   reward_risk: number | null;
   target2_reward_risk: number | null;
+  target3?: number | null;
+  target3_reward_risk?: number | null;
+  stop_explanation?: string | null;
+  market_regime?: string | null;
+  risk_profile?: RiskProfile | null;
 }
 
 // Mirrors app.signals.models.LifecycleEvent. `occurred_at` is the market time;
@@ -794,4 +891,206 @@ export interface PredictionPerformance {
   model_version: string;
   strategy_version: string;
   note: string;
+}
+
+export type PerpExchangeName = 'binance' | 'bybit' | 'okx' | 'hyperliquid';
+
+export interface PerpProviderHealth {
+  exchange: PerpExchangeName;
+  availability: string;
+  last_attempt_at: string | null;
+  last_success_at: string | null;
+  last_error_type: string | null;
+  requests: number;
+  cache_hits: number;
+  coalesced: number;
+  rate_limited: number;
+  limitations: string[];
+  capabilities: Record<string, string>;
+}
+
+export interface PerpFeatureRow {
+  contract_id: string;
+  exchange: PerpExchangeName;
+  native_symbol: string;
+  underlying: string;
+  quote_currency: string;
+  margin_type: string;
+  last_price: number | null;
+  mark_price: number | null;
+  price_change_24h_percent: number | null;
+  quote_volume_24h: number | null;
+  funding_rate: number | null;
+  funding_interval_hours: number | null;
+  funding_rate_8h: number | null;
+  open_interest_base: number | null;
+  oi_change_ratio: number | null;
+  volume_expansion_ratio: number | null;
+  liquidation_notional_24h: number | null;
+  taker_buy_sell_imbalance: number | null;
+  spread_bps: number | null;
+  depth_usd: number | null;
+  orderbook_imbalance: number | null;
+  rank_score: number | null;
+  eligible: boolean;
+  reasons: string[];
+  warnings: string[];
+  enriched: boolean;
+  source_timestamp: string | null;
+  fetched_at: string;
+}
+
+export interface PerpMoversResponse {
+  checked_at: string;
+  limit: number;
+  rankings: Record<string, PerpFeatureRow[]>;
+  providers: PerpProviderHealth[];
+  counts: Record<string, number>;
+  settings: Record<string, string | number>;
+}
+
+export interface PerpCrossExchangePrice {
+  exchange: PerpExchangeName;
+  contract_id: string;
+  native_symbol: string;
+  quote_currency: string;
+  settlement_currency: string;
+  margin_type: string;
+  price: number | null;
+  price_type: string | null;
+  source_timestamp: string | null;
+  fetched_at: string;
+  stale: boolean;
+  funding_rate: number | null;
+  funding_interval_hours: number | null;
+  funding_rate_8h: number | null;
+  max_leverage: number | null;
+  tick_size: number | null;
+  min_notional: number | null;
+  price_divergence_pct: number | null;
+}
+
+export interface PerpComparisonGroup {
+  underlying: string;
+  comparable: boolean;
+  reasons: string[];
+  median_price: number | null;
+  max_divergence_pct: number | null;
+  timestamp_skew_seconds: number | null;
+  prices: PerpCrossExchangePrice[];
+  notes: string[];
+}
+
+export interface PerpCompareResponse {
+  checked_at: string;
+  groups: PerpComparisonGroup[];
+  note: string;
+}
+
+export interface PerpContractDetail {
+  checked_at: string;
+  contract: Record<string, unknown>;
+  ticker: Record<string, unknown>;
+  orderbook: Record<string, unknown> | null;
+  eligibility: { eligible: boolean; reasons: string[]; warnings: string[] };
+  features: PerpFeatureRow;
+  derivatives: Record<string, unknown>;
+  explanation: {
+    measured_evidence: string[];
+    interpretation: string[];
+    catalyst_text: string;
+    data_warnings: string[];
+  } | null;
+  capabilities: Record<string, string>;
+  limitations: string[];
+}
+
+export type PerpDirection = 'LONG' | 'SHORT' | 'WAIT';
+
+export interface PerpCandidateExplanation {
+  contract_id: string;
+  exchange: PerpExchangeName;
+  underlying: string;
+  observed: Record<string, unknown>;
+  measured_evidence: string[];
+  interpretation: string[];
+  catalyst_status: string;
+  catalyst_text: string;
+  catalyst_references: Array<Record<string, string>>;
+  data_warnings: string[];
+  generated_at: string;
+}
+
+export interface PerpCandidateTarget {
+  label: string;
+  price: number | null;
+  source: string | null;
+  gross_reward_risk: number | null;
+  net_reward_risk: number | null;
+  underlying_move_percent: number | null;
+  gross_leveraged_return_on_margin_percent?: number | null;
+  net_return_on_margin_percent?: number | null;
+  estimated_net_profit?: number | null;
+}
+
+export interface PerpCandidateAssessment {
+  research_only: boolean;
+  disclaimer: string;
+  contract_id: string;
+  exchange: PerpExchangeName;
+  native_symbol: string;
+  underlying: string;
+  direction: PerpDirection;
+  reason: string;
+  explanation: PerpCandidateExplanation | null;
+  entry_low: number | null;
+  entry_high: number | null;
+  stop_loss: number | null;
+  stop_anchor: number | null;
+  structural_invalidation: string | null;
+  liquidity_zones: Record<string, unknown>;
+  targets: PerpCandidateTarget[];
+  reward_risk: Record<string, number | null>;
+  leverage: {
+    recommended?: number | null;
+    calculation?: string | null;
+    max_safe_leverage_for_stop?: number | null;
+    contract_max_leverage?: number | null;
+    max_recommended_leverage?: number | null;
+    position_size?: number | null;
+    notional_exposure?: number | null;
+  };
+  margin_requirement: number | null;
+  loss_at_stop: {
+    estimated_amount?: number | null;
+    percent_of_account_equity?: number | null;
+    percent_of_margin?: number | null;
+    gross_loss_at_stop?: number | null;
+    note?: string | null;
+  };
+  costs: {
+    fee_bps_per_side?: number | null;
+    slippage_bps_per_side?: number | null;
+    spread_bps?: number | null;
+    round_trip_fee_and_slippage_spread_rate?: number | null;
+    funding_rate_per_interval?: number | null;
+    funding_interval_hours?: number | null;
+    funding_intervals_assumed?: number | null;
+    funding_cost_rate?: number | null;
+    total_round_trip_cost_rate?: number | null;
+    cost_per_unit?: number | null;
+    note?: string | null;
+  };
+  liquidation: {
+    mark_price_liquidation_estimate?: number | null;
+    liquidation_move_percent?: number | null;
+    stop_distance_percent?: number | null;
+    buffer_beyond_stop_percent_of_price?: number | null;
+    stop_inside_safe_liquidation_buffer?: boolean | null;
+    formula?: string | null;
+    note?: string | null;
+  };
+  confidence: string;
+  missing_data_warnings: string[];
+  generated_at: string;
 }

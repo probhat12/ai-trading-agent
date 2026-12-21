@@ -23,6 +23,8 @@ def isolated_provider_governor(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def test_auth_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.sqlite3"))
+    monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "signals.sqlite3"))
+    monkeypatch.setenv("WHALE_DB_PATH", str(tmp_path / "whales.sqlite3"))
     monkeypatch.setenv("AUTH_BOOTSTRAP_USERNAME", "workspace-admin")
     monkeypatch.setenv("AUTH_BOOTSTRAP_PASSWORD", "correct horse battery staple 42")
     monkeypatch.setenv("AUTH_COOKIE_SECURE", "true")

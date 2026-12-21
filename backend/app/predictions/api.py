@@ -122,7 +122,14 @@ async def horizon_overview(
         if not _SYMBOL_RE.fullmatch(normalized):
             raise HTTPException(422, "symbol must be a pair such as BTC/USDT")
     repository = request.app.state.prediction_repository
+    service = getattr(request.app.state, "prediction_service", None)
     try:
+        if repository.count_horizons() == 0 and service is not None:
+            try:
+                await service.refresh_horizons(benchmark_assets())
+            except Exception:
+                # An empty store is reported explicitly below; the API stays usable.
+                pass
         items = repository.latest_horizons(limit=limit * max(1, len(HORIZONS)))
     except Exception as exc:
         raise HTTPException(503, "Prediction storage is unavailable.") from exc

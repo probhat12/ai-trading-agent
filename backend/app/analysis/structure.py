@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Sequence
 
-from app.indicators.technical import support_resistance
+from app.indicators.technical import SupportResistance, support_resistance
 from app.models.market import OHLCVCandle
 
 
@@ -74,16 +74,45 @@ def find_swings(
     """
     if left < 1 or right < 1:
         raise ValueError("pivot window must be positive")
+    lows = [float(item.low) for item in candles]
+    highs = [float(item.high) for item in candles]
     found: list[Swing] = []
-    for index in range(left, len(candles) - right):
-        window = candles[index - left:index + right + 1]
-        low = float(candles[index].low)
-        high = float(candles[index].high)
-        if low == min(float(item.low) for item in window):
-            found.append(Swing(index=index, time=candles[index].close_time, price=low, kind="low"))
-        if high == max(float(item.high) for item in window):
-            found.append(Swing(index=index, time=candles[index].close_time, price=high, kind="high"))
-    found.sort(key=lambda swing: (swing.index, swing.kind))
+    end = len(candles) - right
+
+    def push(index: int, close_time: datetime, price: float, kind: str) -> None:
+        # A flat top or bottom makes every candle on the plateau a local extreme.
+        # Keep one pivot per plateau so the HH/HL/LH/LL sequence is not skewed.
+        for swing in reversed(found):
+            if swing.kind != kind:
+                continue
+            if swing.price == price and index - swing.index <= 1:
+                return
+            break
+        found.append(Swing(index=index, time=close_time, price=price, kind=kind))
+
+    if left == 2 and right == 2:
+        for index in range(2, end):
+            close_time = candles[index].close_time
+            low = lows[index]
+            high = highs[index]
+            # Original order after sort by (index, kind) is "high" before "low".
+            if (high >= highs[index - 2] and high >= highs[index - 1]
+                    and high >= highs[index + 1] and high >= highs[index + 2]):
+                push(index, close_time, high, "high")
+            if (low <= lows[index - 2] and low <= lows[index - 1]
+                    and low <= lows[index + 1] and low <= lows[index + 2]):
+                push(index, close_time, low, "low")
+    else:
+        for index in range(left, end):
+            start = index - left
+            stop = index + right + 1
+            close_time = candles[index].close_time
+            low = lows[index]
+            high = highs[index]
+            if high == max(highs[start:stop]):
+                push(index, close_time, high, "high")
+            if low == min(lows[start:stop]):
+                push(index, close_time, low, "low")
     return tuple(found[-limit:])
 
 
@@ -120,34 +149,43 @@ def _bias_from_sequence(labels: Sequence[str], close: float, last_swing_low: flo
 def _breaks(candles: Sequence[OHLCVCandle], swings: Sequence[Swing], *, right: int) -> list[StructureEvent]:
     """Find the first close beyond each confirmed swing level."""
     events: list[StructureEvent] = []
-    broken: set[tuple[str, float]] = set()
-    pending = [swing for swing in swings]
-    for index in range(len(candles)):
-        close = float(candles[index].close)
-        for swing in pending:
-            if index <= swing.index + right:
-                continue
-            key = (swing.kind, swing.price)
-            if key in broken:
-                continue
-            if swing.kind == "high" and close > swing.price:
-                broken.add(key)
-                events.append(StructureEvent(
-                    kind="BOS", direction="bullish", level=swing.price,
-                    occurred_at=candles[index].close_time, bars_ago=len(candles) - 1 - index,
-                    description=f"price closed above swing high {swing.price:.8g}"))
-            elif swing.kind == "low" and close < swing.price:
-                broken.add(key)
-                events.append(StructureEvent(
-                    kind="BOS", direction="bearish", level=swing.price,
-                    occurred_at=candles[index].close_time, bars_ago=len(candles) - 1 - index,
-                    description=f"price closed below swing low {swing.price:.8g}"))
+    seen: set[tuple[str, float]] = set()
+    closes = [float(candle.close) for candle in candles]
+    count = len(candles)
+    last_index = count - 1
+    for swing in swings:
+        key = (swing.kind, swing.price)
+        if key in seen:
+            continue
+        seen.add(key)
+        start = swing.index + right + 1
+        if start >= count:
+            continue
+        if swing.kind == "high":
+            level = swing.price
+            for index in range(start, count):
+                if closes[index] > level:
+                    events.append(StructureEvent(
+                        kind="BOS", direction="bullish", level=level,
+                        occurred_at=candles[index].close_time, bars_ago=last_index - index,
+                        description=f"price closed above swing high {level:.8g}"))
+                    break
+        elif swing.kind == "low":
+            level = swing.price
+            for index in range(start, count):
+                if closes[index] < level:
+                    events.append(StructureEvent(
+                        kind="BOS", direction="bearish", level=level,
+                        occurred_at=candles[index].close_time, bars_ago=last_index - index,
+                        description=f"price closed below swing low {level:.8g}"))
+                    break
     events.sort(key=lambda event: (event.occurred_at, event.level))
     return events
 
 
 def detect_structure(
-    candles: Sequence[OHLCVCandle], *, atr_value: float, left: int = 2, right: int = 2
+    candles: Sequence[OHLCVCandle], *, atr_value: float, left: int = 2, right: int = 2,
+    levels: SupportResistance | None = None
 ) -> MarketStructure:
     """Read higher highs, lower lows, BOS, CHOCH, S/R and supply/demand zones."""
     if len(candles) < 10:
@@ -181,7 +219,8 @@ def detect_structure(
             occurred_at=last_choch.occurred_at, bars_ago=last_choch.bars_ago,
             description=f"change of character broke structure: {last_choch.description}")
 
-    levels = support_resistance(candles)
+    if levels is None:
+        levels = support_resistance(candles)
     demand: list[Zone] = []
     supply: list[Zone] = []
     for swing in reversed(swings):

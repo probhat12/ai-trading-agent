@@ -7,6 +7,11 @@ import { SignalHistoryCard } from '../components/SignalHistoryCard';
 const PAGE_SIZE = 25;
 const statuses: SignalStatus[] = ['active', 'target_reached', 'stopped_out', 'invalidated', 'expired'];
 const EMPTY_FEED = 'No actionable signals right now. Market conditions do not meet entry criteria.';
+const EMPTY_HISTORY = 'No historical signals match these filters yet.';
+const VIEWS: { key: 'live' | 'history'; label: string }[] = [
+  { key: 'live', label: 'Live Signals' },
+  { key: 'history', label: 'Historical Signals' },
+];
 
 function nextDate(date: string) {
   const value = new Date(`${date}T00:00:00Z`);
@@ -47,11 +52,12 @@ function ScanDiagnostics({ diagnostics, error }: { diagnostics: SignalScanDiagno
         <span role="cell">{stat.not_evaluated}</span>
       </div>)}
     </div> : <p className="panel-footnote">Per-condition counts appear after the next scan cycle.</p>}
-    <p className="panel-footnote">Diagnostics are aggregate only. WAIT setups never become active trading signals and are excluded from the feed below.</p>
+    <p className="panel-footnote">Diagnostics are aggregate only. WAIT setups never become active trading signals and are excluded from the feed below. Candidates can also be blocked by portfolio limits: open positions, same-direction positions, one position per symbol, correlated exposure and aggregate account risk.</p>
   </div>;
 }
 
 export function SignalsPage() {
+  const [view, setView] = useState<'live' | 'history'>('live');
   const [direction, setDirection] = useState<Exclude<Decision, 'WAIT'> | ''>('');
   const [status, setStatus] = useState<SignalStatus | ''>('');
   const [symbol, setSymbol] = useState('');
@@ -72,13 +78,14 @@ export function SignalsPage() {
   const query = useMemo(() => ({
     limit: PAGE_SIZE,
     offset: pageIndex * PAGE_SIZE,
+    view,
     direction: direction || undefined,
     status: status || undefined,
     symbol: symbol.trim() || undefined,
     market_type: marketType || undefined,
     from: fromDate ? `${fromDate}T00:00:00Z` : undefined,
     until: untilDate ? nextDate(untilDate) : undefined,
-  }), [direction, fromDate, marketType, pageIndex, status, symbol, untilDate]);
+  }), [direction, fromDate, marketType, pageIndex, status, symbol, untilDate, view]);
 
   useEffect(() => {
     if (invalidDates) { setRecords(null); setLoading(false); setError(null); return; }
@@ -120,11 +127,22 @@ export function SignalsPage() {
   const clearFilters = () => {
     setDirection(''); setStatus(''); setSymbol(''); setMarketType(''); setFromDate(''); setUntilDate(''); setPageIndex(0); setRecords(null); setTotal(0); setLoading(true);
   };
+  const changeView = (next: 'live' | 'history') => {
+    if (next === view) return;
+    setView(next); setPageIndex(0); setRecords(null); setTotal(0); setLoading(true);
+  };
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const offline = error instanceof ApiError && error.kind === 'offline';
 
   return <section className="page-content">
     <div className="page-heading"><div><span className="eyebrow">SIGNAL WORKSPACE <span className="eyebrow-line" /></span><h1>Signals</h1><p>Qualified BUY and SELL setups with a complete entry, stop-loss, take-profit and risk/reward plan. WAIT evaluations stay in diagnostics.</p></div><div className="heading-actions"><button className="button button-refresh" onClick={() => setRefreshKey((n) => n + 1)} disabled={loading}><span className={loading ? 'refresh-icon is-spinning' : 'refresh-icon'} aria-hidden="true">↻</span>Refresh</button></div></div>
+    <div className="signal-view-tabs" role="tablist" aria-label="Signal views">
+      {VIEWS.map((item) => <button key={item.key} type="button" role="tab" aria-selected={view === item.key}
+        className={`button ${view === item.key ? 'is-active' : ''}`} onClick={() => changeView(item.key)}>{item.label}</button>)}
+    </div>
+    <p className="panel-footnote">{view === 'live'
+      ? 'Live Signals: active setups that have not expired. These are current suggested plans, not fill guarantees.'
+      : 'Historical Signals: closed, expired or invalidated setups kept for review. They are not current trading instructions.'}</p>
     <ScanDiagnostics diagnostics={diagnostics} error={diagnosticsError} />
     <div className="panel signal-filters" aria-label="Signal filters">
       <label>Direction<select aria-label="Direction filter" value={direction} onChange={(e) => updateFilter(() => setDirection(e.target.value as Exclude<Decision, 'WAIT'> | ''))}><option value="">All actionable</option><option value="LONG">BUY / LONG</option><option value="SHORT">SELL / SHORT</option></select></label>
@@ -138,7 +156,7 @@ export function SignalsPage() {
     {invalidDates && <p className="filter-validation" role="alert">Start date must be on or before end date.</p>}
     <div className="history-summary"><strong>{loading && records === null ? 'Loading records…' : `${total.toLocaleString()} actionable records`}</strong><span>{total ? `Page ${pageIndex + 1} of ${pageCount} · ${Math.min(pageIndex * PAGE_SIZE + 1, total)}–${Math.min((pageIndex + 1) * PAGE_SIZE, total)} shown` : `Page ${pageIndex + 1} · ${PAGE_SIZE} per page`}</span></div>
     {offline && <div className="offline-banner"><span className="status-dot" /><div><strong>Signal service is offline</strong><p>History could not be refreshed. Try again when the API is available.</p></div></div>}
-    {loading && records === null ? <div className="panel"><LoadingState label="Loading signal history" /></div> : error ? <div className="panel"><ErrorState title={offline ? 'Signal history unavailable' : 'Could not load signal history'} detail={error instanceof Error ? error.message : 'The service could not be reached.'} onRetry={() => setRefreshKey((n) => n + 1)} /></div> : !records?.length ? <div className="panel">{hasFilters ? <EmptyState title="No signals match these filters" detail="Clear or adjust filters to browse actionable records." /> : <EmptyState title={EMPTY_FEED} detail="WAIT evaluations are kept for scan diagnostics and are never displayed as active signals." />}</div> : <div className="history-list" aria-live="polite">{records.map((signal) => <SignalHistoryCard key={signal.signal_id} signal={signal} />)}</div>}
+    {loading && records === null ? <div className="panel"><LoadingState label="Loading signal history" /></div> : error ? <div className="panel"><ErrorState title={offline ? 'Signal history unavailable' : 'Could not load signal history'} detail={error instanceof Error ? error.message : 'The service could not be reached.'} onRetry={() => setRefreshKey((n) => n + 1)} /></div> : !records?.length ? <div className="panel">{hasFilters ? <EmptyState title="No signals match these filters" detail="Clear or adjust filters to browse actionable records." /> : <EmptyState title={view === 'live' ? EMPTY_FEED : EMPTY_HISTORY} detail={view === 'live' ? 'WAIT evaluations are kept for scan diagnostics and are never displayed as active signals.' : 'Try the Live Signals view or clear the filters.'} />}</div> : <div className="history-list" aria-live="polite">{records.map((signal) => <SignalHistoryCard key={signal.signal_id} signal={signal} />)}</div>}
     <nav className="pagination" aria-label="Signal history pages"><button className="button" disabled={pageIndex === 0 || loading} onClick={() => { setRecords(null); setTotal(0); setLoading(true); setPageIndex((n) => Math.max(0, n - 1)); }}>← Previous</button><span>{total ? `Page ${pageIndex + 1} of ${pageCount}` : 'No records'}</span><button className="button" disabled={loading || (pageIndex + 1) * PAGE_SIZE >= total} onClick={() => { setRecords(null); setTotal(0); setLoading(true); setPageIndex((n) => n + 1); }}>Next →</button></nav>
     <div className="dashboard-disclaimer"><span className="disclaimer-icon">ⓘ</span><p>Signal records are historical analysis. A displayed direction does not represent a current market quote or an instruction to trade.</p></div>
   </section>;

@@ -45,6 +45,24 @@ def test_scheduler_fetches_both_timeframes_concurrently_and_reuses_client(monkey
     assert scheduler._binance_http is client
 
 
+def test_forex_symbol_interval_sequences_requests(tmp_path):
+    repo = SignalRepository(tmp_path / "signals.sqlite")
+    scheduler = SignalScheduler(repo, object(), forex_symbol_interval_seconds=0.01)
+    seen = []
+
+    async def analyze(symbol, market_type):
+        seen.append(symbol)
+        return "rejected"
+
+    scheduler._analyze_instrument = analyze
+    results = asyncio.run(scheduler._scan_symbols(
+        ["EUR/USD", "GBP/USD", "XAU/USD"], MarketType.FOREX,
+        concurrency=2, interval_seconds=scheduler.forex_symbol_interval_seconds))
+    assert seen == ["EUR/USD", "GBP/USD", "XAU/USD"]
+    assert results == [("EUR/USD", "rejected"), ("GBP/USD", "rejected"), ("XAU/USD", "rejected")]
+    assert scheduler.forex_symbol_interval_seconds == 0.01
+
+
 def test_scheduler_prediction_refresh_timeout_does_not_fail_cycle(monkeypatch, tmp_path):
     repo = SignalRepository(tmp_path / "signals.sqlite")
     class SlowPredictions:

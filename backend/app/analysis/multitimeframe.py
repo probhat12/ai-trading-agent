@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Sequence
 
 from app.analysis.structure import MarketStructure, detect_structure
-from app.indicators.technical import atr, ema
+from app.indicators.technical import IndicatorSnapshot, _atr_last, ema
 from app.models.market import OHLCVCandle
 
 
@@ -67,24 +67,35 @@ def aggregate_candles(candles: Sequence[OHLCVCandle], factor: int, timeframe: st
     return tuple(merged)
 
 
-def _structure(candles: Sequence[OHLCVCandle], timeframe: str) -> tuple[MarketStructure | None, float]:
+def _structure(
+    candles: Sequence[OHLCVCandle], timeframe: str, *, snapshot: IndicatorSnapshot | None = None
+) -> tuple[MarketStructure | None, float]:
     if len(candles) < 12:
         return None, 0.0
-    atr_series = [value for value in atr(candles, 14) if value is not None]
-    if not atr_series:
-        atr_value = sum(float(candle.high) - float(candle.low) for candle in candles[-14:]) / max(1, len(candles[-14:]))
+    if snapshot is not None:
+        atr_value = snapshot.atr14
     else:
-        atr_value = atr_series[-1]
+        atr_last = _atr_last(candles, 14)
+        if atr_last is None:
+            atr_value = sum(float(candle.high) - float(candle.low) for candle in candles[-14:]) / max(1, len(candles[-14:]))
+        else:
+            atr_value = atr_last
     if atr_value <= 0:
         return None, 0.0
-    return detect_structure(candles, atr_value=atr_value), atr_value
+    levels = snapshot.support_resistance if snapshot is not None else None
+    return detect_structure(candles, atr_value=atr_value, levels=levels), atr_value
 
 
-def build_view(candles: Sequence[OHLCVCandle], timeframe: str) -> TimeframeView:
+def build_view(
+    candles: Sequence[OHLCVCandle], timeframe: str, *, snapshot: IndicatorSnapshot | None = None
+) -> TimeframeView:
     close = float(candles[-1].close)
-    structure, _ = _structure(candles, timeframe)
-    closes = [float(candle.close) for candle in candles]
-    fast, medium = ema(closes, 20)[-1], ema(closes, 50)[-1]
+    structure, _ = _structure(candles, timeframe, snapshot=snapshot)
+    if snapshot is not None:
+        fast, medium = snapshot.ema20, snapshot.ema50
+    else:
+        closes = [float(candle.close) for candle in candles]
+        fast, medium = ema(closes, 20)[-1], ema(closes, 50)[-1]
     if fast is None or medium is None:
         trend = "insufficient"
     elif fast > medium and close > medium:
@@ -101,13 +112,15 @@ def build_view(candles: Sequence[OHLCVCandle], timeframe: str) -> TimeframeView:
 
 
 def analyze_timeframes(
-    *, hourly: Sequence[OHLCVCandle], fifteen_minute: Sequence[OHLCVCandle], four_hour: Sequence[OHLCVCandle]
+    *, hourly: Sequence[OHLCVCandle], fifteen_minute: Sequence[OHLCVCandle], four_hour: Sequence[OHLCVCandle],
+    hourly_snapshot: IndicatorSnapshot | None = None,
+    fifteen_minute_snapshot: IndicatorSnapshot | None = None
 ) -> MultiTimeframe:
     higher = build_view(four_hour, "4h") if len(four_hour) >= 12 else TimeframeView(
         "4h", "range", "insufficient", float(hourly[-1].close) if hourly else 0.0, None,
         "4h history is too short to read structure; the higher-timeframe view is not claimed")
-    primary = build_view(hourly, "1h")
-    entry = build_view(fifteen_minute, "15m")
+    primary = build_view(hourly, "1h", snapshot=hourly_snapshot)
+    entry = build_view(fifteen_minute, "15m", snapshot=fifteen_minute_snapshot)
 
     conflicts: list[str] = []
     if higher.bias != "range" and primary.bias != "range" and higher.bias != primary.bias:

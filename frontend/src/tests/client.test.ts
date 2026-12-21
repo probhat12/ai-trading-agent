@@ -123,7 +123,7 @@ describe('read-only API client', () => {
     expect((await api.authLogin('viewer-a', 'strong password')).csrf_token).toBe('csrf-value');
     await api.authLogout('csrf-value');
     await expect(api.latestSignals()).rejects.toMatchObject({ status: 401 });
-    expect(fetchMock.mock.calls.every(([, options]) => (options as RequestInit).credentials === 'same-origin')).toBe(true);
+    expect(fetchMock.mock.calls.every(([, options]) => (options as RequestInit).credentials === 'include')).toBe(true);
     expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({ method: 'POST', headers: expect.objectContaining({ 'X-CSRF-Token': 'csrf-value' }) });
   });
 

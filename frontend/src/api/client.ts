@@ -1,5 +1,5 @@
 import type { AuditEntry, AuthSession, AuthUser, CandleIndicators, CandleResponse, ChartSignalMarker, Decision, ForexMarketSession, HorizonDirection, HorizonHistory, HorizonKey, HorizonOverview, HorizonPrediction, Instrument, LifecycleEvent, MarketCandle, MarketCollectionItem, MarketCollectionResponse, MarketDataSource, MarketDataSources, MarketMover, MarketMovers, MarketPrediction, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, MarketTimeframes, NewsEvent, NewsStatus, OperationalHealth, Page, PredictionDirection, PredictionHistory, PredictionOverview, PredictionPerformance, ProviderBudgetStatus, ProviderRequestMetrics, Quote, QuoteResponse, QuoteStatus, ScanConditionStat, ScannerAssetClass, ScannerCoverageBucket, ScannerItem, ScannerResponse, SignalDetail,
-  SignalScanStatus, SignalPublication, SignalRecord, SignalScanDiagnostics, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleStorageStatus, WhaleTradeSummary, WhaleWallet } from './contracts';
+  SignalScanStatus, SignalPublication, SignalRecord, SignalScanDiagnostics, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleStorageStatus, WhaleTradeSummary, WhaleWallet, PerpProviderHealth, PerpFeatureRow, PerpMoversResponse, PerpCompareResponse, PerpContractDetail, PerpCandidateAssessment } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -180,7 +180,12 @@ function validateSignal(value: unknown): SignalRecord {
       !isString(value.timeframe) || !isObject(value.data_as_of) || !Object.values(value.data_as_of).every(isTimestamp) || !isNumberRecord(value.data_age_seconds) ||
       !isUnknownRecord(value.indicators) || !Array.isArray(value.reasons) || !value.reasons.every(isString) ||
       !Array.isArray(value.invalidation_conditions) || !value.invalidation_conditions.every(isString) ||
-      nullablePrices.some((field) => !isNullableNumber(value[field]))) {
+      nullablePrices.some((field) => !isNullableNumber(value[field])) ||
+      !(value.target3 === undefined || isNullableNumber(value.target3)) ||
+      !(value.target3_reward_risk === undefined || isNullableNumber(value.target3_reward_risk)) ||
+      !(value.stop_explanation === undefined || isNullableString(value.stop_explanation)) ||
+      !(value.market_regime === undefined || isNullableString(value.market_regime)) ||
+      !(value.risk_profile === undefined || value.risk_profile === null || isObject(value.risk_profile))) {
     throw new Error('Invalid signal');
   }
   return value as unknown as SignalRecord;
@@ -826,12 +831,131 @@ export interface SignalQuery {
   market_type?: 'crypto' | 'forex';
   from?: string;
   until?: string;
+  view?: 'live' | 'history';
 }
 
 export interface RequestOptions { signal?: AbortSignal; }
 
 // Read APIs are GET-only. Only authentication, user administration, and the
 // explicitly analysed mutation endpoints use POST/PATCH, always with CSRF.
+const PERP_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'hyperliquid']);
+
+function validatePerpHealthItem(value: unknown): PerpProviderHealth {
+  if (!isObject(value) || !PERP_EXCHANGES.has(String(value.exchange)) || !isString(value.availability) ||
+      !isNullableTimestamp(value.last_attempt_at) || !isNullableTimestamp(value.last_success_at) ||
+      !isNullableString(value.last_error_type) || !Number.isInteger(value.requests) ||
+      !Number.isInteger(value.cache_hits) || !Number.isInteger(value.coalesced) ||
+      !Number.isInteger(value.rate_limited) || !Array.isArray(value.limitations) ||
+      !value.limitations.every(isString) || !isObject(value.capabilities) ||
+      !Object.values(value.capabilities).every(isString)) throw new Error('Invalid perpetual provider health');
+  return value as unknown as PerpProviderHealth;
+}
+
+function validatePerpFeature(value: unknown): PerpFeatureRow {
+  const numbers = ['last_price', 'mark_price', 'price_change_24h_percent', 'quote_volume_24h',
+    'funding_rate', 'funding_interval_hours', 'funding_rate_8h', 'open_interest_base',
+    'oi_change_ratio', 'volume_expansion_ratio', 'liquidation_notional_24h',
+    'taker_buy_sell_imbalance', 'spread_bps', 'depth_usd', 'orderbook_imbalance', 'rank_score'] as const;
+  if (!isObject(value) || !isString(value.contract_id) || !PERP_EXCHANGES.has(String(value.exchange)) ||
+      !isString(value.native_symbol) || !isString(value.underlying) || !isString(value.quote_currency) ||
+      !isString(value.margin_type) || typeof value.eligible !== 'boolean' || typeof value.enriched !== 'boolean' ||
+      !Array.isArray(value.reasons) || !value.reasons.every(isString) ||
+      !Array.isArray(value.warnings) || !value.warnings.every(isString) ||
+      !isNullableTimestamp(value.source_timestamp) || !isTimestamp(value.fetched_at) ||
+      numbers.some((field) => !isNullableNumber(value[field]))) throw new Error('Invalid perpetual feature');
+  return value as unknown as PerpFeatureRow;
+}
+
+function validatePerpMovers(value: unknown): PerpMoversResponse {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !Number.isInteger(value.limit) ||
+      !isObject(value.rankings) || !Array.isArray(value.providers) || !isObject(value.counts) ||
+      !isObject(value.settings)) throw new Error('Invalid perpetual rankings');
+  const rankings: Record<string, PerpFeatureRow[]> = {};
+  for (const [name, rows] of Object.entries(value.rankings)) {
+    if (!Array.isArray(rows)) throw new Error('Invalid perpetual ranking bucket');
+    rankings[name] = rows.map(validatePerpFeature);
+  }
+  for (const [name, count] of Object.entries(value.counts)) {
+    if (!isString(name) || !Number.isInteger(count)) throw new Error('Invalid perpetual count');
+  }
+  return { checked_at: value.checked_at, limit: value.limit as number, rankings,
+    providers: value.providers.map(validatePerpHealthItem),
+    counts: value.counts as Record<string, number>,
+    settings: value.settings as Record<string, string | number> };
+}
+
+function validatePerpCompare(value: unknown): PerpCompareResponse {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !Array.isArray(value.groups) ||
+      !isString(value.note)) throw new Error('Invalid perpetual comparison');
+  const groups = value.groups.map((group) => {
+    if (!isObject(group) || !isString(group.underlying) || typeof group.comparable !== 'boolean' ||
+        !Array.isArray(group.reasons) || !group.reasons.every(isString) ||
+        !isNullableNumber(group.median_price) || !isNullableNumber(group.max_divergence_pct) ||
+        !isNullableNumber(group.timestamp_skew_seconds) || !Array.isArray(group.prices) ||
+        !Array.isArray(group.notes) || !group.notes.every(isString)) throw new Error('Invalid comparison group');
+    const prices = group.prices.map((row) => {
+      if (!isObject(row) || !PERP_EXCHANGES.has(String(row.exchange)) || !isString(row.contract_id) ||
+          !isString(row.native_symbol) || !isString(row.quote_currency) || !isNullableNumber(row.price) ||
+          !isNullableTimestamp(row.source_timestamp) || !isTimestamp(row.fetched_at) ||
+          typeof row.stale !== 'boolean' || !isNullableNumber(row.price_divergence_pct)) {
+        throw new Error('Invalid comparison price');
+      }
+      return row;
+    });
+    return { ...group, prices };
+  });
+  return { checked_at: value.checked_at, groups, note: value.note } as unknown as PerpCompareResponse;
+}
+
+function validatePerpDetail(value: unknown): PerpContractDetail {
+  if (!isObject(value) || !isTimestamp(value.checked_at) || !isObject(value.contract) ||
+      !isObject(value.ticker) || !(value.orderbook === null || isObject(value.orderbook)) ||
+      !isObject(value.eligibility) || !isObject(value.derivatives) || !isObject(value.capabilities) ||
+      !Array.isArray(value.limitations) || !value.limitations.every(isString) ||
+      !(value.explanation === null || (isObject(value.explanation) && isString(value.explanation.catalyst_text) &&
+        Array.isArray(value.explanation.measured_evidence) && Array.isArray(value.explanation.interpretation)))) {
+    throw new Error('Invalid perpetual detail');
+  }
+  return { ...value, features: validatePerpFeature(value.features) } as unknown as PerpContractDetail;
+}
+
+function validatePerpCandidate(value: unknown): PerpCandidateAssessment {
+  if (!isObject(value) || typeof value.research_only !== 'boolean' || !isString(value.disclaimer) ||
+      !isString(value.contract_id) || !PERP_EXCHANGES.has(String(value.exchange)) ||
+      !isString(value.native_symbol) || !isString(value.underlying) ||
+      !['LONG', 'SHORT', 'WAIT'].includes(String(value.direction)) || !isString(value.reason) ||
+      !isString(value.confidence) || !isTimestamp(value.generated_at) ||
+      !Array.isArray(value.missing_data_warnings) || !value.missing_data_warnings.every(isString) ||
+      !isNullableNumber(value.entry_low) || !isNullableNumber(value.entry_high) ||
+      !isNullableNumber(value.stop_loss) || !isNullableNumber(value.stop_anchor) ||
+      !isNullableString(value.structural_invalidation) || !isNullableNumber(value.margin_requirement) ||
+      !isObject(value.liquidity_zones) || !Array.isArray(value.targets) ||
+      !isObject(value.reward_risk) || !isObject(value.leverage) ||
+      !isObject(value.loss_at_stop) || !isObject(value.costs) || !isObject(value.liquidation)) {
+    throw new Error('Invalid perpetual candidate assessment');
+  }
+  const explanation = value.explanation;
+  if (!(explanation === null || (isObject(explanation) && isString(explanation.catalyst_text) &&
+      isString(explanation.catalyst_status) && Array.isArray(explanation.measured_evidence) &&
+      explanation.measured_evidence.every(isString) && Array.isArray(explanation.interpretation) &&
+      explanation.interpretation.every(isString) && Array.isArray(explanation.data_warnings) &&
+      explanation.data_warnings.every(isString) && Array.isArray(explanation.catalyst_references)))) {
+    throw new Error('Invalid perpetual candidate explanation');
+  }
+  const targets = value.targets.map((target) => {
+    if (!isObject(target) || !isString(target.label) || !isNullableNumber(target.price) ||
+        !isNullableString(target.source) || !isNullableNumber(target.gross_reward_risk) ||
+        !isNullableNumber(target.net_reward_risk) || !isNullableNumber(target.underlying_move_percent) ||
+        !isNullableNumber(target.gross_leveraged_return_on_margin_percent) ||
+        !isNullableNumber(target.net_return_on_margin_percent) ||
+        !isNullableNumber(target.estimated_net_profit)) {
+      throw new Error('Invalid perpetual candidate target');
+    }
+    return target;
+  });
+  return { ...value, explanation, targets } as unknown as PerpCandidateAssessment;
+}
+
 export const api = {
   authSession: () => getJson<AuthSession>('/auth/session', validateAuthSession),
   authLogin: (username: string, password: string) => postJson('/auth/login', { username, password }, validateAuthLogin),
@@ -961,4 +1085,21 @@ export const api = {
     postJson('/whales/wallets', body, validateWhaleWallet, csrfToken),
   setWhaleWalletActive: (walletId: string, active: boolean, csrfToken: string) =>
     patchJson(`/whales/wallets/${encodeURIComponent(walletId)}`, { active }, validateWhaleWallet, csrfToken),
+  perpExchanges: () => getJson('/perpetuals/exchanges', (value) => {
+    if (!isObject(value) || !isTimestamp(value.checked_at) || !Array.isArray(value.items)) {
+      throw new Error('Invalid perpetual exchanges');
+    }
+    return { checked_at: value.checked_at, note: isString(value.note) ? value.note : '',
+      items: value.items.map(validatePerpHealthItem) };
+  }),
+  perpMovers: (limit = 10, options: RequestOptions = {}) =>
+    getJson<PerpMoversResponse>('/perpetuals/movers', validatePerpMovers, { limit }, options.signal),
+  perpCompare: (underlying?: string, options: RequestOptions = {}) =>
+    getJson<PerpCompareResponse>('/perpetuals/compare', validatePerpCompare, { underlying }, options.signal),
+  perpContractDetail: (contractId: string, options: RequestOptions = {}) =>
+    getJson<PerpContractDetail>(`/perpetuals/contracts/${encodeURIComponent(contractId)}`,
+      validatePerpDetail, { explanation: 'true' }, options.signal),
+  perpCandidate: (contractId: string, params: { equity?: number; risk_percent?: number } = {}, options: RequestOptions = {}) =>
+    getJson<PerpCandidateAssessment>(`/perpetuals/candidates/${encodeURIComponent(contractId)}`,
+      validatePerpCandidate, params, options.signal),
 };

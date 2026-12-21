@@ -43,6 +43,11 @@ class SignalCreate(BaseModel):
     risk_per_unit: float | None = None
     reward_risk: float | None = None
     target2_reward_risk: float | None = None
+    target3: float | None = None
+    target3_reward_risk: float | None = None
+    stop_explanation: str | None = None
+    market_regime: str | None = None
+    risk_profile: dict[str, Any] | None = None
 
     @field_validator("generated_at", "expires_at")
     @classmethod
@@ -80,17 +85,26 @@ class SignalCreate(BaseModel):
         fields=(self.entry_low,self.entry_high,self.stop_loss,self.target1,self.target2,self.risk_per_unit,self.reward_risk,self.target2_reward_risk)
         if self.direction in (Decision.LONG, Decision.SHORT) and any(value is None for value in fields):
             raise ValueError("LONG/SHORT signals require a complete risk plan")
-        if self.direction == Decision.WAIT and any(value is not None for value in fields):
+        if self.direction == Decision.WAIT and any(value is not None for value in fields + (self.target3, self.target3_reward_risk, self.stop_explanation, self.risk_profile)):
             raise ValueError("WAIT signals cannot contain an entry or risk plan")
         if self.expires_at and self.expires_at <= self.generated_at:
             raise ValueError("expires_at must follow generated_at")
         if self.direction in (Decision.LONG, Decision.SHORT):
             if not all(value > 0 for value in fields if value is not None):
                 raise ValueError("trade plan values must be positive")
+            if self.target3 is not None and self.target3 <= 0:
+                raise ValueError("trade plan values must be positive")
+            if self.target3_reward_risk is not None and self.target3_reward_risk <= 0:
+                raise ValueError("trade plan values must be positive")
             if self.direction == Decision.LONG and not (self.stop_loss < self.entry_low <= self.entry_high < self.target1 < self.target2):
                 raise ValueError("LONG plan levels are not correctly ordered")
             if self.direction == Decision.SHORT and not (self.target2 < self.target1 < self.entry_low <= self.entry_high < self.stop_loss):
                 raise ValueError("SHORT plan levels are not correctly ordered")
+            if self.target3 is not None:
+                if self.direction == Decision.LONG and self.target3 <= self.target2:
+                    raise ValueError("LONG target 3 must be above target 2")
+                if self.direction == Decision.SHORT and self.target3 >= self.target2:
+                    raise ValueError("SHORT target 3 must be below target 2")
         return self
 
 class LifecycleEvent(BaseModel):
@@ -136,3 +150,8 @@ class SignalRecord(BaseModel):
     risk_per_unit: float | None = None
     reward_risk: float | None = None
     target2_reward_risk: float | None = None
+    target3: float | None = None
+    target3_reward_risk: float | None = None
+    stop_explanation: str | None = None
+    market_regime: str | None = None
+    risk_profile: dict[str, Any] | None = None

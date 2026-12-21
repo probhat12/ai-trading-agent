@@ -83,6 +83,29 @@ def test_prediction_overview_computes_benchmarks_when_store_is_empty(monkeypatch
         assert calls == [["BTC/USDT", "ETH/USDT", "SOL/USDT"]]
 
 
+def test_horizon_overview_computes_benchmarks_when_store_is_empty(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "api.sqlite3"))
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
+        app.state.prediction_repository = PredictionRepository(
+            tmp_path / "signals.sqlite3", database_path=tmp_path / "empty-horizons.sqlite3")
+        calls = []
+
+        class FakeService:
+            async def refresh_horizons(self, assets, **kwargs):
+                calls.append([asset.symbol for asset in assets])
+                return {"updated": 0}
+
+            async def aclose(self):
+                pass
+
+        app.state.prediction_service = FakeService()
+        response = client.get("/predictions/horizons")
+        assert response.status_code == 200
+        assert response.json()["items"] == []
+        assert calls == [["BTC/USDT", "ETH/USDT", "SOL/USDT"]]
+
+
 def test_prediction_history_validates_and_returns_stored_rows(monkeypatch, tmp_path):
     monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "api.sqlite3"))
     with TestClient(app, base_url="https://testserver") as client:

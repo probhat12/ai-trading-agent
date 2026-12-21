@@ -10,6 +10,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from app.analysis.precision import CONTEXTUAL_CONDITIONS, analyze_precision_market
+from app.analysis.risk import (
+    DEFAULT_RISK_PERCENT,
+    PortfolioLimits,
+    evaluate_portfolio,
+    open_exposure_from_signals,
+)
 from app.data.crypto_universe import CryptoUniverse
 from app.data.http import AsyncJSONClient
 from app.data.market_collection import asset_class_for, derive_metrics
@@ -18,7 +24,9 @@ from app.data.provider_budget import BudgetExhausted
 from app.data.twelvedata_runtime import MarketClosed, forex_runtime
 from app.models.market import MarketType
 from app.predictions.service import assets_from_universe
+from app.signals.models import SignalStatus
 from app.signals.publication import PublicationCheck, assess_publication
+from app.signals.repository import ActiveSignalConflict
 from app.signals.service import evaluate_active_market_data, signal_create_from_analysis
 from app.strategies.engine import (
     CRYPTO_WATCHLIST, FOREX_WATCHLIST, StrategyConfig, _batch_problem,
@@ -28,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 
 class SignalScheduler:
-    def __init__(self, repository, notifier, *, interval_seconds: float = 300, lease_seconds: int = 180, forex_refresh_seconds: float | None = None, forex_session=None, news_repository=None, news_settings=None, whale_repository=None, whale_settings=None, universe: CryptoUniverse | None = None, collection=None, max_concurrency: int = 5, signal_cooldown_seconds: float = 0.0, prediction_service=None, prediction_interval_seconds: float = 300.0, quote_service=None):
+    def __init__(self, repository, notifier, *, interval_seconds: float = 300, lease_seconds: int = 180, forex_refresh_seconds: float | None = None, forex_symbol_interval_seconds: float | None = None, forex_session=None, news_repository=None, news_settings=None, whale_repository=None, whale_settings=None, universe: CryptoUniverse | None = None, collection=None, max_concurrency: int = 5, signal_cooldown_seconds: float = 0.0, prediction_service=None, prediction_interval_seconds: float = 300.0, quote_service=None, portfolio_limits: PortfolioLimits | None = None):
         if interval_seconds <= 0 or lease_seconds <= 0:
             raise ValueError("scheduler intervals must be positive")
         raw_forex_interval = (forex_refresh_seconds if forex_refresh_seconds is not None
@@ -39,6 +47,14 @@ class SignalScheduler:
             raise ValueError("forex refresh interval must be a number of seconds") from exc
         if self.forex_refresh_seconds <= 0:
             raise ValueError("forex refresh interval must be positive")
+        raw_symbol_interval = (forex_symbol_interval_seconds if forex_symbol_interval_seconds is not None
+                               else os.getenv("FOREX_SYMBOL_INTERVAL_SECONDS", "0"))
+        try:
+            self.forex_symbol_interval_seconds = float(raw_symbol_interval)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("forex symbol interval must be a number of seconds") from exc
+        if self.forex_symbol_interval_seconds < 0:
+            raise ValueError("forex symbol interval must be nonnegative")
         # Injected so tests can pin the session; production uses the weekly FX rule.
         self.forex_session = forex_session or forex_market_state
         self.last_forex_refresh_at: datetime | None = None
@@ -80,6 +96,9 @@ class SignalScheduler:
         self.last_horizons: dict[str, object] | None = None
         self.max_concurrency = int(max_concurrency)
         self.signal_cooldown_seconds = float(signal_cooldown_seconds)
+        # Compile-time transparent portfolio limits (override with environment
+        # variables or by passing PortfolioLimits in tests).
+        self.portfolio_limits = portfolio_limits or PortfolioLimits.from_env()
         self._universe_symbols: set[str] = set()
         # Asset class per discovered symbol so tokenized metals are never
         # reported as plain crypto in the scanner output.
@@ -160,8 +179,15 @@ class SignalScheduler:
                 forex_status = "deferred"
             else:
                 self.last_forex_refresh_at = now
-                scanned = await self._scan_symbols(FOREX_WATCHLIST, MarketType.FOREX,
-                                                   concurrency=min(2, self.max_concurrency))
+                if self.forex_symbol_interval_seconds > 0:
+                    scanned = await self._scan_symbols(
+                        FOREX_WATCHLIST, MarketType.FOREX,
+                        concurrency=min(2, self.max_concurrency),
+                        interval_seconds=self.forex_symbol_interval_seconds)
+                else:
+                    scanned = await self._scan_symbols(
+                        FOREX_WATCHLIST, MarketType.FOREX,
+                        concurrency=min(2, self.max_concurrency))
                 if scanned is None:
                     return {"status": "lease_lost"}
                 forex_results = scanned
@@ -316,7 +342,8 @@ class SignalScheduler:
                              "stale": snapshot.stale, "error": snapshot.error}
         return snapshot
 
-    async def _scan_symbols(self, symbols, market_type: MarketType, *, concurrency: int):
+    async def _scan_symbols(self, symbols, market_type: MarketType, *, concurrency: int,
+                            interval_seconds: float = 0.0):
         """Scan instruments with bounded concurrency and per-symbol isolation."""
         semaphore = asyncio.Semaphore(max(1, concurrency))
         lease_lost = False
@@ -342,7 +369,16 @@ class SignalScheduler:
                         now=datetime.now(timezone.utc))
                     return symbol, "failed"
 
-        results = await asyncio.gather(*(one(symbol) for symbol in symbols))
+        if interval_seconds > 0:
+            results: list[tuple[str, str]] = []
+            for index, symbol in enumerate(symbols):
+                if index:
+                    await asyncio.sleep(interval_seconds)
+                results.append(await one(symbol))
+                if lease_lost:
+                    break
+        else:
+            results = await asyncio.gather(*(one(symbol) for symbol in symbols))
         return None if lease_lost else list(results)
 
     def _scan_rows(self, crypto_results, forex_results, universe, reason_by_symbol) -> list[dict]:
@@ -600,6 +636,7 @@ class SignalScheduler:
                 "notification_failure_count": self.notification_failure_count,
                 "last_cycle": self.last_cycle,
                 "forex_refresh_interval_seconds": self.forex_refresh_seconds,
+                "forex_symbol_interval_seconds": self.forex_symbol_interval_seconds,
                 "last_forex_refresh_at": stamp(self.last_forex_refresh_at),
                 "forex_status": self.last_forex_status,
                 "last_scan": self.last_scan,
@@ -810,17 +847,81 @@ class SignalScheduler:
                 # (or notify) for a setup that has no valid entry/risk plan.
                 evaluated = any(check.status != "not_evaluated" for check in analysis.diagnostics)
                 return "rejected" if evaluated else "unavailable"
+            # A replay of the exact same completed candles is idempotent: return
+            # the already-stored signal instead of rejecting it as a duplicate.
+            key = "baseline:" + symbol + ":" + ":".join(
+                analysis.data_as_of.get(tf).isoformat() if analysis.data_as_of.get(tf) else "missing"
+                for tf in ("1h", "15m")
+            )
+            try:
+                replayed = self.repository.signal_for_dedupe_key(key)
+            except Exception:
+                replayed = None
+            if replayed is not None:
+                return "generated"
+            # Portfolio-level safeguards: block a new position when open exposure
+            # would exceed the configured transparent limits.
+            open_signals = []
+            try:
+                open_signals = self.repository.active_signals()
+            except Exception:
+                open_signals = []
+            # One active, unexpired setup per symbol and market. This blocks a new
+            # signal on the next 15m candle while the previous setup is still live.
+            active_same = next((
+                signal for signal in open_signals
+                if signal.symbol == symbol
+                and str(getattr(signal.market_type, "value", signal.market_type)) == market_type.value
+                and str(getattr(signal.status, "value", signal.status)) == SignalStatus.ACTIVE.value
+                and getattr(signal, "expires_at", current) > current
+                and str(getattr(signal.direction, "value", signal.direction)) in ("LONG", "SHORT")
+            ), None)
+            if active_same is not None:
+                if self._cycle_diagnostics:
+                    for entry in reversed(self._cycle_diagnostics):
+                        if entry.get("symbol") == symbol:
+                            entry["reason"] = f"An active setup already exists for {symbol} ({active_same.signal_id})."
+                            entry["failed_condition"] = "duplicate_active"
+                            break
+                return "rejected"
+            if True:
+                profile = analysis.plan.risk_profile if analysis.plan is not None else None
+                defaults = (profile or {}).get("account_defaults") if isinstance(profile, dict) else None
+                proposed_risk = float(defaults.get("risk_percent", DEFAULT_RISK_PERCENT)) if isinstance(defaults, dict) else DEFAULT_RISK_PERCENT
+                portfolio = evaluate_portfolio(
+                    proposed_symbol=symbol,
+                    proposed_direction=analysis.direction.value,
+                    open_positions=open_exposure_from_signals(open_signals),
+                    limits=self.portfolio_limits,
+                    proposed_risk_percent=proposed_risk,
+                    market_type=market_type.value,
+                )
+                if not portfolio.allowed:
+                    reason = "Portfolio exposure limit: " + "; ".join(portfolio.reasons)
+                    if self._cycle_diagnostics:
+                        for entry in reversed(self._cycle_diagnostics):
+                            if entry.get("symbol") == symbol:
+                                entry["reason"] = reason
+                                entry["failed_condition"] = "portfolio_limit"
+                                break
+                    return "rejected"
             # The plan was built from a closed candle, which may already be up to
             # a minute and a half old by the time the scan reaches this symbol.
             # Confirm the setup against the live quote before persisting it.
             publication = await self._publication_check(analysis, current)
             if not publication.actionable:
                 return "entry_invalidated" if publication.entry_status == "entry_invalidated" else "quote_unavailable"
-            key = "baseline:" + symbol + ":" + ":".join(
-                analysis.data_as_of.get(tf).isoformat() if analysis.data_as_of.get(tf) else "missing"
-                for tf in ("1h", "15m")
-            )
-            record = self.repository.create_signal(signal_create_from_analysis(analysis), dedupe_key=key)
+            try:
+                record = self.repository.create_signal(
+                    signal_create_from_analysis(analysis), dedupe_key=key, require_no_active=True)
+            except ActiveSignalConflict:
+                if self._cycle_diagnostics:
+                    for entry in reversed(self._cycle_diagnostics):
+                        if entry.get("symbol") == symbol:
+                            entry["reason"] = f"An active setup already exists for {symbol}."
+                            entry["failed_condition"] = "duplicate_active"
+                            break
+                return "rejected"
             self._record_publication(record, publication)
             self._last_signal_at[symbol] = current
             return "generated"

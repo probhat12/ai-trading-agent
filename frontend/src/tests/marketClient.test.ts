@@ -48,7 +48,7 @@ describe('market chart API client', () => {
     expect(Object.fromEntries(url.searchParams)).toMatchObject({
       timeframe: '1h', limit: '300', market: 'auto', indicators: 'true', signals: 'false',
     });
-    expect(options).toMatchObject({ method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    expect(options).toMatchObject({ method: 'GET', credentials: 'include', headers: { Accept: 'application/json' } });
   });
 
   it('normalizes forex separators without encoding the path away', async () => {

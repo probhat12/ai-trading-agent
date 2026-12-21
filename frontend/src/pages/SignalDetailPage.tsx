@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { ApiError, api } from '../api/client';
 import type { LifecycleEvent, Quote, SignalPublication, SignalRecord } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
+import { RiskCalculator } from '../components/RiskCalculator';
 import { formatTimestamp } from '../components/SignalHistoryCard';
 
 function number(value: number | null) {
@@ -44,12 +45,25 @@ function QuoteCard({ quote, error }: { quote: Quote | null; error: string | null
 }
 function Plan({ signal }: { signal: SignalRecord }) {
   if (signal.direction === 'WAIT') return <p className="levels-empty">No entry or risk plan is recorded for this WAIT signal.</p>;
-  return <div className="detail-level-grid">{[
+  const profile = signal.risk_profile;
+  const rows: Array<[string, string]> = [
     ['Entry zone', signal.entry_low === null || signal.entry_high === null ? '—' : `${number(signal.entry_low)} – ${number(signal.entry_high)}`],
-    ['Stop-loss', number(signal.stop_loss)], ['Target 1', number(signal.target1)], ['Target 2', number(signal.target2)],
-    ['Risk per unit', number(signal.risk_per_unit)], ['Reward / risk', signal.reward_risk === null ? '—' : `${signal.reward_risk.toFixed(3)}R`],
+    ['Stop-loss (suggested)', number(signal.stop_loss)], ['Target 1', number(signal.target1)], ['Target 2', number(signal.target2)],
+    ['Target 3', number(signal.target3 ?? null)],
+    ['Risk per unit', number(signal.risk_per_unit)], ['Reward / risk (gross)', signal.reward_risk === null ? '—' : `${signal.reward_risk.toFixed(3)}R`],
+    ['Reward / risk (net of est. costs)', profile?.net_reward_risk == null ? '—' : `${profile.net_reward_risk.toFixed(3)}R`],
     ['Target 2 reward / risk', signal.target2_reward_risk === null ? '—' : `${signal.target2_reward_risk.toFixed(3)}R`],
-  ].map(([label, value]) => <div className="detail-level" key={label}><small>{label}</small><strong>{value}</strong></div>)}</div>;
+    ['Target 3 reward / risk', signal.target3_reward_risk == null ? '—' : `${signal.target3_reward_risk.toFixed(3)}R`],
+    ['Market regime', signal.market_regime ?? profile?.market_context?.regime ?? '—'],
+    ['Volatility regime', profile?.market_context?.volatility_regime ?? '—'],
+    ['Low-volatility quality', profile?.market_context?.low_volatility_quality === undefined ? '—' : profile.market_context.low_volatility_quality ? 'Yes (quality note)' : 'No'],
+  ];
+  return <>
+    <div className="detail-level-grid">{rows.map(([label, value]) => <div className="detail-level" key={label}><small>{label}</small><strong>{value}</strong></div>)}</div>
+    {(signal.stop_explanation || profile?.stop?.explanation) && <div className="stop-explanation"><small>WHY THIS STOP INVALIDATES THE SETUP</small><p>{signal.stop_explanation ?? profile?.stop?.explanation}</p>{profile?.stop && <span>Source: {profile.stop.source.replaceAll('_', ' ')} · {profile.stop.distance_percent.toFixed(2)}% from entry{profile.stop.atr_multiple != null ? ` · ${profile.stop.atr_multiple.toFixed(2)} ATR` : ''}</span>}</div>}
+    {profile?.warnings && profile.warnings.length > 0 && <div className="risk-warnings"><small>RISK WARNINGS</small><ul className="plain-list">{profile.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul></div>}
+    {profile?.market_context?.notes && profile.market_context.notes.length > 0 && <div className="risk-warnings"><small>MARKET CONTEXT NOTES</small><ul className="plain-list">{profile.market_context.notes.map((note, index) => <li key={`${index}-${note}`}>{note}</li>)}</ul></div>}
+  </>;
 }
 function SignalDetails({ signal, events, publication, quote, quoteError }: { signal: SignalRecord; events: LifecycleEvent[]; publication: SignalPublication | null; quote: Quote | null; quoteError: string | null }) {
   const entries = useMemo(() => ordered(events), [events]);
@@ -60,7 +74,8 @@ function SignalDetails({ signal, events, publication, quote, quoteError }: { sig
     <div className="detail-hero panel"><div className={`decision-mark decision-${signal.direction.toLowerCase()}`}>{signal.direction === 'LONG' ? '↗' : signal.direction === 'SHORT' ? '↘' : '—'}</div><div className="detail-hero-main"><span className="eyebrow">{signal.market_type.toUpperCase()} · {signal.timeframe}</span><h1>{signal.symbol}</h1><p>{signal.instrument_id} · Strategy: {signal.strategy_name}</p></div><div className="detail-hero-tags"><span className={`tag tone-${signal.direction.toLowerCase()}`}>{signal.direction}</span><span className={`tag ${signal.status === 'active' ? 'tone-good' : signal.status === 'stopped_out' ? 'tone-short' : 'tone-muted'}`}>{signal.status.replaceAll('_', ' ')}</span></div></div>
     <QuoteCard quote={quote} error={quoteError} />
     <div className="detail-grid">
-      <section className="panel"><div className="panel-heading"><div><span className="eyebrow">RISK PLAN</span><h2>Levels and reward / risk</h2></div></div><Plan signal={signal} /></section>
+      <section className="panel detail-span"><div className="panel-heading"><div><span className="eyebrow">RISK PLAN</span><h2>Levels and reward / risk</h2><p className="section-note">Suggested stop-loss, structural and measured-move targets, reward/risk after illustrative costs, and market context. No entry is forced when a sensible stop or target cannot be built.</p></div></div><Plan signal={signal} /></section>
+      <RiskCalculator signal={signal} />
       <section className="panel"><div className="panel-heading"><div><span className="eyebrow">ANALYSIS</span><h2>{contextualStrategy ? 'Contextual reasoning' : 'Recorded reasons'}</h2><p className="section-note">{contextualStrategy ? 'Structure (BOS/CHOCH), liquidity sweeps, volume, market regime and multi-timeframe alignment recorded by the contextual engine. Evidence balance is not a probability or a win-rate.' : 'Rule-based evidence, not a calibrated probability or win-rate. News and tracked-account notes are contextual only.'}</p></div></div>{technical.length ? <ul className="plain-list">{technical.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}</ul> : !contextual.length ? <EmptyState title="No reasons recorded" /> : null}{contextual.length > 0 && <div className="signal-context"><h3>External context · informational only</h3><ul className="plain-list">{contextual.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}</ul></div>}</section>
       <section className="panel"><div className="panel-heading"><div><span className="eyebrow">INVALIDATION</span><h2>Conditions</h2></div></div>{signal.invalidation_conditions.length ? <ul className="plain-list">{signal.invalidation_conditions.map((condition, index) => <li key={`${index}-${condition}`}>{condition}</li>)}</ul> : <EmptyState title="No conditions recorded" />}<p className="chart-note">Lifecycle evaluation uses completed 15m candle highs and lows, so the stop is triggered by a touch even when the candle closes back inside the range. Conditions recorded before this wording was corrected keep their original text.</p></section>
       <section className="panel"><div className="panel-heading"><div><span className="eyebrow">PROVENANCE</span><h2>Provider and source timestamps</h2></div></div><dl className="metadata-grid"><div><dt>Provider</dt><dd>{signal.provider}</dd></div>{publication && <><div><dt>Publication check</dt><dd>{publication.entry_status.replaceAll('_', ' ')} · {formatTimestamp(publication.checked_at)}</dd></div><div><dt>Publication quote</dt><dd>{publication.quote_price === null ? '—' : `${number(publication.quote_price)} · ${publication.provider}`}{publication.quote_age_seconds === null ? '' : ` · ${Math.round(publication.quote_age_seconds)}s old`}</dd></div></>}<div><dt>Created</dt><dd>{formatTimestamp(signal.created_at)}</dd></div><div><dt>Generated</dt><dd>{formatTimestamp(signal.generated_at)}</dd></div><div><dt>Expires</dt><dd>{formatTimestamp(signal.expires_at)}</dd></div><div><dt>Status updated</dt><dd>{formatTimestamp(signal.status_updated_at)}</dd></div>{Object.entries(signal.data_sources).map(([key, value]) => <div key={`source-${key}`}><dt>Source · {key}</dt><dd>{value}</dd></div>)}{Object.entries(signal.data_as_of).map(([key, value]) => <div key={`asof-${key}`}><dt>Source time · {key}</dt><dd>{formatTimestamp(value)} · {signal.data_age_seconds[key] === undefined ? 'age unavailable' : `${signal.data_age_seconds[key]}s old`}</dd></div>)}</dl></section>

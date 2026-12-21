@@ -63,6 +63,18 @@ describe('signal history workspace', () => {
     }), expect.objectContaining({ signal: expect.any(AbortSignal) })));
   });
 
+  it('switches between Live Signals and Historical Signals views', async () => {
+    mockApi.signals.mockResolvedValue(page());
+    history();
+    await screen.findByText('BTC/USDT');
+    expect(mockApi.signals.mock.calls[0]?.[0]).toMatchObject({ view: 'live', offset: 0, limit: 25 });
+    fireEvent.click(screen.getByRole('tab', { name: 'Historical Signals' }));
+    await waitFor(() => expect(mockApi.signals).toHaveBeenLastCalledWith(
+      expect.objectContaining({ view: 'history', offset: 0, limit: 25 }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })));
+    expect(screen.getByRole('tab', { name: 'Historical Signals' })).toHaveAttribute('aria-selected', 'true');
+  });
+
   it('renders empty, unavailable and malformed response states', async () => {
     mockApi.signals.mockResolvedValueOnce(page([], 0));
     history();

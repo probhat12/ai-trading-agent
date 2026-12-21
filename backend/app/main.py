@@ -41,6 +41,8 @@ from app.signals.service import evaluate_latest_market_data
 from app.notifications.telegram import TelegramNotifier
 from app.signals.scheduler import SignalScheduler
 from app.news.api import router as news_router
+from app.perpetuals.api import router as perpetuals_router
+from app.perpetuals.service import PerpetualIntelligenceService
 from app.news.models import NewsSettings
 from app.news.repository import NewsRepository
 from app.news.scheduler import NewsScheduler
@@ -105,6 +107,9 @@ async def lifespan(app: FastAPI):
     app.state.market_collection_repository = MarketCollectionRepository(signal_path)
     app.state.market_collection = MarketCollectionService(
         app.state.market_collection_repository)
+    # Perpetual discovery is read-only and refreshed on demand; it starts no
+    # extra background scheduler and never touches the production signal engine.
+    app.state.perpetuals = PerpetualIntelligenceService()
     app.state.candle_service = CandleService(signal_repository=app.state.signals)
     app.state.quote_service = QuoteService()
     # Predictions live in a dedicated sidecar database: no existing table is
@@ -220,6 +225,7 @@ async def lifespan(app: FastAPI):
             await app.state.scheduler.stop()
             await app.state.scheduler_task
         await app.state.telegram.aclose()
+        await app.state.perpetuals.aclose()
         await app.state.prediction_service.aclose()
         await app.state.market_snapshot_service.aclose()
         await app.state.candle_service.aclose()
@@ -262,6 +268,7 @@ if CORS_ORIGINS:
 app.add_middleware(RateLimitMiddleware)
 app.include_router(auth_router)
 app.include_router(news_router)
+app.include_router(perpetuals_router)
 app.include_router(whales_router)
 app.include_router(predictions_router)
 
@@ -612,9 +619,9 @@ async def historical_signals(
     direction: Decision | None = None, status: SignalStatus | None = None,
     symbol: str | None = Query(None,max_length=50), market_type: str | None = Query(None,pattern="^(crypto|forex)$"),
     from_date: datetime | None = Query(None,alias="from"), until: datetime | None = Query(None,alias="until"),
-    include_wait: bool = Query(False),
+    include_wait: bool = Query(False), view: str | None = Query(None, pattern="^(live|history)$"),
 ):
-    items,total=app.state.signals.list_signals(limit=limit,offset=offset,direction=direction,status=status,symbol=symbol,market_type=market_type,since=from_date,until=until,actionable_only=not include_wait)
+    items,total=app.state.signals.list_signals(limit=limit,offset=offset,direction=direction,status=status,symbol=symbol,market_type=market_type,since=from_date,until=until,actionable_only=not include_wait,live_only=view=="live",historical_only=view=="history")
     return {"items":[x.model_dump(mode="json") for x in items],"limit":limit,"offset":offset,"total":total}
 
 @app.get("/signals/{signal_id}")

@@ -26,7 +26,26 @@ def signal_create_from_analysis(result, *, instrument_id: str | None = None):
     plan=result.plan
     values={"instrument_id":instrument_id,"symbol":result.symbol,"market_type":result.market_type,"direction":result.direction,"strategy_name":result.strategy_name,"generated_at":result.generated_at,"data_sources":dict(result.data_sources),"data_as_of":dict(result.data_as_of),"data_age_seconds":dict(result.data_age_seconds),"indicators":{key:asdict(snapshot) for key,snapshot in result.indicators.items()},"reasons":result.reasons,"invalidation_conditions":result.invalidation_conditions,"timeframe":",".join(result.data_as_of) or "1h,15m"}
     if plan is not None:
-        values.update(entry_low=plan.entry_low,entry_high=plan.entry_high,stop_loss=plan.stop_loss,target1=plan.target1,target2=plan.target2,risk_per_unit=plan.risk_per_unit,reward_risk=plan.reward_risk,target2_reward_risk=plan.target2_reward_risk)
+        risk_profile = getattr(plan, "risk_profile", None)
+        market_regime = None
+        if isinstance(risk_profile, dict):
+            market_context = risk_profile.get("market_context")
+            if isinstance(market_context, dict):
+                market_regime = market_context.get("regime")
+        if market_regime is None:
+            contextual = getattr(result, "contextual", None)
+            context = getattr(contextual, "context", None)
+            market_regime = getattr(context, "regime", None)
+        values.update(
+            entry_low=plan.entry_low, entry_high=plan.entry_high, stop_loss=plan.stop_loss,
+            target1=plan.target1, target2=plan.target2, risk_per_unit=plan.risk_per_unit,
+            reward_risk=plan.reward_risk, target2_reward_risk=plan.target2_reward_risk,
+            target3=getattr(plan, "target3", None),
+            target3_reward_risk=getattr(plan, "target3_reward_risk", None),
+            stop_explanation=(getattr(plan, "stop_explanation", "") or None),
+            market_regime=market_regime,
+            risk_profile=risk_profile,
+        )
     return SignalCreate.model_validate(values)
 
 

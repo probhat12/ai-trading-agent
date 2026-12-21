@@ -20,7 +20,7 @@ balance of recorded readings, not a probability.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 from typing import Collection, Mapping, MutableMapping, Sequence
 
@@ -35,9 +35,17 @@ from app.analysis.engine import CONTEXTUAL_CONDITIONS, _contextual_diagnostics
 from app.analysis.liquidity import LiquidityAnalysis, detect_liquidity
 from app.analysis.multitimeframe import MultiTimeframe, aggregate_candles, analyze_timeframes
 from app.analysis.regime import MarketContext, analyze_context
+from app.analysis.risk import (
+    DEFAULT_ACCOUNT_EQUITY,
+    DEFAULT_RISK_PERCENT,
+    ROUND_TRIP_COST_RATE,
+    RiskParameters,
+    build_risk_plan,
+    build_risk_profile,
+)
 from app.analysis.structure import MarketStructure, detect_structure
 from app.analysis.volume import VolumeIntelligence, analyze_volume
-from app.indicators.technical import IndicatorSnapshot, analyze_candles
+from app.indicators.technical import IndicatorSnapshot, _CandleWindowKey, analyze_candles
 from app.models.market import CandleBatch, MarketType
 from app.strategies.engine import (
     AnalysisResult,
@@ -61,8 +69,14 @@ MIN_ATR_PERCENT_1H = 0.0025   # 0.25%
 MIN_EFFICIENCY_RATIO = 0.25
 MAX_EXTENDED_ATR = 2.0
 FRESH_STRUCTURE_BARS = 8
-STOP_MIN_ATR = 0.8
-STOP_MAX_ATR = 2.5
+# V3.2 calibrated structural stop minimums were 2.5-3.5 ATR; the production
+# engine uses 2.5 ATR as the lower calibration bound combined with structure and
+# a cost-aware floor. It is not a universal fixed stop distance.
+STOP_MIN_ATR = 2.5
+STOP_MAX_ATR = 5.0
+STOP_MAX_PERCENT = 0.05
+MIN_NET_REWARD_RISK = 1.0
+MAX_COST_FRACTION_OF_RISK = 0.33
 STRUCTURE_BUFFER_ATR = 0.35
 ENTRY_ZONE_ATR = 0.1
 
@@ -79,6 +93,9 @@ class PrecisionParameters:
     fresh_structure_bars: int = FRESH_STRUCTURE_BARS
     stop_min_atr: float = STOP_MIN_ATR
     stop_max_atr: float = STOP_MAX_ATR
+    stop_max_percent: float = STOP_MAX_PERCENT
+    min_net_reward_risk: float = MIN_NET_REWARD_RISK
+    max_cost_fraction_of_risk: float = MAX_COST_FRACTION_OF_RISK
     structure_buffer_atr: float = STRUCTURE_BUFFER_ATR
     entry_zone_atr: float = ENTRY_ZONE_ATR
 
@@ -135,87 +152,23 @@ def _build_plan_v2(
     liquidity: LiquidityAnalysis,
     parameters: PrecisionParameters,
 ) -> SignalPlan:
-    """Build a structural plan with a volatility floor and cap on the stop."""
-    if direction == DecisionDirection.WAIT:
-        raise ValueError("no plan is built for a WAIT decision")
-    if atr_value <= 0:
-        raise ValueError("atr must be positive")
-    zone = atr_value * parameters.entry_zone_atr
-    entry_low, entry_high = entry - zone, entry + zone
-    buffer = atr_value * parameters.structure_buffer_atr
-    min_stop_distance = parameters.stop_min_atr * atr_value
-    max_stop_distance = parameters.stop_max_atr * atr_value
-
-    if direction == DecisionDirection.LONG:
-        candidates: list[float] = []
-        if structure_entry.supports:
-            candidates.append(structure_entry.supports[0] - buffer)
-        if structure_primary.supports:
-            candidates.append(structure_primary.supports[0] - buffer)
-        if liquidity.nearest_liquidity_below is not None:
-            candidates.append(liquidity.nearest_liquidity_below - buffer)
-        below = [level for level in candidates if level < entry_low - 0.2 * atr_value]
-        stop = max(below) if below else entry - 1.5 * atr_value
-        # Volatility floor: keep the stop away from ordinary 15m noise.
-        stop = min(stop, entry_low - min_stop_distance)
-        if entry - stop > max_stop_distance:
-            raise ValueError("structural stop is wider than the maximum volatility stop")
-        risk = entry_high - stop
-        if risk <= 0:
-            raise ValueError("stop does not leave a positive risk distance")
-        above = sorted({level for level in list(structure_entry.resistances) + list(structure_primary.resistances)
-                        if level - buffer > entry_high})
-        qualifying = [level - buffer for level in above
-                      if (level - buffer - entry_high) / risk >= parameters.min_reward_risk]
-        if not qualifying:
-            raise ValueError("no structural resistance reaches the minimum reward/risk")
-        target1 = qualifying[0]
-        further = [level for level in qualifying if level > target1]
-        target2 = further[0] if further else target1 + risk
-        if target2 <= target1:
-            target2 = target1 + risk
-        rr1, rr2 = (target1 - entry_high) / risk, (target2 - entry_high) / risk
-    else:
-        candidates = []
-        if structure_entry.resistances:
-            candidates.append(structure_entry.resistances[0] + buffer)
-        if structure_primary.resistances:
-            candidates.append(structure_primary.resistances[0] + buffer)
-        if liquidity.nearest_liquidity_above is not None:
-            candidates.append(liquidity.nearest_liquidity_above + buffer)
-        above_stop = [level for level in candidates if level > entry_high + 0.2 * atr_value]
-        stop = min(above_stop) if above_stop else entry + 1.5 * atr_value
-        # Volatility floor: keep the stop away from ordinary 15m noise.
-        stop = max(stop, entry_high + min_stop_distance)
-        if stop - entry > max_stop_distance:
-            raise ValueError("structural stop is wider than the maximum volatility stop")
-        risk = stop - entry_low
-        if risk <= 0:
-            raise ValueError("stop does not leave a positive risk distance")
-        below = sorted({level for level in list(structure_entry.supports) + list(structure_primary.supports)
-                        if level + buffer < entry_low}, reverse=True)
-        qualifying = [level + buffer for level in below
-                      if (entry_low - (level + buffer)) / risk >= parameters.min_reward_risk]
-        if not qualifying:
-            raise ValueError("no structural support reaches the minimum reward/risk")
-        target1 = qualifying[0]
-        further = [level for level in qualifying if level < target1]
-        target2 = further[0] if further else target1 - risk
-        if target2 >= target1:
-            target2 = target1 - risk
-        rr1, rr2 = (entry_low - target1) / risk, (entry_low - target2) / risk
-
-    values = (entry_low, entry_high, stop, target1, target2, risk, rr1, rr2)
-    if not all(value == value and abs(value) != float("inf") for value in values):
-        raise ValueError("calculated trade levels are invalid")
-    if direction == DecisionDirection.LONG and not (stop < entry_low <= entry_high < target1 < target2):
-        raise ValueError("calculated LONG levels are not ordered")
-    if direction == DecisionDirection.SHORT and not (target2 < target1 < entry_low <= entry_high < stop):
-        raise ValueError("calculated SHORT levels are not ordered")
-    if rr1 < parameters.min_reward_risk:
-        raise ValueError(f"reward/risk {rr1:.2f}:1 is below the {parameters.min_reward_risk:.2f}:1 minimum")
-    return SignalPlan(entry_low=entry_low, entry_high=entry_high, stop_loss=stop, target1=target1,
-                      target2=target2, risk_per_unit=risk, reward_risk=rr1, target2_reward_risk=rr2)
+    """Build a structure/volatility/cost-aware plan with three targets."""
+    risk_parameters = RiskParameters(
+        entry_zone_atr=parameters.entry_zone_atr,
+        structure_buffer_atr=parameters.structure_buffer_atr,
+        stop_min_atr=parameters.stop_min_atr,
+        stop_max_atr=parameters.stop_max_atr,
+        stop_max_percent=parameters.stop_max_percent,
+        min_reward_risk=parameters.min_reward_risk,
+        min_net_reward_risk=parameters.min_net_reward_risk,
+        max_cost_fraction_of_risk=parameters.max_cost_fraction_of_risk,
+        round_trip_cost_rate=ROUND_TRIP_COST_RATE,
+    )
+    return build_risk_plan(
+        direction, entry=entry, atr_value=atr_value,
+        structure_entry=structure_entry, structure_primary=structure_primary,
+        liquidity=liquidity, parameters=risk_parameters,
+    )
 
 
 def decide_precision(
@@ -383,9 +336,20 @@ def decide_precision(
     except ValueError as exc:
         return wait(f"No valid precision plan: {exc}.", "risk_reward")
 
+    risk_profile = build_risk_profile(plan, direction, context=context, mtf=mtf, volume=volume)
+    if not risk_profile["suitable_leverages"]:
+        return wait("The trade is unsuitable at the supported leverage options (5x, 10x, 20x): "
+                    + "; ".join(view["suitability_reason"] for view in risk_profile["position_sizing"].values()
+                                 if view.get("suitability_reason") or "risk or margin limits") + ".",
+                    "risk_reward")
+    plan = dataclass_replace(plan, risk_profile=risk_profile)
     reason = (f"{direction.value} precision setup: 4h/1h/15m {side} alignment, fresh 15m "
-              f"{event.kind} {side}, {plan.reward_risk:.2f}:1 reward/risk, evidence balance "
-              f"{score:.0f}/100 ({_label(score)}). The evidence balance is not a probability.")
+              f"{event.kind} {side}, {plan.reward_risk:.2f}:1 gross reward/risk "
+              f"({plan.net_reward_risk:.2f}:1 after estimated costs), evidence balance "
+              f"{score:.0f}/100 ({_label(score)}). The evidence balance is not a probability. "
+              f"Suggested stop {plan.stop_loss:.8g} ({plan.stop_source}); TP1 {plan.target1:.8g}, "
+              f"TP2 {plan.target2:.8g}, TP3 {plan.target3:.8g}. Leverage changes required margin, "
+              "not the account risk at the stop.")
     trace.append(reason)
     return _finish(direction, plan, reason=reason, gate=None, items=items, trace=trace, **common)
 
@@ -483,9 +447,35 @@ def analyze_precision_market(
         return waiting("1h and 15m data windows are inconsistent.")
 
     indicators: dict[str, IndicatorSnapshot] = {}
+
+    def snapshot(batch: CandleBatch) -> IndicatorSnapshot:
+        key = ("snapshot", cfg.minimum_bars, _CandleWindowKey(batch.candles))
+        if indicator_cache is not None and key in indicator_cache:
+            return indicator_cache[key]
+        result = analyze_candles(batch, minimum_bars=cfg.minimum_bars)
+        if indicator_cache is not None:
+            if len(indicator_cache) >= 64:
+                oldest = next(iter(indicator_cache))
+                del indicator_cache[oldest]
+            indicator_cache[key] = result
+        return result
+
+    def aggregate(candles, factor: int, timeframe: str):
+        if indicator_cache is None:
+            return aggregate_candles(candles, factor, timeframe)
+        key = ("aggregate", factor, timeframe, _CandleWindowKey(candles))
+        if key in indicator_cache:
+            return indicator_cache[key]
+        result = aggregate_candles(candles, factor, timeframe)
+        if len(indicator_cache) >= 64:
+            oldest = next(iter(indicator_cache))
+            del indicator_cache[oldest]
+        indicator_cache[key] = result
+        return result
+
     try:
-        indicators["1h"] = analyze_candles(hourly, minimum_bars=cfg.minimum_bars)
-        indicators["15m"] = analyze_candles(fifteen_minute, minimum_bars=cfg.minimum_bars)
+        indicators["1h"] = snapshot(hourly)
+        indicators["15m"] = snapshot(fifteen_minute)
     except ValueError as exc:
         return waiting(f"Indicator input is invalid: {exc}")
 
@@ -498,9 +488,15 @@ def analyze_precision_market(
         trend_1h = "MIXED"
 
     try:
-        four_hour = aggregate_candles(hourly.candles, 4, "4h")
-        structure_1h = detect_structure(hourly.candles, atr_value=hourly_ind.atr14)
-        structure_15m = detect_structure(fifteen_minute.candles, atr_value=signal_ind.atr14)
+        four_hour = aggregate(hourly.candles, 4, "4h")
+        mtf = analyze_timeframes(hourly=hourly.candles, fifteen_minute=fifteen_minute.candles,
+                                 four_hour=four_hour, hourly_snapshot=hourly_ind,
+                                 fifteen_minute_snapshot=signal_ind)
+        structure_4h = mtf.higher.structure
+        structure_1h = mtf.primary.structure
+        structure_15m = mtf.entry.structure
+        if structure_1h is None or structure_15m is None:
+            raise ValueError("atr_value must be positive")
         liquidity = detect_liquidity(fifteen_minute.candles, atr_value=signal_ind.atr14,
                                      swings=structure_15m.swings)
         volume = analyze_volume(fifteen_minute.candles, swings=structure_15m.swings,
@@ -510,10 +506,8 @@ def analyze_precision_market(
             structure_bias=structure_15m.bias, macd_histogram=signal_ind.macd.histogram,
             volume_available=volume.available, relative_volume=volume.relative_volume,
             news_headlines=news_context)
-        mtf = analyze_timeframes(hourly=hourly.candles, fifteen_minute=fifteen_minute.candles,
-                                 four_hour=four_hour)
         decision = decide_precision(
-            mtf=mtf, structure_4h=mtf.higher.structure, structure_1h=structure_1h,
+            mtf=mtf, structure_4h=structure_4h, structure_1h=structure_1h,
             structure_15m=structure_15m, liquidity=liquidity, volume=volume, context=context,
             entry_price=signal_ind.latest_close, ema20_15m=signal_ind.ema20,
             atr_15m=signal_ind.atr14, hourly_atr_percent=hourly_ind.atr_percent,
@@ -534,7 +528,36 @@ def analyze_precision_market(
         return replace(result, reasons=reasons, contextual=assessment, failed_condition=decision.gate)
 
     plan = decision.plan
+    risk_profile = plan.risk_profile or {}
+    entry_mid = (plan.entry_low + plan.entry_high) / 2
+    cost_percent = ROUND_TRIP_COST_RATE * 100.0
+    plan_lines = (
+        f"Risk plan: entry zone {plan.entry_low:.8g} to {plan.entry_high:.8g} (mid {entry_mid:.8g}); "
+        f"suggested stop-loss {plan.stop_loss:.8g} ({plan.stop_source}, "
+        f"{plan.stop_atr_multiple:.2f} ATR, {(plan.stop_distance_percent or 0.0):.2%} from entry). "
+        f"{plan.stop_explanation}",
+        f"Targets: TP1 {plan.target1:.8g} ({plan.reward_risk:.2f}R gross / "
+        f"{plan.net_reward_risk:.2f}R net, {plan.target1_source or 'structure'}); "
+        f"TP2 {plan.target2:.8g} ({plan.target2_reward_risk:.2f}R gross / "
+        f"{plan.net_target2_reward_risk:.2f}R net, {plan.target2_source or 'structure'}); "
+        f"TP3 {plan.target3:.8g} ({plan.target3_reward_risk:.2f}R gross / "
+        f"{plan.net_target3_reward_risk:.2f}R net, {plan.target3_source or 'structure'}).",
+        f"Estimated round-trip trading costs are {cost_percent:.2f}% of notional (10 bps fee per side, "
+        "5 bps slippage per side, 2 bps spread round trip; funding is not included). "
+        "Net reward/risk subtracts these costs from each target and adds them to the loss at the stop.",
+        "Leverage (5x, 10x, 20x) changes required margin and liquidation distance only; "
+        "position size is recalculated from account risk and the stop distance, so a wider stop "
+        "gives a smaller position, never a larger one for the same risk budget.",
+        "Market regime and low-volatility context are recorded as quality considerations, not as "
+        "proof of a trading edge. This is not a profitability or win-rate claim.",
+    )
+    for note in (risk_profile.get("market_context") or {}).get("notes", []):
+        plan_lines = plan_lines + (note,)
+    for warning in risk_profile.get("warnings", []):
+        plan_lines = plan_lines + (f"Risk warning: {warning}",)
+    reasons = tuple(dict.fromkeys(reasons + plan_lines))
     invalidation = (
+        plan.stop_explanation,
         f"A completed 15m candle trades {'at or below' if decision.direction == DecisionDirection.LONG else 'at or above'} "
         f"the stop at {plan.stop_loss:.8g} (touch rule).",
         f"The 1h structure bias stops being {'bullish' if decision.direction == DecisionDirection.LONG else 'bearish'}.",

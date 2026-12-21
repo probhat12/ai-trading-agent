@@ -70,6 +70,37 @@ class IndicatorSnapshot:
     source: str
 
 
+class _CandleWindowKey:
+    """Identity-based key for an immutable candle sequence.
+
+    Hashing every candle model on each cache lookup is expensive. The key keeps
+    a strong reference to the tuple so element ids cannot be reused while the
+    key is in the cache. Equal windows can be separate tuple objects that share
+    the same immutable candle instances.
+    """
+
+    __slots__ = ("candles", "_hash")
+
+    def __init__(self, candles: tuple[OHLCVCandle, ...]) -> None:
+        self.candles = candles
+        if candles:
+            self._hash = hash((id(candles[0]), id(candles[-1]), len(candles)))
+        else:
+            self._hash = hash((0, 0, 0))
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _CandleWindowKey):
+            return NotImplemented
+        if self.candles is other.candles:
+            return True
+        if len(self.candles) != len(other.candles):
+            return False
+        return all(left is right for left, right in zip(self.candles, other.candles))
+
+
 def _period(period: int) -> None:
     if period < 1:
         raise ValueError("period must be positive")
@@ -158,15 +189,18 @@ def macd(
 
 
 def _true_ranges(candles: Sequence[OHLCVCandle]) -> list[float]:
-    result: list[float] = []
-    previous_close: float | None = None
-    for candle in candles:
-        high, low, close = float(candle.high), float(candle.low), float(candle.close)
-        result.append(
-            high - low if previous_close is None
-            else max(high - low, abs(high - previous_close), abs(low - previous_close))
-        )
-        previous_close = close
+    if not candles:
+        return []
+    highs = [float(candle.high) for candle in candles]
+    lows = [float(candle.low) for candle in candles]
+    closes = [float(candle.close) for candle in candles]
+    result: list[float] = [highs[0] - lows[0]]
+    append = result.append
+    abs_ = abs
+    max_ = max
+    for index in range(1, len(highs)):
+        high, low, previous_close = highs[index], lows[index], closes[index - 1]
+        append(max_(high - low, abs_(high - previous_close), abs_(low - previous_close)))
     return result
 
 
@@ -183,6 +217,59 @@ def atr(candles: Sequence[OHLCVCandle], period: int = 14) -> list[float | None]:
         previous = (previous * (period - 1) + ranges[index]) / period
         result[index] = previous
     return result
+
+
+def _atr_last(candles: Sequence[OHLCVCandle], period: int = 14) -> float | None:
+    """Return only the final Wilder ATR with the same arithmetic as ``atr``."""
+    _period(period)
+    count = len(candles)
+    if count < period:
+        return None
+    highs = [float(candle.high) for candle in candles]
+    lows = [float(candle.low) for candle in candles]
+    closes = [float(candle.close) for candle in candles]
+    first: list[float] = [highs[0] - lows[0]]
+    append = first.append
+    for index in range(1, period):
+        high, low, previous_close = highs[index], lows[index], closes[index - 1]
+        append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
+    previous = fmean(first)
+    for index in range(period, count):
+        high, low, previous_close = highs[index], lows[index], closes[index - 1]
+        current = max(high - low, abs(high - previous_close), abs(low - previous_close))
+        previous = (previous * (period - 1) + current) / period
+    return previous
+
+
+def _atr_tail(
+    candles: Sequence[OHLCVCandle], period: int = 14, window: int = 100
+) -> list[float]:
+    """Return the final ``window`` non-None ATR values with the same arithmetic as ``atr``."""
+    _period(period)
+    count = len(candles)
+    if count < period:
+        return []
+    highs = [float(candle.high) for candle in candles]
+    lows = [float(candle.low) for candle in candles]
+    closes = [float(candle.close) for candle in candles]
+    first: list[float] = [highs[0] - lows[0]]
+    append_first = first.append
+    for index in range(1, period):
+        high, low, previous_close = highs[index], lows[index], closes[index - 1]
+        append_first(max(high - low, abs(high - previous_close), abs(low - previous_close)))
+    previous = fmean(first)
+    start = count - window
+    values: list[float] = []
+    append_value = values.append
+    if period - 1 >= start:
+        append_value(previous)
+    for index in range(period, count):
+        high, low, previous_close = highs[index], lows[index], closes[index - 1]
+        current = max(high - low, abs(high - previous_close), abs(low - previous_close))
+        previous = (previous * (period - 1) + current) / period
+        if index >= start:
+            append_value(previous)
+    return values
 
 
 def bollinger_bands(
@@ -211,17 +298,31 @@ def support_resistance(
     """
     if left_bars < 1 or right_bars < 1 or max_levels < 1:
         raise ValueError("pivot windows and max_levels must be positive")
+    lows = [float(item.low) for item in candles]
+    highs = [float(item.high) for item in candles]
     supports: list[float] = []
     resistances: list[float] = []
-    for index in range(left_bars, len(candles) - right_bars):
-        low = float(candles[index].low)
-        high = float(candles[index].high)
-        lows = [float(item.low) for item in candles[index - left_bars:index + right_bars + 1]]
-        highs = [float(item.high) for item in candles[index - left_bars:index + right_bars + 1]]
-        if low == min(lows):
-            supports.append(low)
-        if high == max(highs):
-            resistances.append(high)
+    end = len(candles) - right_bars
+    if left_bars == 2 and right_bars == 2:
+        for index in range(2, end):
+            low = lows[index]
+            high = highs[index]
+            if (low <= lows[index - 2] and low <= lows[index - 1]
+                    and low <= lows[index + 1] and low <= lows[index + 2]):
+                supports.append(low)
+            if (high >= highs[index - 2] and high >= highs[index - 1]
+                    and high >= highs[index + 1] and high >= highs[index + 2]):
+                resistances.append(high)
+    else:
+        for index in range(left_bars, end):
+            start = index - left_bars
+            stop = index + right_bars + 1
+            low = lows[index]
+            high = highs[index]
+            if low == min(lows[start:stop]):
+                supports.append(low)
+            if high == max(highs[start:stop]):
+                resistances.append(high)
     price = float(candles[-1].close) if candles else 0.0
     below = sorted({level for level in supports if level < price}, reverse=True)[:max_levels]
     above = sorted({level for level in resistances if level > price})[:max_levels]
@@ -240,7 +341,11 @@ def volume_analysis(candles: Sequence[OHLCVCandle], *, lookback: int = 20) -> Vo
     sample = candles[-(lookback + 1):]
     if any(item.volume is None for item in sample):
         return None
-    if any(item.source != "binance_spot" or item.market_type != MarketType.CRYPTO for item in sample):
+    traded_volume_sources = {
+        "binance_spot", "binance_perp", "bybit_perp", "okx_perp", "hyperliquid_perp",
+    }
+    if any(item.source not in traded_volume_sources or item.market_type != MarketType.CRYPTO
+           for item in sample):
         return None
     volumes = [float(item.volume) for item in sample if item.volume is not None]
     average = fmean(volumes[:-1])
@@ -251,19 +356,129 @@ def volume_analysis(candles: Sequence[OHLCVCandle], *, lookback: int = 20) -> Vo
 
 def _indicator_candles(candles: Sequence[OHLCVCandle] | CandleBatch) -> tuple[OHLCVCandle, ...]:
     items = candles.candles if isinstance(candles, CandleBatch) else tuple(candles)
-    if any(not item.is_closed for item in items[:-1]):
-        raise ValueError("unfinished candle appears before the end of the input")
-    completed = tuple(item for item in items if item.is_closed)
+    if not items:
+        raise ValueError("at least one completed candle is required")
+    completed = items if items[-1].is_closed else items[:-1]
     if not completed:
         raise ValueError("at least one completed candle is required")
-    identity = {(item.symbol, item.market_type, item.timeframe) for item in completed}
-    if len(identity) != 1:
+    first_symbol = completed[0].symbol
+    first_market = completed[0].market_type
+    first_timeframe = completed[0].timeframe
+    unfinished = identity_bad = unsorted = duplicate = False
+    previous_open = None
+    for item in completed:
+        if not item.is_closed:
+            unfinished = True
+        if (item.symbol != first_symbol or item.market_type != first_market
+                or item.timeframe != first_timeframe):
+            identity_bad = True
+        open_time = item.open_time
+        if previous_open is not None:
+            if open_time < previous_open:
+                unsorted = True
+            elif open_time == previous_open:
+                duplicate = True
+        previous_open = open_time
+    if unfinished:
+        raise ValueError("unfinished candle appears before the end of the input")
+    if identity_bad:
         raise ValueError("indicator input must use one symbol, market, and timeframe")
-    if list(completed) != sorted(completed, key=lambda item: item.open_time):
+    if unsorted:
         raise ValueError("indicator candles must be sorted by open time")
-    if len({item.open_time for item in completed}) != len(completed):
+    if duplicate:
         raise ValueError("indicator candles must not contain duplicate intervals")
     return completed
+
+
+def _ema_last(values: Sequence[float], period: int) -> float | None:
+    """Return only the final SMA-seeded EMA with the same arithmetic as ``ema``."""
+    _period(period)
+    if len(values) < period:
+        return None
+    previous = fmean(float(value) for value in values[:period])
+    multiplier = 2.0 / (period + 1)
+    for index in range(period, len(values)):
+        previous = (float(values[index]) - previous) * multiplier + previous
+    return previous
+
+
+def _rsi_last(values: Sequence[float], period: int = 14) -> float | None:
+    """Return only the final Wilder RSI using the same arithmetic as ``rsi``."""
+    _period(period)
+    if len(values) <= period:
+        return None
+    gains: list[float] = []
+    losses: list[float] = []
+    for previous, current in zip(values[:period + 1], values[1:period + 1]):
+        change = float(current) - float(previous)
+        gains.append(max(change, 0.0))
+        losses.append(max(-change, 0.0))
+    avg_gain = fmean(gains)
+    avg_loss = fmean(losses)
+    for index in range(period + 1, len(values)):
+        change = float(values[index]) - float(values[index - 1])
+        gain = change if change > 0.0 else 0.0
+        loss = -change if change < 0.0 else 0.0
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+    if avg_gain == 0.0 and avg_loss == 0.0:
+        return 50.0
+    if avg_loss == 0.0:
+        return 100.0
+    if avg_gain == 0.0:
+        return 0.0
+    relative_strength = avg_gain / avg_loss
+    return 100.0 - 100.0 / (1.0 + relative_strength)
+
+
+def _macd_last(
+    values: Sequence[float], fast: int = 12, slow: int = 26, signal_period: int = 9
+) -> MACD | None:
+    """Return only the final MACD reading with the same arithmetic as ``macd``."""
+    _period(fast)
+    _period(slow)
+    _period(signal_period)
+    if fast >= slow:
+        raise ValueError("fast period must be less than slow period")
+    if len(values) < slow:
+        return None
+    fast_multiplier = 2.0 / (fast + 1)
+    slow_multiplier = 2.0 / (slow + 1)
+    fast_previous = fmean(float(value) for value in values[:fast])
+    slow_previous = fmean(float(value) for value in values[:slow])
+    for index in range(fast, slow - 1):
+        fast_previous = (float(values[index]) - fast_previous) * fast_multiplier + fast_previous
+    line: list[float] = []
+    append = line.append
+    for index in range(slow - 1, len(values)):
+        fast_previous = (float(values[index]) - fast_previous) * fast_multiplier + fast_previous
+        if index > slow - 1:
+            slow_previous = (float(values[index]) - slow_previous) * slow_multiplier + slow_previous
+        append(fast_previous - slow_previous)
+    if len(line) < signal_period:
+        return None
+    signal_previous = fmean(line[:signal_period])
+    signal_multiplier = 2.0 / (signal_period + 1)
+    for index in range(signal_period, len(line)):
+        signal_previous = (line[index] - signal_previous) * signal_multiplier + signal_previous
+    line_last = line[-1]
+    return MACD(line=line_last, signal=signal_previous, histogram=line_last - signal_previous)
+
+
+def _bollinger_last(
+    values: Sequence[float], period: int = 20, deviations: float = 2.0
+) -> BollingerBands | None:
+    """Return only the final Bollinger band with the same arithmetic as the series."""
+    _period(period)
+    if deviations <= 0:
+        raise ValueError("deviations must be positive")
+    if len(values) < period:
+        return None
+    window = [float(x) for x in values[len(values) - period:]]
+    middle = fmean(window)
+    variance = fmean((value - middle) ** 2 for value in window)
+    width = deviations * sqrt(variance)
+    return BollingerBands(lower=middle - width, middle=middle, upper=middle + width)
 
 
 def analyze_candles(
@@ -273,13 +488,13 @@ def analyze_candles(
     if len(items) < minimum_bars:
         raise ValueError(f"insufficient completed candles: need {minimum_bars}, received {len(items)}")
     closes = [float(item.close) for item in items]
-    ema20 = ema(closes, 20)[-1]
-    ema50 = ema(closes, 50)[-1]
-    ema200 = ema(closes, 200)[-1]
-    rsi_value = rsi(closes, 14)[-1]
-    macd_value = macd(closes)[-1]
-    atr_value = atr(items, 14)[-1]
-    bands = bollinger_bands(closes, 20)[-1]
+    ema20 = _ema_last(closes, 20)
+    ema50 = _ema_last(closes, 50)
+    ema200 = _ema_last(closes, 200)
+    rsi_value = _rsi_last(closes, 14)
+    macd_value = _macd_last(closes)
+    atr_value = _atr_last(items, 14)
+    bands = _bollinger_last(closes, 20)
     if any(value is None for value in (ema20, ema50, ema200, rsi_value, macd_value, atr_value, bands)):
         raise ValueError("indicator warmup is incomplete")
     assert isinstance(macd_value, MACD) and isinstance(bands, BollingerBands)

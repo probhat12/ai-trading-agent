@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from statistics import fmean
 from typing import Sequence
 
-from app.indicators.technical import atr
+from app.indicators.technical import _atr_tail
 from app.models.market import OHLCVCandle
 
 
@@ -41,7 +41,7 @@ def efficiency_ratio(candles: Sequence[OHLCVCandle], lookback: int = 20) -> floa
 
 
 def volatility_regime(candles: Sequence[OHLCVCandle], *, atr_value: float, window: int = 100) -> tuple[str, float]:
-    values = [value for value in atr(candles, 14)[-window:] if value is not None]
+    values = _atr_tail(candles, 14, window)
     close = float(candles[-1].close)
     current = atr_value / close if close else 0.0
     if len(values) < 20:
