@@ -1,13 +1,13 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { api } from '../api/client';
-import type { SignalRecord } from '../api/contracts';
+import type { SignalAnalyticsResponse, SignalRecord } from '../api/contracts';
 import { AnalyticsPage } from '../pages/AnalyticsPage';
 import { summarizeSignals } from '../pages/analytics';
 
 vi.mock('../api/client', () => ({
-  api: { signals: vi.fn() },
+  api: { signals: vi.fn(), signalAnalytics: vi.fn() },
   ApiError: class ApiError extends Error { constructor(message: string, readonly kind: string, readonly status?: number) { super(message); } },
 }));
 
@@ -23,6 +23,72 @@ const signal = (id: string, status: SignalRecord['status'], direction: SignalRec
 const page = (items: SignalRecord[], total = items.length, offset = 0) => ({ items, total, limit: 100, offset });
 function renderPage() { return render(<MemoryRouter><AnalyticsPage /></MemoryRouter>); }
 
+const analyticsFixture = (): SignalAnalyticsResponse => {
+  const forward: SignalAnalyticsResponse['forward'] = {
+    source: 'forward_signal_observation',
+    total_observed_signals: 3,
+    active_unresolved: 1,
+    target_reached: 1,
+    stopped_out: 1,
+    expired: 0,
+    invalidated: 0,
+    expired_or_invalidated: 0,
+    lifecycle_status_counts: { active: 1, target_reached: 1, stopped_out: 1 },
+    observation_period: { first_signal_at: '2026-08-01T00:00:00Z', last_observation_at: '2026-08-01T02:00:00Z' },
+    strategy_versions: { 'contextual.market_analysis@2.0.0': 3 },
+    strategy_commits: { 'abc123def456': 3 },
+    excursion: {
+      signals_with_observations: 2, signals_with_any_state: 3, closed_with_excursion_outcome: 2,
+      average_mfe_r: 0.8, average_mae_r: 0.6, average_time_to_mfe_hours: 0.25,
+      average_time_to_mae_hours: 0.25, stopped_with_excursion: 1,
+      stopped_meaningful_favorable_count: 1, stopped_meaningful_favorable_pct: 1,
+      stopped_approached_tp1_count: 0, stopped_approached_tp1_pct: 0,
+      meaningful_favorable_threshold_r: 0.5, approach_fraction: 0.9,
+      target1_touched: 1, target2_touched: 0, target3_touched: 0,
+      target1_approached: 1, target2_approached: 0, target3_approached: 0,
+      post_stop_target_touched: 0, ambiguous_signals: 0, signals_with_gaps: 0,
+      gap_count: 0, gross_expectancy_r: 0, net_expectancy_r: -0.18,
+      expectancy_sample_size: 2, cost_model_note: 'illustrative costs',
+    },
+    paper: {
+      execution_mode: 'paper_simulated', execution_source: 'simulated_from_completed_market_candles',
+      exchange_execution: false, entry_fill_model: 'conservative_touch_of_adverse_edge',
+      total_observations: 3, observing_unfilled: 0, open: 1, unresolved: 1,
+      closed_target: 1, closed_stop: 1, expired_unfilled: 0, closed_unfilled: 0,
+      status_counts: { open: 1, closed_target: 1, closed_stop: 1 }, closed_observations: 2,
+      gross_expectancy_r: 0, net_expectancy_r: -0.03, expectancy_sample_size: 2,
+      average_cost_r: 0.032, average_fees_r: 0.02, average_slippage_r: 0.01,
+      average_spread_r: 0.002, funding_r: null, funding_note: 'not available',
+      cost_source: 'illustrative_bps_model_not_exchange_quotes', ambiguous_observations: 0,
+    },
+    sample_quality: { minimum_reliable_sample: 30, sample_size: 2, reliable: false, note: 'Small sample; do not treat as statistically reliable.' },
+  };
+  return {
+    forward,
+    legacy_unversioned: {
+      ...forward,
+      cohort: 'legacy_unversioned',
+      label: 'Legacy / unversioned cohort',
+      note: 'Legacy signals are excluded from primary forward expectancy.',
+      strategy_versions: {},
+      strategy_commits: { legacy_unversioned: 1 },
+      signals: [
+        { signal_id: 'legacy-1', symbol: 'BTC/USDT', direction: 'LONG', status: 'stopped_out', strategy_name: 'contextual_market_analysis_v2', mfe_r: 1.2, mae_r: 2, close_reason: 'stopped_out', tracking_started_at: '2026-12-24T10:50:00Z', tracking_start_price: 101, legacy_reason: 'unversioned legacy signal' },
+      ],
+    },
+    historical_backtest: {
+    source: 'research-artifacts/strategy-quality-phase2/stopout_results.json',
+    label: 'historical_replay_reconstructed', note: 'Historical candle replay.',
+    period: { first_signal: '2026-08-09', last_signal: '2026-12-19' }, symbols: 30,
+    signals: 3024, closed_trades: 2992, target_reached: 1031, stopped_out: 1961,
+    stop_out_rate: 0.6554, win_rate: 0.3446, gross_expectancy_r: 0.0692,
+    net_expectancy_r: -0.1111, cost_r: 0.1802, mfe_mean_r: 1.299, mae_mean_r: 0.914,
+    cost_model: '32 bps round trip', execution_model: 'historical replay',
+    },
+  };
+};
+
+beforeEach(() => { mockApi.signalAnalytics.mockResolvedValue(analyticsFixture()); });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('analytics calculations', () => {
@@ -72,7 +138,6 @@ describe('analytics page', () => {
     expect(screen.getByText('2 recorded signals')).toBeInTheDocument();
     expect(screen.getByText('TARGET REACHED').closest('article')).toHaveTextContent('1');
     expect(screen.getByText('STOPPED OUT').closest('article')).toHaveTextContent('1');
-    expect(screen.queryByText(/\d+\.\d%/)).not.toBeInTheDocument();
     expect(screen.getByText('— · n=2')).toBeInTheDocument();
     expect(mockApi.signals.mock.calls[0]?.[0]).toMatchObject({ limit: 100, offset: 0 });
   });
@@ -84,6 +149,27 @@ describe('analytics page', () => {
     expect(await screen.findByText('101 recorded signals')).toBeInTheDocument();
     expect(mockApi.signals).toHaveBeenCalledTimes(2);
     expect(mockApi.signals.mock.calls[1]?.[0]).toMatchObject({ limit: 100, offset: 100 });
+  });
+
+  it('renders forward paper metrics, sample quality warning and separate historical baseline', async () => {
+    mockApi.signals.mockResolvedValueOnce(page([signal('a', 'target_reached'), signal('b', 'stopped_out'), signal('c', 'active')], 3, 0));
+    renderPage();
+    expect(await screen.findByText('Forward paper observations')).toBeInTheDocument();
+    expect(screen.getByText('AVG MFE').closest('article')).toHaveTextContent('+0.800R');
+    expect(screen.getByText('AVG MAE').closest('article')).toHaveTextContent('+0.600R');
+    expect(screen.getByText('STOPPED WITH ≥0.5R FAVOURABLE').closest('article')).toHaveTextContent('100.0%');
+    expect(screen.getByText('APPROACHED TP1 BEFORE STOP').closest('article')).toHaveTextContent('0.0%');
+    expect(screen.getByText('GROSS / NET EXPECTANCY').closest('article')).toHaveTextContent('+0.000R / -0.180R');
+    expect(screen.getByText('Small sample')).toBeInTheDocument();
+    expect(screen.getByText(/do not treat as statistically reliable/i)).toBeInTheDocument();
+    expect(screen.getByText('Reconstructed historical backtest')).toBeInTheDocument();
+    expect(screen.getByText('historical_replay_reconstructed')).toBeInTheDocument();
+    expect(screen.getByText(/Simulated execution from market candles/)).toBeInTheDocument();
+    expect(screen.getByText(/Funding: not available/)).toBeInTheDocument();
+    expect(screen.getByText('Legacy cohort')).toBeInTheDocument();
+    expect(screen.getByText(/excluded from primary forward expectancy/i)).toBeInTheDocument();
+    expect(screen.getByText(/Commits: abc123def456 \(3\)/)).toBeInTheDocument();
+    expect(screen.getByText(/separate legacy observation and do not move the original entry/i)).toBeInTheDocument();
   });
 
   it('shows empty and API error states', async () => {

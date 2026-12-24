@@ -159,6 +159,23 @@ class AuthenticationRepository:
         return AuthUser(row["user_id"], row["username"], row["role"],
                         bool(row["active"]), row["created_at"])
 
+    @staticmethod
+    def _coerce_password_hash(value: object) -> bytes:
+        """Normalize a stored bcrypt hash to bytes.
+
+        Hashes are written as bytes, but existing databases may hold the same
+        ASCII hash as TEXT. Accept both forms, and trim accidental ASCII
+        whitespace (such as a trailing newline from a shell command) without
+        changing non-whitespace hash content.
+        """
+        if isinstance(value, memoryview):
+            value = value.tobytes()
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).strip()
+        if isinstance(value, str):
+            return value.strip().encode("utf-8")
+        return b""
+
     def _limit_rows(self, db: sqlite3.Connection, username: str, address: str,
                     current: datetime) -> list[sqlite3.Row]:
         return [db.execute("SELECT * FROM auth_login_limits WHERE scope=? AND subject=?",
@@ -227,7 +244,7 @@ class AuthenticationRepository:
         with self._db() as db:
             row = db.execute("SELECT * FROM auth_users WHERE username=? COLLATE NOCASE",
                              (normalized,)).fetchone()
-        stored = bytes(row["password_hash"]) if row else self._dummy_hash
+        stored = self._coerce_password_hash(row["password_hash"]) if row else self._dummy_hash
         try:
             valid = bcrypt.checkpw(encoded, stored)
         except (ValueError, TypeError):
@@ -358,7 +375,7 @@ class AuthenticationRepository:
             row = db.execute("SELECT password_hash FROM auth_users WHERE user_id=? AND active=1", (user_id,)).fetchone()
         if row is None:
             return None
-        old_hash = bytes(row["password_hash"])
+        old_hash = self._coerce_password_hash(row["password_hash"])
         try:
             matches = bcrypt.checkpw(current_password.encode("utf-8"), old_hash)
         except (ValueError, TypeError, UnicodeError):
@@ -372,7 +389,8 @@ class AuthenticationRepository:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             latest = db.execute("SELECT password_hash FROM auth_users WHERE user_id=? AND active=1", (user_id,)).fetchone()
-            if latest is None or not secrets.compare_digest(bytes(latest["password_hash"]), old_hash):
+            if latest is None or not secrets.compare_digest(
+                    self._coerce_password_hash(latest["password_hash"]), old_hash):
                 db.execute("ROLLBACK")
                 return None
             db.execute("UPDATE auth_users SET password_hash=?,updated_at=? WHERE user_id=?",

@@ -144,6 +144,7 @@ export function MarketChart({ candles, indicators, signals, symbol, timeframe }:
       grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
       rightPriceScale: { borderColor: colors.line, scaleMargins: { top: 0.08, bottom: 0.28 } },
       timeScale: { borderColor: colors.line, timeVisible: true, secondsVisible: false, rightOffset: 4 },
+      localization: { locale: 'en-US' },
       crosshair: { mode: CrosshairMode.Normal },
       handleScroll: { vertTouchDrag: false },
     });

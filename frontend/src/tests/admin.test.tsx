@@ -7,6 +7,8 @@ import { AdminPage } from '../pages/AdminPage';
 const authState = vi.hoisted(() => ({ role: 'admin' as 'admin' | 'viewer' }));
 vi.mock('../api/client', () => ({ api: {
   authUsers: vi.fn(), authAudit: vi.fn(), authCreateUser: vi.fn(), authUpdateUser: vi.fn(),
+  billingAdminPayments: vi.fn(), billingAdminCommissions: vi.fn(), billingAdminWithdrawals: vi.fn(),
+  billingAdminDecideWithdrawal: vi.fn(), billingAdminPayWithdrawal: vi.fn(),
 } }));
 vi.mock('../auth/AuthContext', () => ({ useAuth: () => ({
   user: { user_id: 'admin-1', username: 'root', role: authState.role, active: true, created_at: '2026-01-01T00:00:00Z' },
@@ -27,6 +29,9 @@ beforeEach(() => {
   apiMock.authAudit.mockResolvedValue(audit);
   apiMock.authCreateUser.mockResolvedValue({ ...viewer, user_id: 'viewer-2', username: 'new-analyst' });
   apiMock.authUpdateUser.mockResolvedValue({ ...viewer, active: false });
+  apiMock.billingAdminPayments.mockResolvedValue([]);
+  apiMock.billingAdminCommissions.mockResolvedValue([]);
+  apiMock.billingAdminWithdrawals.mockResolvedValue([]);
 });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 

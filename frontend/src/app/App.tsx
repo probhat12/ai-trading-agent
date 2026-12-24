@@ -10,6 +10,10 @@ import { WhalesPage } from '../pages/WhalesPage';
 import { PerpetualsPage } from '../pages/PerpetualsPage';
 import { NewsPage } from '../pages/NewsPage';
 import { AdminPage } from '../pages/AdminPage';
+import { PublicHomePage } from '../pages/PublicHomePage';
+import { PricingPage } from '../pages/PricingPage';
+import { RegisterPage } from '../pages/RegisterPage';
+import { BillingPage } from '../pages/BillingPage';
 import { navigation } from './navigation';
 import { AuthProvider, useAuth } from '../auth/AuthContext';
 import { LoginPage } from '../auth/LoginPage';
@@ -33,6 +37,7 @@ function Glyph({ name }: { name: string }) {
     whale: 'M3 12c0-4 3-7 8-7 4 0 7 2 8 5l2-2v6l-3-1c-1 4-4 7-8 7-4 0-7-3-7-8z M8 10h.01 M14 10h.01 M6 18l-2 2 M17 18l2 2',
     shield: 'M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z M9 12l2 2 4-4',
     perps: 'M4 17l5-5 4 3 7-8 M15 7h5v5',
+    card: 'M3 6h18v12H3z M3 10h18 M16 14h2',
   };
   return <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name] ?? paths.grid} /></svg>;
 }
@@ -58,6 +63,37 @@ export function App() {
   return <ThemeProvider><AuthProvider><AuthenticatedApp /></AuthProvider></ThemeProvider>;
 }
 
+function PublicApp() {
+  return <div className="app-frame">
+    <main className="main-area">
+      <header className="topbar">
+        <a className="brand" href="/" aria-label={`${BRAND_NAME} home`}><BrandLockup /></a>
+        <div className="topbar-right">
+          <nav className="public-nav" aria-label="Public navigation">
+            <NavLink to="/" end className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Market overview</NavLink>
+            <NavLink to="/charts" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Charts</NavLink>
+            <NavLink to="/pricing" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Pricing</NavLink>
+            <NavLink to="/register" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Create account</NavLink>
+            <NavLink to="/login" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Sign in</NavLink>
+          </nav>
+          <ThemeSelector />
+        </div>
+      </header>
+      <Suspense fallback={<p className="page-loading" role="status">Loading charts…</p>}>
+        <Routes>
+          <Route path="/" element={<PublicHomePage />} />
+          <Route path="/charts" element={<ChartsPage />} />
+          <Route path="/pricing" element={<PricingPage />} />
+          <Route path="/register" element={<RegisterPage />} />
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="*" element={<LoginPage />} />
+        </Routes>
+      </Suspense>
+      <footer className="page-footer"><span><strong className="footer-brand">{BRAND_NAME}</strong> · {BRAND_TAGLINE}</span><span>Signals are informational analysis, not trading instructions. Market prices may be indicative or delayed.</span></footer>
+    </main>
+  </div>;
+}
+
 function AuthenticatedApp() {
   const location = useLocation();
   const title = pageTitle(location.pathname);
@@ -65,7 +101,7 @@ function AuthenticatedApp() {
   const [logoutError, setLogoutError] = useState<string | null>(null);
   if (auth.checking) return <main className="auth-page"><p role="status">Checking secure session…</p></main>;
   if (auth.unavailable) return <main className="auth-page"><section className="auth-card"><h1>Sign-in service unavailable</h1><p>{auth.unavailable}</p><button className="button" onClick={auth.refresh}>Retry</button></section></main>;
-  if (!auth.user) return <LoginPage />;
+  if (!auth.user) return <PublicApp />;
   return <div className="app-frame">
     <aside className="sidebar">
       <a className="brand" href="/" aria-label={`${BRAND_NAME} home`}>
@@ -96,9 +132,12 @@ function AuthenticatedApp() {
         <Route path="/signals/:signalId" element={<SignalDetailPage />} />
         <Route path="/news" element={<NewsPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/billing" element={<BillingPage />} />
+        <Route path="/pricing" element={<PricingPage />} />
         <Route path="/whales" element={<WhalesPage />} />
         <Route path="/perpetuals" element={<PerpetualsPage />} />
         <Route path="/admin" element={<AdminPage />} />
+        <Route path="/login" element={<Navigate to="/" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       </Suspense>

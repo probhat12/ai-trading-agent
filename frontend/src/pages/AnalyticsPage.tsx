@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiError, api } from '../api/client';
-import type { SignalRecord } from '../api/contracts';
+import type { LegacyAnalytics, SignalAnalyticsResponse, SignalRecord } from '../api/contracts';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { MIN_WIN_RATE_SAMPLE, summarizeSignals } from './analytics';
 
@@ -73,8 +73,84 @@ function OutcomeTimeline({ months }: { months: ReturnType<typeof summarizeSignal
   </div>;
 }
 
+function formatR(value: number | null | undefined) {
+  return value === null || value === undefined ? '—' : `${value >= 0 ? '+' : ''}${value.toFixed(3)}R`;
+}
+
+function formatPercent(value: number | null | undefined) {
+  return value === null || value === undefined ? '—' : `${(value * 100).toFixed(1)}%`;
+}
+
+function formatHours(value: number | null | undefined) {
+  return value === null || value === undefined ? '—' : `${value.toFixed(2)}h`;
+}
+
+function formatTimestamp(value: string | null | undefined) {
+  if (!value) return '—';
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '—';
+}
+
+function formatPrice(value: number | null | undefined) {
+  return value === null || value === undefined ? '—' : value.toLocaleString(undefined, { maximumFractionDigits: 8 });
+}
+
+function LegacyCohortPanel({ legacy }: { legacy: LegacyAnalytics }) {
+  return <section className="panel analytics-span legacy-cohort-panel">
+    <div className="panel-heading"><div><span className="eyebrow">LEGACY / UNVERSIONED · EXCLUDED</span><h2>Legacy cohort</h2></div><span className="count-chip">n = {legacy.total_observed_signals}</span></div>
+    <p className="section-note">{legacy.note}</p>
+    {legacy.signals.length === 0 ? <p className="section-note">No legacy signals are stored.</p> : <div className="analytics-table-wrap"><table className="analytics-table"><thead><tr><th>Symbol</th><th>Side</th><th>Status</th><th>MFE</th><th>MAE</th><th>Tracking start</th><th>Baseline price</th><th>Reason</th></tr></thead><tbody>{legacy.signals.map((item) => <tr key={item.signal_id}><td>{item.symbol}</td><td>{item.direction}</td><td>{item.status}</td><td>{formatR(item.mfe_r)}</td><td>{formatR(item.mae_r)}</td><td>{formatTimestamp(item.tracking_started_at)}</td><td>{formatPrice(item.tracking_start_price)}</td><td>{item.legacy_reason}</td></tr>)}</tbody></table></div>}
+    <p className="section-note">Legacy MFE/MAE preserve the original excursion outcome. They are not primary forward expectancy. The tracking start and baseline are a separate legacy observation and do not move the original entry.</p>
+  </section>;
+}
+
+function ForwardMeasurementPanel({ analytics }: { analytics: SignalAnalyticsResponse }) {
+  const { forward, legacy_unversioned: legacy, historical_backtest: historical } = analytics;
+  const excursion = forward.excursion;
+  const paper = forward.paper;
+  const versions = Object.entries(forward.strategy_versions).map(([name, count]) => `${name} (${count})`).join(', ') || '—';
+  const commits = Object.entries(forward.strategy_commits).map(([commit, count]) => `${commit} (${count})`).join(', ') || '—';
+  return <>
+    <div className="analytics-summary-line"><strong>Forward paper observations</strong><span>{forward.total_observed_signals} observed · sample n={forward.sample_quality.sample_size} · {formatTimestamp(forward.observation_period.first_signal_at)} → {formatTimestamp(forward.observation_period.last_observation_at)}</span></div>
+    {forward.total_observed_signals === 0 && <p className="section-note">No forward-cohort signals yet. The primary cohort starts with newly generated signals that store an exact strategy version and commit. Legacy signals are listed separately below.</p>}
+    <div className="analytics-metric-grid">
+      <Metric label="TOTAL OBSERVED" value={forward.total_observed_signals.toLocaleString()} detail="Signals observed in the forward window" tone="blue" />
+      <Metric label="ACTIVE / UNRESOLVED" value={(forward.active_unresolved + paper.unresolved).toLocaleString()} detail={`${forward.active_unresolved} lifecycle active · ${paper.unresolved} paper unresolved`} tone="violet" />
+      <Metric label="FORWARD TARGETS" value={forward.target_reached.toLocaleString()} detail="Recorded lifecycle outcomes" tone="mint" />
+      <Metric label="FORWARD STOPS" value={forward.stopped_out.toLocaleString()} detail={`${forward.expired_or_invalidated} expired or invalidated`} tone="amber" />
+      <Metric label="AVG MFE" value={formatR(excursion.average_mfe_r)} detail={`n=${excursion.signals_with_observations} observed signals`} tone="mint" />
+      <Metric label="AVG MAE" value={formatR(excursion.average_mae_r)} detail={`n=${excursion.signals_with_observations} observed signals`} tone="amber" />
+      <Metric label="STOPPED WITH ≥0.5R FAVOURABLE" value={formatPercent(excursion.stopped_meaningful_favorable_pct)} detail={`${excursion.stopped_meaningful_favorable_count} of ${excursion.stopped_with_excursion} stopped`} tone="blue" />
+      <Metric label="APPROACHED TP1 BEFORE STOP" value={formatPercent(excursion.stopped_approached_tp1_pct)} detail={`${excursion.stopped_approached_tp1_count} of ${excursion.stopped_with_excursion} stopped`} tone="violet" />
+      <Metric label="AVG TIME TO MFE / MAE" value={`${formatHours(excursion.average_time_to_mfe_hours)} / ${formatHours(excursion.average_time_to_mae_hours)}`} detail="Time from entry to observed extreme" tone="blue" />
+      <Metric label="GROSS / NET EXPECTANCY" value={`${formatR(excursion.gross_expectancy_r)} / ${formatR(excursion.net_expectancy_r)}`} detail={`n=${excursion.expectancy_sample_size} closed observations`} tone="mint" />
+    </div>
+    <div className="analytics-grid">
+      <section className="panel"><div className="panel-heading"><div><span className="eyebrow">FORWARD SAMPLE QUALITY</span><h2>Sample and data quality</h2></div><span className={`count-chip ${forward.sample_quality.reliable ? '' : 'analytics-warn-chip'}`}>{forward.sample_quality.reliable ? 'Threshold met' : 'Small sample'}</span></div>
+        <p className="section-note">{forward.sample_quality.note}</p>
+        <div className="outcome-status-strip"><span>Strategy versions: {versions}</span><span>Commits: {commits}</span></div>
+        <div className="outcome-status-strip"><span>{excursion.ambiguous_signals} ambiguous signal(s)</span><span>{excursion.signals_with_gaps} signal(s) with gaps ({excursion.gap_count} gaps)</span><span>{excursion.post_stop_target_touched} reached a target after a stop</span></div>
+        <p className="section-note">Target touches: TP1 {excursion.target1_touched}, TP2 {excursion.target2_touched}, TP3 {excursion.target3_touched}. Approached: TP1 {excursion.target1_approached}, TP2 {excursion.target2_approached}, TP3 {excursion.target3_approached}. Missing prices are never interpolated.</p>
+      </section>
+      <section className="panel"><div className="panel-heading"><div><span className="eyebrow">SIMULATED PAPER TEST</span><h2>Paper observation outcomes</h2></div><span className="count-chip">n = {paper.total_observations}</span></div>
+        <p className="section-note">Simulated execution from market candles. No real orders. Limit/zone entries are not assumed to fill.</p>
+        <div className="outcome-status-strip"><span>{paper.unresolved} unresolved</span><span>{paper.closed_target} target</span><span>{paper.closed_stop} stop</span><span>{paper.expired_unfilled + paper.closed_unfilled} unfilled closed</span></div>
+        <p className="section-note">Paper gross / net expectancy: {formatR(paper.gross_expectancy_r)} / {formatR(paper.net_expectancy_r)} (n={paper.expectancy_sample_size}). Average cost {formatR(paper.average_cost_r)}: fees {formatR(paper.average_fees_r)}, slippage {formatR(paper.average_slippage_r)}, spread {formatR(paper.average_spread_r)}. Funding: not available (spot candles).</p>
+        <p className="section-note">Cost source: {paper.cost_source}. {paper.ambiguous_observations} ambiguous paper observation(s).</p>
+      </section>
+      <section className="panel analytics-span"><div className="panel-heading"><div><span className="eyebrow">HISTORICAL REPLAY · SEPARATE</span><h2>Reconstructed historical backtest</h2></div><span className="count-chip">n = {historical.closed_trades}</span></div>
+        <p className="section-note">{historical.note}</p>
+        <div className="analytics-table-wrap"><table className="analytics-table"><thead><tr><th>Source</th><th>Signals</th><th>Closed</th><th>Stops</th><th>Targets</th><th>Gross R</th><th>Net R</th><th>MFE R</th><th>MAE R</th></tr></thead><tbody><tr><td>{historical.label}</td><td>{historical.signals}</td><td>{historical.closed_trades}</td><td>{historical.stopped_out}</td><td>{historical.target_reached}</td><td>{historical.gross_expectancy_r.toFixed(3)}</td><td>{historical.net_expectancy_r.toFixed(3)}</td><td>{historical.mfe_mean_r.toFixed(3)}</td><td>{historical.mae_mean_r.toFixed(3)}</td></tr></tbody></table></div>
+        <p className="section-note">Period {historical.period.first_signal} → {historical.period.last_signal}. Label: reconstructed historical candles. Not mixed with forward paper observations. {historical.cost_model}.</p>
+      </section>
+    </div>
+    <LegacyCohortPanel legacy={legacy} />
+  </>;
+}
+
 export function AnalyticsPage() {
   const [records, setRecords] = useState<SignalRecord[] | null>(null);
+  const [analytics, setAnalytics] = useState<SignalAnalyticsResponse | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
   const [retry, setRetry] = useState(0);
@@ -83,8 +159,11 @@ export function AnalyticsPage() {
     setLoading(true);
     setError(null);
     try {
-      const result = await loadAllSignals(controller.signal);
-      if (!controller.signal.aborted) setRecords(result);
+      const [result, analyticsResult] = await Promise.all([
+        loadAllSignals(controller.signal),
+        api.signalAnalytics({ signal: controller.signal }),
+      ]);
+      if (!controller.signal.aborted) { setRecords(result); setAnalytics(analyticsResult); }
     } catch (reason) {
       if (!controller.signal.aborted && !(reason instanceof ApiError && reason.kind === 'aborted')) setError(reason);
     } finally {
@@ -111,6 +190,7 @@ export function AnalyticsPage() {
         <Metric label="TARGET REACHED" value={summary.targetReached.toLocaleString()} detail="Explicit recorded target outcomes" tone="mint" />
         <Metric label="STOPPED OUT" value={summary.stoppedOut.toLocaleString()} detail="Explicit recorded stop outcomes" tone="amber" />
       </div>
+      {analytics && <ForwardMeasurementPanel analytics={analytics} />}
       <div className="analytics-grid">
         <section className="panel analytics-rate-panel"><div className="panel-heading"><div><span className="eyebrow">RECORDED OUTCOMES</span><h2>Target reached share</h2></div><span className="count-chip">n = {summary.evaluatedOutcomes}</span></div>
           {summary.targetShare === null ? <p className="analytics-unavailable">{summary.targetShareUnavailableReason} Unresolved, expired, and invalidated signals are excluded.</p> : <><strong className="analytics-rate">{(summary.targetShare * 100).toFixed(1)}<small>%</small></strong><p className="section-note">{summary.targetReached} target reached out of {summary.evaluatedOutcomes} explicit target/stop outcomes. Descriptive historical share; not a forecast or profitability measure.</p></>}
@@ -123,7 +203,7 @@ export function AnalyticsPage() {
           <p className="section-note">Target and stop columns count only explicit API lifecycle statuses. Target share is shown only for groups with at least {MIN_WIN_RATE_SAMPLE} recorded target/stop outcomes; otherwise its sample is shown. Expired and invalidated records are closed without price outcomes.</p>
         </section>
       </div>
-      <div className="dashboard-disclaimer"><span className="disclaimer-icon">ⓘ</span><p>Descriptive summaries use persisted signal lifecycle statuses only. Active signals are never counted as wins or losses. No live prices, backtests, or simulated performance are included.</p></div>
+      <div className="dashboard-disclaimer"><span className="disclaimer-icon">ⓘ</span><p>Descriptive summaries use persisted signal lifecycle statuses, forward paper observations, and a separate labelled historical replay. Active signals are never counted as wins or losses. Small samples are shown descriptively only. Paper results are simulated and are not exchange execution.</p></div>
     </>}
   </section>;
 }

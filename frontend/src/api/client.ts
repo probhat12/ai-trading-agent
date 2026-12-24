@@ -1,5 +1,11 @@
 import type { AuditEntry, AuthSession, AuthUser, CandleIndicators, CandleResponse, ChartSignalMarker, Decision, ForexMarketSession, HorizonDirection, HorizonHistory, HorizonKey, HorizonOverview, HorizonPrediction, Instrument, LifecycleEvent, MarketCandle, MarketCollectionItem, MarketCollectionResponse, MarketDataSource, MarketDataSources, MarketMover, MarketMovers, MarketPrediction, MarketSnapshot, MarketSnapshotStatus, MarketStatusItem, MarketTimeframes, NewsEvent, NewsStatus, OperationalHealth, Page, PredictionDirection, PredictionHistory, PredictionOverview, PredictionPerformance, ProviderBudgetStatus, ProviderRequestMetrics, Quote, QuoteResponse, QuoteStatus, ScanConditionStat, ScannerAssetClass, ScannerCoverageBucket, ScannerItem, ScannerResponse, SignalDetail,
-  SignalScanStatus, SignalPublication, SignalRecord, SignalScanDiagnostics, SignalStatus, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleStorageStatus, WhaleTradeSummary, WhaleWallet, PerpProviderHealth, PerpFeatureRow, PerpMoversResponse, PerpCompareResponse, PerpContractDetail, PerpCandidateAssessment } from './contracts';
+  SignalScanStatus, SignalPublication, SignalRecord, SignalScanDiagnostics, SignalStatus, SignalAnalyticsResponse, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleStorageStatus, WhaleTradeSummary, WhaleWallet, PerpProviderHealth, PerpFeatureRow, PerpMoversResponse, PerpCompareResponse, PerpContractDetail, PerpCandidateAssessment } from './contracts';
+
+import type {
+  BillingCheckout, BillingCommission, BillingPayment, BillingPlans, BillingStatus,
+  BillingWebhookResult, CommissionBalance, ReferralSummary, RegistrationSession,
+  Withdrawal, WithdrawalList,
+} from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
 export const API_BASE_URL = configuredBase.replace(/\/+$/, '');
@@ -181,6 +187,8 @@ function validateSignal(value: unknown): SignalRecord {
       !isUnknownRecord(value.indicators) || !Array.isArray(value.reasons) || !value.reasons.every(isString) ||
       !Array.isArray(value.invalidation_conditions) || !value.invalidation_conditions.every(isString) ||
       nullablePrices.some((field) => !isNullableNumber(value[field])) ||
+      !(value.strategy_version === undefined || isNullableString(value.strategy_version)) ||
+      !(value.strategy_commit === undefined || isNullableString(value.strategy_commit)) ||
       !(value.target3 === undefined || isNullableNumber(value.target3)) ||
       !(value.target3_reward_risk === undefined || isNullableNumber(value.target3_reward_risk)) ||
       !(value.stop_explanation === undefined || isNullableString(value.stop_explanation)) ||
@@ -212,7 +220,45 @@ function validatePublication(value: unknown): SignalPublication | null {
 function validateSignalDetail(value: unknown): SignalDetail {
   if (!isObject(value) || !Array.isArray(value.events)) throw new Error('Invalid signal detail');
   return { signal: validateSignal(value.signal), events: value.events.map(validateLifecycleEvent),
-    publication: validatePublication(value.publication) };
+    publication: validatePublication(value.publication),
+    excursion: isObject(value.excursion) ? value.excursion : null,
+    excursion_bars: Array.isArray(value.excursion_bars) ? value.excursion_bars as Array<Record<string, unknown>> : [],
+    paper_observation: isObject(value.paper_observation) ? value.paper_observation : null };
+}
+
+function validateSignalAnalytics(value: unknown): SignalAnalyticsResponse {
+  if (!isObject(value) || !isObject(value.forward) || !isObject(value.historical_backtest)) {
+    throw new Error('Invalid signal analytics');
+  }
+  const forward = value.forward;
+  if (!isObject(forward.excursion) || !isObject(forward.paper) ||
+      !isObject(forward.sample_quality) || !isObject(forward.observation_period) ||
+      !Number.isInteger(forward.total_observed_signals) || !Number.isInteger(forward.active_unresolved) ||
+      !Number.isInteger(forward.target_reached) || !Number.isInteger(forward.stopped_out) ||
+      !Number.isInteger(forward.expired_or_invalidated) ||
+      typeof forward.sample_quality.reliable !== 'boolean' ||
+      !isNullableNumber(forward.excursion.average_mfe_r) || !isNullableNumber(forward.excursion.average_mae_r) ||
+      !isNullableNumber(forward.excursion.average_time_to_mfe_hours) ||
+      !isNullableNumber(forward.excursion.average_time_to_mae_hours) ||
+      !isNullableNumber(forward.excursion.stopped_meaningful_favorable_pct) ||
+      !isNullableNumber(forward.excursion.stopped_approached_tp1_pct) ||
+      !isNullableNumber(forward.excursion.gross_expectancy_r) ||
+      !isNullableNumber(forward.excursion.net_expectancy_r) ||
+      !isNullableNumber(forward.paper.gross_expectancy_r) ||
+      !isNullableNumber(forward.paper.net_expectancy_r) ||
+      !Number.isInteger(forward.paper.total_observations) ||
+      !Number.isInteger(forward.paper.unresolved) ||
+      forward.paper.execution_mode !== 'paper_simulated' || forward.paper.exchange_execution !== false) {
+    throw new Error('Invalid forward analytics');
+  }
+  const historical = value.historical_backtest;
+  if (!isString(historical.label) || !isString(historical.source) ||
+      !Number.isInteger(historical.closed_trades) || !Number.isInteger(historical.signals) ||
+      !isNullableNumber(historical.gross_expectancy_r) || !isNullableNumber(historical.net_expectancy_r) ||
+      !isNullableNumber(historical.mfe_mean_r) || !isNullableNumber(historical.mae_mean_r)) {
+    throw new Error('Invalid historical analytics');
+  }
+  return value as unknown as SignalAnalyticsResponse;
 }
 
 function validateConditionStat(value: unknown): ScanConditionStat {
@@ -956,9 +1002,154 @@ function validatePerpCandidate(value: unknown): PerpCandidateAssessment {
   return { ...value, explanation, targets } as unknown as PerpCandidateAssessment;
 }
 
+const BILLING_REASONS = ['admin', 'staff_account', 'subscription', 'trial', 'free'];
+const PAYMENT_STATUSES = ['pending', 'verified', 'failed'];
+const WITHDRAWAL_STATUSES = ['requested', 'approved', 'paid', 'rejected'];
+
+function validateBalance(value: unknown): CommissionBalance {
+  if (!isObject(value) || ['earned_usd_cents', 'paid_usd_cents', 'reserved_usd_cents',
+      'available_usd_cents'].some((field) => !Number.isInteger(value[field]) || (value[field] as number) < 0)) {
+    throw new Error('Invalid commission balance');
+  }
+  return value as unknown as CommissionBalance;
+}
+
+function validatePlan(value: unknown) {
+  if (!isObject(value) || !isString(value.name) || !Number.isInteger(value.price_usd_cents) ||
+      !isString(value.currency) || !Number.isInteger(value.trial_days) ||
+      !Number.isInteger(value.subscription_days) || !Number.isInteger(value.commission_rate_bps)) {
+    throw new Error('Invalid billing plan');
+  }
+  return value;
+}
+
+function validateBillingStatus(value: unknown): BillingStatus {
+  if (!isObject(value) || !isObject(value.entitlement) || !isObject(value.provider)) {
+    throw new Error('Invalid billing status');
+  }
+  const entitlement = value.entitlement;
+  if (typeof entitlement.premium !== 'boolean' || !BILLING_REASONS.includes(String(entitlement.reason)) ||
+      !(entitlement.account_kind === null || entitlement.account_kind === 'self' || entitlement.account_kind === 'provisioned') ||
+      !isNullableTimestamp(entitlement.trial_ends_at) || !isNullableString(entitlement.subscription_status) ||
+      !isNullableTimestamp(entitlement.subscription_ends_at) || !isNullableString(entitlement.referral_code) ||
+      !isNullableString(entitlement.referred_by_user_id)) {
+    throw new Error('Invalid billing entitlement');
+  }
+  validatePlan(value.plan);
+  const subscription = value.subscription;
+  if (!(subscription === null || (isObject(subscription) && isString(subscription.plan) &&
+      isString(subscription.status) && !isNullableString(subscription.current_period_end) &&
+      isNullableTimestamp(subscription.current_period_end)))) {
+    throw new Error('Invalid billing subscription');
+  }
+  if (!isString(value.provider.name) || !isString(value.provider.mode) ||
+      typeof value.provider.sandbox !== 'boolean' || typeof value.provider.configured !== 'boolean') {
+    throw new Error('Invalid billing provider');
+  }
+  validateBalance(value.commission_balance);
+  return value as unknown as BillingStatus;
+}
+
+function validateBillingPlans(value: unknown): BillingPlans {
+  if (!isObject(value) || !isObject(value.provider) || !isString(value.note)) {
+    throw new Error('Invalid billing plans');
+  }
+  validatePlan(value.plan);
+  return value as unknown as BillingPlans;
+}
+
+function validatePayment(value: unknown): BillingPayment {
+  if (!isObject(value) || !isString(value.payment_id) || !isString(value.user_id) ||
+      !isString(value.provider) || !isString(value.provider_payment_id) ||
+      !Number.isInteger(value.amount_usd_cents) || !isString(value.currency) ||
+      !PAYMENT_STATUSES.includes(String(value.status)) || !isTimestamp(value.created_at) ||
+      !isNullableTimestamp(value.verified_at)) {
+    throw new Error('Invalid billing payment');
+  }
+  return value as unknown as BillingPayment;
+}
+
+function validateCheckout(value: unknown): BillingCheckout {
+  if (!isObject(value) || !isObject(value.payment) || !isString(value.invoice_id) ||
+      !isString(value.provider) || typeof value.sandbox !== 'boolean' ||
+      !Number.isInteger(value.amount_usd_cents) || !isString(value.currency) ||
+      !isString(value.note)) {
+    throw new Error('Invalid checkout response');
+  }
+  validatePayment(value.payment);
+  return value as unknown as BillingCheckout;
+}
+
+function validateWebhookResult(value: unknown): BillingWebhookResult {
+  if (!isObject(value) || typeof value.ok !== 'boolean' || !isString(value.outcome)) {
+    throw new Error('Invalid payment confirmation');
+  }
+  return value as unknown as BillingWebhookResult;
+}
+
+function validateCommission(value: unknown): BillingCommission {
+  if (!isObject(value) || !isString(value.commission_id) || !isString(value.payment_id) ||
+      !isString(value.referral_id) || !isString(value.referrer_user_id) ||
+      !isString(value.referred_user_id) || !Number.isInteger(value.amount_usd_cents) ||
+      !Number.isInteger(value.rate_bps) || !['earned', 'paid'].includes(String(value.status)) ||
+      !isTimestamp(value.earned_at) || !isNullableTimestamp(value.paid_at) ||
+      !isNullableString(value.withdrawal_id)) {
+    throw new Error('Invalid commission');
+  }
+  return value as unknown as BillingCommission;
+}
+
+function validateReferralSummary(value: unknown): ReferralSummary {
+  if (!isObject(value) || !isNullableString(value.referral_code) ||
+      !Array.isArray(value.referrals) || !Array.isArray(value.commissions)) {
+    throw new Error('Invalid referral summary');
+  }
+  const referrals = value.referrals.map((item): ReferralSummary['referrals'][number] => {
+    if (!isObject(item) || !isString(item.referral_id) || !isString(item.referred_user_id) ||
+        !isString(item.created_at) || !Number.isInteger(item.earned_usd_cents)) {
+      throw new Error('Invalid referral');
+    }
+    return item as unknown as ReferralSummary['referrals'][number];
+  });
+  validateBalance(value.commission_balance);
+  return { referral_code: value.referral_code as string | null,
+    referrals, commissions: value.commissions.map(validateCommission),
+    commission_balance: value.commission_balance as CommissionBalance } as ReferralSummary;
+}
+
+function validateWithdrawal(value: unknown): Withdrawal {
+  if (!isObject(value) || !isString(value.withdrawal_id) || !isString(value.user_id) ||
+      !Number.isInteger(value.amount_usd_cents) || !isString(value.currency) ||
+      !isString(value.address) || !WITHDRAWAL_STATUSES.includes(String(value.status)) ||
+      !isTimestamp(value.requested_at) || !isNullableTimestamp(value.decided_at) ||
+      !isNullableString(value.payout_reference) || !isNullableString(value.note)) {
+    throw new Error('Invalid withdrawal');
+  }
+  return value as unknown as Withdrawal;
+}
+
+function validateWithdrawalList(value: unknown): WithdrawalList {
+  if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid withdrawal list');
+  validateBalance(value.commission_balance);
+  return { items: value.items.map(validateWithdrawal),
+    commission_balance: value.commission_balance as CommissionBalance };
+}
+
+function validateRegistration(value: unknown): RegistrationSession {
+  const session = validateAuthLogin(value);
+  if (!isObject(value) || !(value.trial_ends_at === null || value.trial_ends_at === undefined ||
+      isNullableTimestamp(value.trial_ends_at)) || !isString(value.referral_code)) {
+    throw new Error('Invalid registration response');
+  }
+  return { ...session, trial_ends_at: (value.trial_ends_at as string | null | undefined) ?? null,
+    referral_code: value.referral_code } as RegistrationSession;
+}
+
 export const api = {
   authSession: () => getJson<AuthSession>('/auth/session', validateAuthSession),
   authLogin: (username: string, password: string) => postJson('/auth/login', { username, password }, validateAuthLogin),
+  authRegister: (body: { username: string; password: string; referral_code?: string }) =>
+    postJson('/auth/register', body, validateRegistration),
   authLogout: (csrfToken: string) => postJson('/auth/logout', {}, (value) => {
     if (!isObject(value) || value.ok !== true) throw new Error('Invalid logout response');
     return true;
@@ -998,6 +1189,8 @@ export const api = {
     (value) => validatePage(value, validateSignal), { limit }),
   signals: (query: SignalQuery = {}, options: RequestOptions = {}) =>
     getJson<Page<SignalRecord>>('/signals', (value) => validatePage(value, validateSignal), { ...query }, options.signal),
+  signalAnalytics: (options: RequestOptions = {}) =>
+    getJson<SignalAnalyticsResponse>('/signals/analytics', validateSignalAnalytics, undefined, options.signal),
   signalDiagnostics: (options: RequestOptions = {}) =>
     getJson<SignalScanDiagnostics>('/signals/diagnostics', validateScanDiagnostics, undefined, options.signal),
   scanner: (market?: ScannerAssetClass | 'all', options: RequestOptions = {}) =>
@@ -1102,4 +1295,33 @@ export const api = {
   perpCandidate: (contractId: string, params: { equity?: number; risk_percent?: number } = {}, options: RequestOptions = {}) =>
     getJson<PerpCandidateAssessment>(`/perpetuals/candidates/${encodeURIComponent(contractId)}`,
       validatePerpCandidate, params, options.signal),
+  billingPlans: () => getJson('/billing/plans', validateBillingPlans),
+  billingStatus: () => getJson('/billing/status', validateBillingStatus),
+  billingReferrals: () => getJson('/billing/referrals', validateReferralSummary),
+  billingWithdrawals: () => getJson('/billing/withdrawals', validateWithdrawalList),
+  billingCheckout: (csrfToken: string) => postJson('/billing/checkout', {}, validateCheckout, csrfToken),
+  billingSandboxConfirm: (paymentId: string, csrfToken: string) =>
+    postJson('/billing/sandbox/confirm', { payment_id: paymentId }, validateWebhookResult, csrfToken),
+  billingRequestWithdrawal: (body: { amount_usd_cents: number; currency: string; address: string }, csrfToken: string) =>
+    postJson('/billing/withdrawals', body, validateWithdrawal, csrfToken),
+  billingAdminPayments: () => getJson('/billing/admin/payments', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid payments');
+    return value.items.map(validatePayment);
+  }),
+  billingAdminCommissions: () => getJson('/billing/admin/commissions', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid commissions');
+    return value.items.map(validateCommission);
+  }),
+  billingAdminWithdrawals: () => getJson('/billing/admin/withdrawals', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid withdrawals');
+    return value.items.map(validateWithdrawal);
+  }),
+  billingAdminDecideWithdrawal: (withdrawalId: string, decision: 'approve' | 'reject',
+    note: string | undefined, csrfToken: string) =>
+    postJson(`/billing/admin/withdrawals/${encodeURIComponent(withdrawalId)}/${decision}`,
+      { note: note ?? null }, validateWithdrawal, csrfToken),
+  billingAdminPayWithdrawal: (withdrawalId: string, payoutReference: string,
+    note: string | undefined, csrfToken: string) =>
+    postJson(`/billing/admin/withdrawals/${encodeURIComponent(withdrawalId)}/pay`,
+      { payout_reference: payoutReference, note: note ?? null }, validateWithdrawal, csrfToken),
 };

@@ -1,0 +1,14 @@
+[Unit]
+Description=BANKRUPT AI encrypted off-site database backup
+After=network-online.target backup.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=/etc/bankrupt-ai/offsite.env
+ExecStart=/opt/bankrupt-ai/deployment/offsite_backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

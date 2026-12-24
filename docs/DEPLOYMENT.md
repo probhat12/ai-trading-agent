@@ -131,7 +131,8 @@ sudo systemctl start backup.service
 sudo cat /var/backups/bankrupt-ai/last-verify.json
 ```
 
-Copy backups off-instance (S3 with SSE and versioning, or AWS Backup):
+Copy backups off-instance. The prepared encrypted Backblaze B2 flow is in
+[offsite-backup.md](offsite-backup.md). The older S3 option remains available:
 
 ```bash
 aws s3 sync /var/backups/bankrupt-ai s3://YOUR-BUCKET/bankrupt-ai/ --sse AES256

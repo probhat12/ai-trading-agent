@@ -19,13 +19,31 @@ def _production_auth(monkeypatch):
 def test_protected_apis_reject_anonymous_requests_and_session_probe_is_safe():
     with TestClient(app, base_url="https://testserver") as client:
         assert client.get("/auth/session").json() == {"user": None, "csrf_token": None, "expires_at": None}
-        for path in ("/signals/latest", "/market/status", "/market/snapshots?instrument_ids=coingecko%3Abitcoin",
-                     "/news/status", "/notifications/settings"):
+        for path in ("/signals/latest", "/signals", "/scanner", "/predictions", "/news/status",
+                     "/whales/events", "/perpetuals/exchanges", "/health", "/auth/users",
+                     "/auth/audit", "/notifications/settings"):
             response = client.get(path)
             assert response.status_code == 401, (path, response.text)
         assert client.post("/signals", json={}).status_code == 401
+        assert client.post("/market/quotes?symbols=BTC/USDT", json={}).status_code in (401, 405)
         assert client.get("/docs").status_code == 401
         assert client.get("/openapi.json").status_code == 401
+
+
+def test_public_market_reads_are_allowed_but_admin_and_writes_stay_denied():
+    with TestClient(app, base_url="https://testserver") as client:
+        for path in ("/instruments", "/market/timeframes", "/market/data-sources", "/market/status"):
+            response = client.get(path)
+            # Provider-backed catalogues may be unavailable offline, but the
+            # request must never be rejected as unauthenticated (401).
+            assert response.status_code != 401, (path, response.text)
+        # Public reads never grant access to admin-only or authenticated data.
+        assert client.get("/auth/users").status_code == 401
+        assert client.get("/signals/latest").status_code == 401
+        assert client.get("/predictions").status_code == 401
+        assert client.get("/whales/events").status_code == 401
+        assert client.post("/auth/users", json={}).status_code == 401
+        assert client.post("/instruments/crypto/top").status_code == 401
 
 
 def test_login_uses_private_cookie_and_logout_revokes_session():
@@ -101,6 +119,31 @@ def test_password_change_rotates_session_and_requires_csrf():
         assert changed.status_code == 200
         assert client.cookies.get("__Host-signal_session") != old_token
         assert client.get("/signals/latest").status_code == 200
+
+
+def test_text_stored_bcrypt_hash_still_logs_in_and_does_not_change_password():
+    with TestClient(app, base_url="https://testserver") as client:
+        with app.state.auth._db() as db:
+            row = db.execute("SELECT user_id, password_hash FROM auth_users WHERE username=?",
+                             ("workspace-admin",)).fetchone()
+            stored = bytes(row["password_hash"])
+            db.execute("UPDATE auth_users SET password_hash=? WHERE user_id=?",
+                       (stored.decode("utf-8"), row["user_id"]))
+            current = db.execute("SELECT password_hash FROM auth_users WHERE user_id=?",
+                                 (row["user_id"],)).fetchone()["password_hash"]
+            assert isinstance(current, str)
+            assert current.encode("utf-8") == stored
+        response = login(client)
+        assert response.status_code == 200
+        assert client.get("/auth/session").json()["user"]["username"] == "workspace-admin"
+        assert client.get("/signals/latest").status_code == 200
+        changed = client.post("/auth/password", json={"current_password": "correct horse battery staple 42",
+                              "new_password": "another secure phrase 55"})
+        assert changed.status_code == 200
+        with app.state.auth._db() as db:
+            updated = db.execute("SELECT password_hash FROM auth_users WHERE username=?",
+                                 ("workspace-admin",)).fetchone()["password_hash"]
+            assert isinstance(updated, bytes)
 
 
 def test_expired_sessions_are_rejected_and_removed():

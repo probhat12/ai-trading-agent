@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { ApiError } from '../api/client';
 import { BRAND_NAME, BRAND_TAGLINE, BrandLockup } from '../components/Brand';
 import { useAuth } from './AuthContext';
@@ -29,7 +30,7 @@ export function LoginPage() {
       <span className="eyebrow">PRIVATE WORKSPACE</span>
       <h1 id="login-heading">Sign in to {BRAND_NAME}</h1>
       <p className="auth-tagline">{BRAND_TAGLINE}</p>
-      <p>Use an account provisioned by your workspace administrator.</p>
+      <p>Use your {BRAND_NAME} account. New visitors can create an account with a 30-day trial.</p>
       <form onSubmit={(event) => void submit(event)}>
         <label htmlFor="login-username">Username</label>
         <input id="login-username" autoComplete="username" required maxLength={64}
@@ -42,6 +43,7 @@ export function LoginPage() {
           {pending ? 'Signing in…' : 'Sign in'}
         </button>
       </form>
+      <small>No account? <Link to="/register">Create one</Link> · <Link to="/pricing">See plans</Link></small>
       <small>{BRAND_NAME} · analysis workspace only · no account or order access</small>
     </section>
   </main>;

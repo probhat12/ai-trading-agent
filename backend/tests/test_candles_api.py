@@ -47,13 +47,17 @@ class FakeCandleService:
         pass
 
 
-def test_candle_routes_require_authentication(monkeypatch, tmp_path):
+def test_candle_routes_are_public_but_admin_data_still_requires_authentication(monkeypatch, tmp_path):
+    # Public browsing without login is a product rule: chart data and the
+    # timeframe catalogue stay open, while accounts and premium data do not.
     monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "api.sqlite"))
     monkeypatch.setenv("APP_ENV", "production")
     with TestClient(app, base_url="https://testserver") as client:
-        assert client.get("/market/candles/BTC-USDT?market=crypto").status_code == 401
-        assert client.get("/market/timeframes").status_code == 401
-        assert client.get("/market/data-sources").status_code == 401
+        for path in ("/market/candles/BTC-USDT?market=crypto", "/market/timeframes",
+                     "/market/data-sources"):
+            assert client.get(path).status_code != 401, path
+        assert client.get("/auth/users").status_code == 401
+        assert client.get("/signals/latest").status_code == 401
 
 
 def test_candle_api_forwards_validated_parameters(monkeypatch, tmp_path):

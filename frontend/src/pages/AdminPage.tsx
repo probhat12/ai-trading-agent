@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import type { AuditEntry, AuthUser } from '../api/contracts';
 import { useAuth } from '../auth/AuthContext';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
+import { BillingAdminPanel } from './BillingAdminPanel';
 
 const timestamp = (value: string) => new Date(value).toLocaleString();
 
@@ -67,16 +68,16 @@ export function AdminPage() {
   }
 
   if (auth.user?.role !== 'admin') {
-    return <section className="page"><header className="page-header"><div><p className="eyebrow">Administration</p><h1>Administrator access required</h1></div></header>
+    return <section className="page-content"><div className="page-heading"><div><span className="eyebrow">Administration</span><h1>Administrator access required</h1></div></div>
       <EmptyState title="This workspace is restricted" detail="Only an active administrator can manage accounts and view the audit log." /></section>;
   }
 
-  return <section className="page admin-page">
-    <header className="page-header">
-      <div><p className="eyebrow">Administration</p><h1>Workspace &amp; security</h1></div>
-      <div className="page-actions"><button className="button button-subtle" onClick={reload} disabled={loading}>Refresh</button></div>
-    </header>
-    <p className="page-note">Accounts are provisioned here; there is no public sign-up. Every sign-in, account change and password change is recorded below.</p>
+  return <section className="page-content admin-page">
+    <div className="page-heading">
+      <div><span className="eyebrow">Administration</span><h1>Workspace &amp; security</h1></div>
+      <div className="heading-actions"><button className="button button-subtle" onClick={reload} disabled={loading}>Refresh</button></div>
+    </div>
+    <p className="page-note">Visitors can self-register for a trial, or an administrator can provision a staff account here. Every sign-in, account change, payment and payout is recorded below.</p>
 
     {formError && <p className="filter-validation" role="alert">{formError}</p>}
     {notice && <p className="admin-notice" role="status">{notice}</p>}
@@ -118,6 +119,8 @@ export function AdminPage() {
         </form>
       </section>
     </div>
+
+    <BillingAdminPanel />
 
     <section className="panel" aria-labelledby="audit-title">
       <div className="panel-header"><h2 id="audit-title">Security audit log</h2><span className="panel-meta">latest 100 events</span></div>

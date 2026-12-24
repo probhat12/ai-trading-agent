@@ -9,6 +9,7 @@ interface AuthState {
   unavailable: string | null;
   refresh: () => void;
   login: (username: string, password: string) => Promise<void>;
+  register: (username: string, password: string, referralCode?: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -42,6 +43,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setCsrfToken(session.csrf_token);
     setUnavailable(null);
   }, []);
+  const register = useCallback(async (username: string, password: string, referralCode?: string) => {
+    const body = referralCode?.trim()
+      ? { username, password, referral_code: referralCode.trim() }
+      : { username, password };
+    const session = await api.authRegister(body);
+    setUser(session.user);
+    setCsrfToken(session.csrf_token);
+    setUnavailable(null);
+  }, []);
   const logout = useCallback(async () => {
     if (!csrfToken) { setUser(null); return; }
     try { await api.authLogout(csrfToken); }
@@ -53,8 +63,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setCsrfToken(null);
   }, [csrfToken]);
 
-  const value = useMemo(() => ({ user, csrfToken, checking, unavailable, refresh, login, logout }),
-    [user, csrfToken, checking, unavailable, refresh, login, logout]);
+  const value = useMemo(() => ({ user, csrfToken, checking, unavailable, refresh, login, register, logout }),
+    [user, csrfToken, checking, unavailable, refresh, login, register, logout]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

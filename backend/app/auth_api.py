@@ -14,6 +14,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import JSONResponse
 
 from app.auth import AuthenticationRepository, AuthUser, SESSION_HOURS, normalize_username, validate_password
+from app.billing.access import is_premium_path, PREMIUM_README
 
 
 def auth_bypass_enabled() -> bool:
@@ -121,6 +122,13 @@ class UserUpdatePayload(BaseModel):
     active: bool | None = None
 
 
+class RegistrationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=12, max_length=72)
+    referral_code: str | None = Field(None, min_length=4, max_length=32)
+
+
 class PasswordChangePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     current_password: str = Field(min_length=1, max_length=256)
@@ -159,10 +167,39 @@ def _csrf_ok(request: Request, csrf_token: str) -> bool:
     return bool(sent and len(sent) <= 128 and secrets.compare_digest(sent, csrf_token))
 
 
+PUBLIC_READ_PATHS = frozenset({
+    "/billing/plans",
+    "/instruments",
+    "/market/movers",
+    "/market/quotes",
+    "/market/status",
+    "/market/timeframes",
+    "/market/data-sources",
+    "/market/snapshots",
+    "/market/collection",
+})
+PUBLIC_READ_PREFIXES = ("/instruments/", "/market/candles/")
+
+
+def is_public_read(request: Request) -> bool:
+    """Anonymous GET/HEAD market data, prices and charts only.
+
+    Live signals, scanner, predictions, news, whales, perpetuals, health and
+    every admin or write endpoint stay authenticated by the middleware below.
+    """
+    if request.method not in {"GET", "HEAD"}:
+        return False
+    path = request.url.path
+    return path in PUBLIC_READ_PATHS or path.startswith(PUBLIC_READ_PREFIXES)
+
+
 class AuthenticationMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         path = request.url.path
-        if path in {"/auth/login", "/auth/session", "/livez"} or request.method == "OPTIONS":
+        if (path in {"/auth/login", "/auth/session", "/auth/register", "/livez"}
+                or path.startswith("/billing/webhooks/") or request.method == "OPTIONS"):
+            return await call_next(request)
+        if is_public_read(request):
             return await call_next(request)
         # Temporary local-development bypass. Production keeps enforcing auth.
         if auth_bypass_enabled():
@@ -182,8 +219,23 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         if request.method not in {"GET", "HEAD"}:
             if not _origin_is_allowed(request) or not _csrf_ok(request, csrf_token):
                 return JSONResponse({"detail": "Request origin or CSRF token was not accepted."}, status_code=403)
-            if path not in {"/auth/logout", "/auth/password"} and user.role != "admin":
+            if (path not in {"/auth/logout", "/auth/password"}
+                    and not path.startswith("/billing/")
+                    and user.role != "admin"):
                 return JSONResponse({"detail": "Administrator access is required."}, status_code=403)
+        # Premium data is gated on the server as well as in the UI. Admin and
+        # provisioned staff accounts always pass; self-registered users need an
+        # unexpired trial or a paid subscription.
+        if request.method in {"GET", "HEAD"} and user.role != "admin" and is_premium_path(path):
+            billing = getattr(request.app.state, "billing", None)
+            if billing is None:
+                return JSONResponse({"detail": "Billing service unavailable."}, status_code=503)
+            entitlement = await asyncio.to_thread(billing.entitlement, user.user_id,
+                                                  role=user.role)
+            if not entitlement["premium"]:
+                return JSONResponse({"detail": PREMIUM_README,
+                                     "code": "subscription_required",
+                                     "entitlement": entitlement}, status_code=402)
         return await call_next(request)
 
 
@@ -214,6 +266,45 @@ async def login(payload: LoginPayload, request: Request, response: Response):
     _audit(repository, "login.success", actor=user.username, target=user.user_id, address=address)
     _set_session_cookie(response, token, expires_at)
     return {"user": user.public(), "csrf_token": csrf_token, "expires_at": expires_at.isoformat()}
+
+
+@router.post("/register", status_code=201)
+async def register(payload: RegistrationPayload, request: Request, response: Response):
+    """Self-service registration. A referral code is optional."""
+    if request.headers.get("origin") and not _origin_is_allowed(request):
+        raise HTTPException(403, "Request origin was not accepted.")
+    repository: AuthenticationRepository = request.app.state.auth
+    billing = getattr(request.app.state, "billing", None)
+    if billing is None:
+        raise HTTPException(503, "Billing service unavailable.")
+    try:
+        referral_code = await asyncio.to_thread(billing.validate_referral_code,
+                                                payload.referral_code)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        user = await asyncio.to_thread(repository.create_user, payload.username,
+                                       payload.password, "viewer")
+    except ValueError as exc:
+        raise HTTPException(409 if "already exists" in str(exc) else 422, str(exc)) from exc
+    try:
+        profile = await asyncio.to_thread(billing.create_profile, user.user_id, "self",
+                                          referral_code)
+    except ValueError as exc:
+        _audit(repository, "account.register_failure", actor=user.username,
+               target=user.user_id, detail=str(exc)[:80])
+        raise HTTPException(422, str(exc)) from exc
+    token, csrf_token, expires_at = await asyncio.to_thread(repository.create_session,
+                                                            user.user_id)
+    address = request.client.host if request.client else None
+    _audit(repository, "account.register", actor=user.username, target=user.user_id,
+           address=address,
+           detail=f"referral={'yes' if profile['referred_by_user_id'] else 'no'}")
+    _set_session_cookie(response, token, expires_at)
+    return {"user": user.public(), "csrf_token": csrf_token,
+            "expires_at": expires_at.isoformat(),
+            "trial_ends_at": profile["trial_ends_at"],
+            "referral_code": profile["referral_code"]}
 
 
 @router.get("/session")
@@ -280,6 +371,14 @@ async def create_user(payload: UserCreatePayload, request: Request):
                                        payload.password, payload.role)
     except ValueError as exc:
         raise HTTPException(409 if "already exists" in str(exc) else 422, str(exc)) from exc
+    billing = getattr(request.app.state, "billing", None)
+    if billing is not None:
+        try:
+            # Administrator-provisioned workspace accounts keep full access.
+            await asyncio.to_thread(billing.create_profile, user.user_id, "provisioned")
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Billing profile for %s was not created: %s", user.user_id,
+                           type(exc).__name__)
     _audit(repository, "user.create", actor=request.state.auth_user.username, target=user.user_id,
            address=request.client.host if request.client else None, detail=f"role={user.role}")
     return user.public()

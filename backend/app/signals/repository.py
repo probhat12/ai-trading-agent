@@ -7,9 +7,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from app.models.market import MarketType, OHLCVCandle, timeframe_delta
+from . import analytics as analytics_module
+from . import excursions as excursion_module
+from . import paper as paper_module
 from .models import Decision, LifecycleEvent, SignalCreate, SignalRecord, SignalStatus
+from .strategy_identity import strategy_identity
 
-SIGNAL_COLUMNS = "signal_id,instrument_id,symbol,market_type,direction,strategy_name,generated_at,created_at,expires_at,provider,data_sources,timeframe,data_as_of,data_age_seconds,indicators,reasons,invalidation_conditions,entry_low,entry_high,stop_loss,target1,target2,risk_per_unit,reward_risk,target2_reward_risk,target3,target3_reward_risk,stop_explanation,market_regime,risk_profile"
+SIGNAL_COLUMNS = "signal_id,instrument_id,symbol,market_type,direction,strategy_name,strategy_version,strategy_commit,generated_at,created_at,expires_at,provider,data_sources,timeframe,data_as_of,data_age_seconds,indicators,reasons,invalidation_conditions,entry_low,entry_high,stop_loss,target1,target2,risk_per_unit,reward_risk,target2_reward_risk,target3,target3_reward_risk,stop_explanation,market_regime,risk_profile"
 def _dt(value: datetime) -> str: return value.astimezone(timezone.utc).isoformat()
 def _parse_dt(value: str) -> datetime: return datetime.fromisoformat(value).astimezone(timezone.utc)
 def _json(value: Any) -> str: return json.dumps(value, separators=(",",":"), sort_keys=True, allow_nan=False, default=lambda x: x.isoformat() if isinstance(x, datetime) else str(x))
@@ -51,6 +55,7 @@ class SignalRepository:
             CREATE TABLE IF NOT EXISTS signals(
               signal_id TEXT PRIMARY KEY, instrument_id TEXT NOT NULL, symbol TEXT NOT NULL,
               market_type TEXT NOT NULL, direction TEXT NOT NULL, strategy_name TEXT NOT NULL,
+              strategy_version TEXT, strategy_commit TEXT,
               generated_at TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
               provider TEXT NOT NULL, data_sources TEXT NOT NULL, timeframe TEXT NOT NULL,
               data_as_of TEXT NOT NULL, data_age_seconds TEXT NOT NULL, indicators TEXT NOT NULL,
@@ -102,6 +107,42 @@ class SignalRepository:
               signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
               evaluated_at TEXT NOT NULL, method TEXT NOT NULL, detail TEXT
             );
+            CREATE TABLE IF NOT EXISTS signal_excursions(
+              signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
+              strategy_name TEXT NOT NULL, strategy_version TEXT, strategy_commit TEXT,
+              cohort TEXT NOT NULL DEFAULT 'forward', tracking_started_at TEXT,
+              tracking_start_price REAL, legacy_reason TEXT,
+              symbol TEXT, market_type TEXT, direction TEXT,
+              entry_price REAL, entry_timestamp TEXT, initial_stop REAL,
+              target1 REAL, target2 REAL, target3 REAL, initial_risk_distance REAL,
+              mfe_r REAL, mae_r REAL, bar_count INTEGER NOT NULL DEFAULT 0,
+              last_observed_at TEXT, ambiguous INTEGER NOT NULL DEFAULT 0,
+              gap_detected INTEGER NOT NULL DEFAULT 0, close_reason TEXT,
+              state TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS signal_excursion_bars(
+              signal_id TEXT NOT NULL REFERENCES signals(signal_id),
+              candle_key TEXT NOT NULL, symbol TEXT, market_type TEXT, timeframe TEXT,
+              open_time TEXT, close_time TEXT, observed_at TEXT NOT NULL,
+              open REAL, high REAL, low REAL, close REAL, source TEXT,
+              is_partial INTEGER NOT NULL DEFAULT 0, detected_at TEXT NOT NULL,
+              PRIMARY KEY(signal_id, candle_key)
+            );
+            CREATE TABLE IF NOT EXISTS paper_observations(
+              signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
+              strategy_name TEXT NOT NULL, strategy_version TEXT, strategy_commit TEXT,
+              cohort TEXT NOT NULL DEFAULT 'forward', tracking_started_at TEXT,
+              tracking_start_price REAL, legacy_reason TEXT,
+              symbol TEXT, market_type TEXT, direction TEXT,
+              entry_price REAL, initial_risk_distance REAL,
+              status TEXT NOT NULL, entry_filled INTEGER NOT NULL DEFAULT 0,
+              gross_r REAL, net_r REAL, cost_r REAL,
+              state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_excursion_bars_signal ON signal_excursion_bars(signal_id,observed_at);
+            CREATE INDEX IF NOT EXISTS idx_paper_status ON paper_observations(status,updated_at);
+            CREATE TRIGGER IF NOT EXISTS excursion_bars_no_update BEFORE UPDATE ON signal_excursion_bars BEGIN SELECT RAISE(ABORT,'excursion bars are append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS excursion_bars_no_delete BEFORE DELETE ON signal_excursion_bars BEGIN SELECT RAISE(ABORT,'excursion bars are append-only'); END;
             CREATE TABLE IF NOT EXISTS scheduler_leases(
               lease_name TEXT PRIMARY KEY, owner_id TEXT NOT NULL, expires_at TEXT NOT NULL
             );
@@ -148,9 +189,42 @@ class SignalRepository:
             signal_columns = {row[1] for row in db.execute("PRAGMA table_info(signals)")}
             for column, kind in (("target3", "REAL"), ("target3_reward_risk", "REAL"),
                                  ("stop_explanation", "TEXT"), ("market_regime", "TEXT"),
-                                 ("risk_profile", "TEXT")):
+                                 ("risk_profile", "TEXT"), ("strategy_version", "TEXT"),
+                                 ("strategy_commit", "TEXT")):
                 if column not in signal_columns:
                     db.execute(f"ALTER TABLE signals ADD COLUMN {column} {kind}")
+            # Additive migration: forward and legacy observation cohorts. A row
+            # without an exact strategy version/commit is legacy/unversioned and
+            # is never counted in the primary forward expectancy. The original
+            # signal, lifecycle and excursion outcome data is not changed.
+            excursion_columns = {row[1] for row in db.execute("PRAGMA table_info(signal_excursions)")}
+            for column, kind in (("cohort", "TEXT NOT NULL DEFAULT 'forward'"),
+                                 ("tracking_started_at", "TEXT"),
+                                 ("tracking_start_price", "REAL"),
+                                 ("legacy_reason", "TEXT")):
+                if column not in excursion_columns:
+                    db.execute(f"ALTER TABLE signal_excursions ADD COLUMN {column} {kind}")
+            paper_columns = {row[1] for row in db.execute("PRAGMA table_info(paper_observations)")}
+            for column, kind in (("cohort", "TEXT NOT NULL DEFAULT 'forward'"),
+                                 ("tracking_started_at", "TEXT"),
+                                 ("tracking_start_price", "REAL"),
+                                 ("legacy_reason", "TEXT")):
+                if column not in paper_columns:
+                    db.execute(f"ALTER TABLE paper_observations ADD COLUMN {column} {kind}")
+            db.execute("""UPDATE signal_excursions SET
+                cohort='legacy_unversioned',
+                legacy_reason=COALESCE(legacy_reason,
+                    'created before exact strategy version and commit were recorded'),
+                tracking_started_at=COALESCE(tracking_started_at,last_observed_at,updated_at),
+                tracking_start_price=COALESCE(tracking_start_price,
+                    (SELECT b.close FROM signal_excursion_bars b
+                     WHERE b.signal_id=signal_excursions.signal_id
+                     ORDER BY b.open_time DESC LIMIT 1), entry_price)
+                WHERE strategy_version IS NULL OR strategy_commit IS NULL""")
+            db.execute("""UPDATE paper_observations SET cohort='legacy_unversioned',
+                legacy_reason=COALESCE(legacy_reason,
+                    'created before exact strategy version and commit were recorded')
+                WHERE strategy_version IS NULL OR strategy_commit IS NULL""")
             if os.getenv("TELEGRAM_NOTIFICATIONS_ENABLED", "false").casefold() == "true":
                 db.execute("INSERT OR IGNORE INTO notification_settings VALUES('enabled','true')")
             # A process may have stopped after Telegram accepted a request but
@@ -182,7 +256,13 @@ class SignalRepository:
         sources=request.data_sources
         provider=next(iter(set(sources.values()))) if len(set(sources.values()))==1 and sources else ("mixed" if sources else "unknown")
         instrument_id=request.instrument_id or f"{request.market_type.value}:{request.symbol}"
-        values=(signal_id,instrument_id,request.symbol,request.market_type.value,request.direction.value,request.strategy_name,_dt(request.generated_at),_dt(current),_dt(expires),provider,_json(sources),request.timeframe,_json(request.data_as_of),_json(request.data_age_seconds),_json(request.indicators),_json(request.reasons),_json(request.invalidation_conditions),request.entry_low,request.entry_high,request.stop_loss,request.target1,request.target2,request.risk_per_unit,request.reward_risk,request.target2_reward_risk,request.target3,request.target3_reward_risk,request.stop_explanation,request.market_regime,_json(request.risk_profile) if request.risk_profile is not None else None)
+        # Record the exact frozen strategy identity for every newly observed
+        # signal. Explicit fields from the caller win; otherwise the registered
+        # version mapping and the configured/current commit are stored.
+        identity = strategy_identity(request.strategy_name)
+        strategy_version = request.strategy_version or identity["strategy_version"]
+        strategy_commit = request.strategy_commit or identity["strategy_commit"]
+        values=(signal_id,instrument_id,request.symbol,request.market_type.value,request.direction.value,request.strategy_name,strategy_version,strategy_commit,_dt(request.generated_at),_dt(current),_dt(expires),provider,_json(sources),request.timeframe,_json(request.data_as_of),_json(request.data_age_seconds),_json(request.indicators),_json(request.reasons),_json(request.invalidation_conditions),request.entry_low,request.entry_high,request.stop_loss,request.target1,request.target2,request.risk_per_unit,request.reward_risk,request.target2_reward_risk,request.target3,request.target3_reward_risk,request.stop_explanation,request.market_regime,_json(request.risk_profile) if request.risk_profile is not None else None)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             if dedupe_key is not None:
@@ -202,6 +282,10 @@ class SignalRepository:
                     db.execute("ROLLBACK")
                     raise ActiveSignalConflict(active["signal_id"],request.symbol,request.market_type.value)
             db.execute(f"INSERT INTO signals({SIGNAL_COLUMNS}) VALUES({','.join('?' for _ in values)})",values)
+            if request.direction in (Decision.LONG, Decision.SHORT):
+                self._initialize_observations(db, request, signal_id=signal_id, current=current,
+                                              expires=expires, strategy_version=strategy_version,
+                                              strategy_commit=strategy_commit)
             if dedupe_key is not None:
                 db.execute("INSERT INTO signal_generation_keys VALUES(?,?)",(dedupe_key,signal_id))
             db.execute("INSERT INTO signal_lifecycle VALUES(?,?,?)",(signal_id,SignalStatus.ACTIVE.value,_dt(current)))
@@ -233,7 +317,7 @@ class SignalRepository:
 
     def _record(self, db, row):
         status=db.execute("SELECT status,updated_at FROM signal_lifecycle WHERE signal_id=?",(row["signal_id"],)).fetchone()
-        return SignalRecord(signal_id=row["signal_id"],instrument_id=row["instrument_id"],symbol=row["symbol"],market_type=row["market_type"],direction=row["direction"],strategy_name=row["strategy_name"],generated_at=_parse_dt(row["generated_at"]),created_at=_parse_dt(row["created_at"]),expires_at=_parse_dt(row["expires_at"]),status=status["status"],status_updated_at=_parse_dt(status["updated_at"]),provider=row["provider"],data_sources=_dict(row["data_sources"]),timeframe=row["timeframe"],data_as_of={k:_parse_dt(v) for k,v in _dict(row["data_as_of"]).items()},data_age_seconds=_dict(row["data_age_seconds"]),indicators=_dict(row["indicators"]),reasons=tuple(_dict(row["reasons"])),invalidation_conditions=tuple(_dict(row["invalidation_conditions"])),entry_low=row["entry_low"],entry_high=row["entry_high"],stop_loss=row["stop_loss"],target1=row["target1"],target2=row["target2"],risk_per_unit=row["risk_per_unit"],reward_risk=row["reward_risk"],target2_reward_risk=row["target2_reward_risk"],target3=row["target3"],target3_reward_risk=row["target3_reward_risk"],stop_explanation=row["stop_explanation"],market_regime=row["market_regime"],risk_profile=_dict_or_none(row["risk_profile"]))
+        return SignalRecord(signal_id=row["signal_id"],instrument_id=row["instrument_id"],symbol=row["symbol"],market_type=row["market_type"],direction=row["direction"],strategy_name=row["strategy_name"],strategy_version=row["strategy_version"] if "strategy_version" in row.keys() else None,strategy_commit=row["strategy_commit"] if "strategy_commit" in row.keys() else None,generated_at=_parse_dt(row["generated_at"]),created_at=_parse_dt(row["created_at"]),expires_at=_parse_dt(row["expires_at"]),status=status["status"],status_updated_at=_parse_dt(status["updated_at"]),provider=row["provider"],data_sources=_dict(row["data_sources"]),timeframe=row["timeframe"],data_as_of={k:_parse_dt(v) for k,v in _dict(row["data_as_of"]).items()},data_age_seconds=_dict(row["data_age_seconds"]),indicators=_dict(row["indicators"]),reasons=tuple(_dict(row["reasons"])),invalidation_conditions=tuple(_dict(row["invalidation_conditions"])),entry_low=row["entry_low"],entry_high=row["entry_high"],stop_loss=row["stop_loss"],target1=row["target1"],target2=row["target2"],risk_per_unit=row["risk_per_unit"],reward_risk=row["reward_risk"],target2_reward_risk=row["target2_reward_risk"],target3=row["target3"],target3_reward_risk=row["target3_reward_risk"],stop_explanation=row["stop_explanation"],market_regime=row["market_regime"],risk_profile=_dict_or_none(row["risk_profile"]))
 
     def get_signal(self, signal_id: str) -> SignalRecord | None:
         with self._db() as db:
@@ -411,6 +495,7 @@ class SignalRepository:
             for row in rows:
                 expiry=_parse_dt(row["expires_at"])
                 self._transition(db,row["signal_id"],SignalStatus.EXPIRED,expiry,"expired",None,{"reason":"signal expiry time elapsed"},detected_at=current)
+                self._close_unfilled_paper_row(db,row["signal_id"],"expired",expiry)
                 changed.append(row["signal_id"])
             db.execute("COMMIT")
         return changed
@@ -424,6 +509,7 @@ class SignalRepository:
             if not row: db.execute("ROLLBACK");return None
             if row["status"]!="active": db.execute("COMMIT");return self.get_signal(signal_id)
             self._transition(db,signal_id,SignalStatus.INVALIDATED,current,"invalidated",None,{"reason":reason},detected_at=current)
+            self._close_unfilled_paper_row(db,signal_id,"invalidated",current)
             db.execute("COMMIT")
         return self.get_signal(signal_id)
 
@@ -441,11 +527,14 @@ class SignalRepository:
 
         The stop is a touch rule: a LONG is stopped out when the completed bar's
         low is at or below the stop; a SHORT when its high is at or above it.
-        The bar does not need to close beyond the level.
+        The bar does not need to close beyond the level. Excursion/paper
+        observations are recorded for each valid bar, including post-close
+        excursion tracking until the signal expires. The lifecycle is only
+        changed while the signal is active.
         """
         current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         signal=self.get_signal(signal_id)
-        if signal is None or signal.status != SignalStatus.ACTIVE: return signal
+        if signal is None: return None
         # Reject untrusted, unfinished, future, mismatched, and stale bars before DB state changes.
         reject_reason=None
         if not candle.is_closed: reject_reason="unfinished candle"
@@ -463,13 +552,20 @@ class SignalRepository:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT s.*,l.status FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE s.signal_id=?",(signal_id,)).fetchone()
-            if not row or row["status"]!="active" or row["direction"]==Decision.WAIT.value:
+            if not row or row["direction"]==Decision.WAIT.value or row["status"] in (SignalStatus.EXPIRED.value, SignalStatus.INVALIDATED.value):
                 db.execute("COMMIT");return self.get_signal(signal_id)
             if _dt(candle.close_time)>row["expires_at"]:
-                self._transition(db,signal_id,SignalStatus.EXPIRED,_parse_dt(row["expires_at"]),"expired",candle_key,{"reason":"candle is after signal expiry"},detected_at=current)
+                if row["status"]==SignalStatus.ACTIVE.value:
+                    self._transition(db,signal_id,SignalStatus.EXPIRED,_parse_dt(row["expires_at"]),"expired",candle_key,{"reason":"candle is after signal expiry"},detected_at=current)
+                self._close_unfilled_paper_row(db,signal_id,"expired",_parse_dt(row["expires_at"]))
             else:
-                self._apply_outcome(db,signal_id,row,low=candle.low,high=candle.high,close=candle.close,
-                                    when=candle.close_time,candle_key=candle_key,detected_at=current)
+                self._observe_candle(db,row,low=candle.low,high=candle.high,close=candle.close,
+                    candle_open_time=candle.open_time,observed_at=candle.close_time,
+                    candle_key=candle_key,source=candle.source,is_partial=False,
+                    detected_at=current,open_price=candle.open)
+                if row["status"]==SignalStatus.ACTIVE.value:
+                    self._apply_outcome(db,signal_id,row,low=candle.low,high=candle.high,close=candle.close,
+                                        when=candle.close_time,candle_key=candle_key,detected_at=current)
             db.execute("COMMIT")
         return self.get_signal(signal_id)
 
@@ -485,7 +581,7 @@ class SignalRepository:
         """
         current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         signal=self.get_signal(signal_id)
-        if signal is None or signal.status != SignalStatus.ACTIVE: return signal
+        if signal is None: return None
         window_start=_parse_dt(observed_from) if isinstance(observed_from,str) else observed_from.astimezone(timezone.utc)
         window_end=_parse_dt(close_time) if isinstance(close_time,str) else close_time.astimezone(timezone.utc)
         if window_start < signal.created_at: return signal
@@ -499,16 +595,225 @@ class SignalRepository:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT s.*,l.status FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE s.signal_id=?",(signal_id,)).fetchone()
-            if not row or row["status"]!="active" or row["direction"]==Decision.WAIT.value:
+            if not row or row["direction"]==Decision.WAIT.value or row["status"] in (SignalStatus.EXPIRED.value, SignalStatus.INVALIDATED.value):
                 db.execute("COMMIT");return self.get_signal(signal_id)
             if _dt(window_end)>row["expires_at"]:
-                self._transition(db,signal_id,SignalStatus.EXPIRED,_parse_dt(row["expires_at"]),"expired",candle_key,{"reason":"post-publication window is after signal expiry"},detected_at=current)
+                if row["status"]==SignalStatus.ACTIVE.value:
+                    self._transition(db,signal_id,SignalStatus.EXPIRED,_parse_dt(row["expires_at"]),"expired",candle_key,{"reason":"post-publication window is after signal expiry"},detected_at=current)
+                self._close_unfilled_paper_row(db,signal_id,"expired",_parse_dt(row["expires_at"]))
             else:
-                self._apply_outcome(db,signal_id,row,low=low,high=high,close=close,when=window_end,
-                                    candle_key=candle_key,detected_at=current,
-                                    extra={"partial_creation_bar":True,"observed_from":_dt(window_start)})
+                self._observe_candle(db,row,low=low,high=high,close=close,
+                    candle_open_time=bar_start,observed_at=window_end,
+                    candle_key=candle_key,source=source,is_partial=True,
+                    detected_at=current)
+                if row["status"]==SignalStatus.ACTIVE.value:
+                    self._apply_outcome(db,signal_id,row,low=low,high=high,close=close,when=window_end,
+                                        candle_key=candle_key,detected_at=current,
+                                        extra={"partial_creation_bar":True,"observed_from":_dt(window_start)})
             db.execute("COMMIT")
         return self.get_signal(signal_id)
+
+    def _initialize_observations(self,db,request,signal_id,*,current,expires,strategy_version,strategy_commit):
+        """Create the forward excursion and paper records for a new signal."""
+        if request.direction not in (Decision.LONG, Decision.SHORT): return
+        excursion_state=excursion_module.initial_state(
+            signal_id=signal_id,strategy_name=request.strategy_name,
+            strategy_version=strategy_version,strategy_commit=strategy_commit,
+            symbol=request.symbol,market_type=request.market_type,direction=request.direction,
+            entry_low=request.entry_low,entry_high=request.entry_high,
+            stop_loss=request.stop_loss,target1=request.target1,target2=request.target2,
+            target3=request.target3,risk_per_unit=request.risk_per_unit,
+            entry_timestamp=current)
+        excursion_state["observation_origin"]="created_with_signal"
+        self._upsert_excursion(db,signal_id,excursion_state,current)
+        paper_state=paper_module.initial_state(
+            signal_id=signal_id,strategy_name=request.strategy_name,
+            strategy_version=strategy_version,strategy_commit=strategy_commit,
+            symbol=request.symbol,market_type=request.market_type,direction=request.direction,
+            entry_low=request.entry_low,entry_high=request.entry_high,
+            stop_loss=request.stop_loss,target1=request.target1,target2=request.target2,
+            target3=request.target3,risk_per_unit=request.risk_per_unit,
+            entry_timestamp=current,expires_at=expires,now=current)
+        self._upsert_paper(db,signal_id,paper_state,current)
+
+    def _upsert_excursion(self,db,signal_id,state,updated_at):
+        legacy=not state.get("strategy_version") or not state.get("strategy_commit")
+        cohort=state.get("cohort") or ("legacy_unversioned" if legacy else "forward")
+        legacy_reason=state.get("legacy_reason") or (
+            "created before exact strategy version and commit were recorded" if legacy else None)
+        tracking_started_at=state.get("tracking_started_at") or state.get("last_observed_at") or state.get("entry_timestamp")
+        tracking_start_price=state.get("tracking_start_price") or state.get("entry_price")
+        db.execute("INSERT INTO signal_excursions(signal_id,strategy_name,strategy_version,strategy_commit,cohort,tracking_started_at,tracking_start_price,legacy_reason,symbol,market_type,direction,entry_price,entry_timestamp,initial_stop,target1,target2,target3,initial_risk_distance,mfe_r,mae_r,bar_count,last_observed_at,ambiguous,gap_detected,close_reason,state,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(signal_id) DO UPDATE SET strategy_version=excluded.strategy_version,strategy_commit=excluded.strategy_commit,cohort=excluded.cohort,tracking_started_at=excluded.tracking_started_at,tracking_start_price=excluded.tracking_start_price,legacy_reason=excluded.legacy_reason,symbol=excluded.symbol,market_type=excluded.market_type,direction=excluded.direction,entry_price=excluded.entry_price,entry_timestamp=excluded.entry_timestamp,initial_stop=excluded.initial_stop,target1=excluded.target1,target2=excluded.target2,target3=excluded.target3,initial_risk_distance=excluded.initial_risk_distance,mfe_r=excluded.mfe_r,mae_r=excluded.mae_r,bar_count=excluded.bar_count,last_observed_at=excluded.last_observed_at,ambiguous=excluded.ambiguous,gap_detected=excluded.gap_detected,close_reason=excluded.close_reason,state=excluded.state,updated_at=excluded.updated_at",
+            (signal_id,state.get("strategy_name") or "unknown",state.get("strategy_version"),state.get("strategy_commit"),cohort,tracking_started_at,tracking_start_price,legacy_reason,state.get("symbol"),state.get("market_type"),state.get("direction"),state.get("entry_price"),state.get("entry_timestamp"),state.get("initial_stop"),state.get("target1"),state.get("target2"),state.get("target3"),state.get("initial_risk_distance"),state.get("mfe_r"),state.get("mae_r"),int(state.get("bar_count") or 0),state.get("last_observed_at"),int(bool(state.get("ambiguous"))),int(bool(state.get("gap_detected"))),state.get("close_reason"),_json(state),updated_at if isinstance(updated_at,str) else _dt(updated_at)))
+
+    def _upsert_paper(self,db,signal_id,state,updated_at):
+        legacy=not state.get("strategy_version") or not state.get("strategy_commit")
+        cohort=state.get("cohort") or ("legacy_unversioned" if legacy else "forward")
+        legacy_reason=state.get("legacy_reason") or (
+            "created before exact strategy version and commit were recorded" if legacy else None)
+        tracking_started_at=state.get("tracking_started_at") or state.get("fill_at") or state.get("entry_timestamp")
+        tracking_start_price=state.get("tracking_start_price") or state.get("entry_price")
+        db.execute("INSERT INTO paper_observations(signal_id,strategy_name,strategy_version,strategy_commit,cohort,tracking_started_at,tracking_start_price,legacy_reason,symbol,market_type,direction,entry_price,initial_risk_distance,status,entry_filled,gross_r,net_r,cost_r,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(signal_id) DO UPDATE SET strategy_version=excluded.strategy_version,strategy_commit=excluded.strategy_commit,cohort=excluded.cohort,tracking_started_at=excluded.tracking_started_at,tracking_start_price=excluded.tracking_start_price,legacy_reason=excluded.legacy_reason,symbol=excluded.symbol,market_type=excluded.market_type,direction=excluded.direction,entry_price=excluded.entry_price,initial_risk_distance=excluded.initial_risk_distance,status=excluded.status,entry_filled=excluded.entry_filled,gross_r=excluded.gross_r,net_r=excluded.net_r,cost_r=excluded.cost_r,state=excluded.state,updated_at=excluded.updated_at",
+            (signal_id,state.get("strategy_name") or "unknown",state.get("strategy_version"),state.get("strategy_commit"),cohort,tracking_started_at,tracking_start_price,legacy_reason,state.get("symbol"),state.get("market_type"),state.get("direction"),state.get("entry_price"),state.get("initial_risk_distance"),state.get("status"),int(bool(state.get("entry_filled"))),state.get("gross_r"),state.get("net_r"),state.get("cost_r"),_json(state),state.get("created_at") or (updated_at if isinstance(updated_at,str) else _dt(updated_at)),updated_at if isinstance(updated_at,str) else _dt(updated_at)))
+
+    def _excursion_state_for_row(self,db,row):
+        stored=db.execute("SELECT state,cohort,tracking_started_at,tracking_start_price,legacy_reason FROM signal_excursions WHERE signal_id=?",(row["signal_id"],)).fetchone()
+        if stored:
+            state=_dict(stored["state"])
+            for key in ("cohort","tracking_started_at","tracking_start_price","legacy_reason"):
+                if not state.get(key) and stored[key] is not None:
+                    state[key]=stored[key]
+            return state
+        state=excursion_module.initial_state(
+            signal_id=row["signal_id"],strategy_name=row["strategy_name"],
+            strategy_version=row["strategy_version"] if "strategy_version" in row.keys() else None,
+            strategy_commit=row["strategy_commit"] if "strategy_commit" in row.keys() else None,
+            symbol=row["symbol"],market_type=row["market_type"],direction=row["direction"],
+            entry_low=row["entry_low"],entry_high=row["entry_high"],stop_loss=row["stop_loss"],
+            target1=row["target1"],target2=row["target2"],target3=row["target3"],
+            risk_per_unit=row["risk_per_unit"],entry_timestamp=_parse_dt(row["created_at"]))
+        state["observation_origin"]="initialized_on_first_evaluation"
+        return state
+
+    def _observe_candle(self,db,row,*,low,high,close,candle_open_time,observed_at,candle_key,source,is_partial,detected_at,open_price=None):
+        """Append one unique candle and update excursion/paper state atomically."""
+        signal_id=row["signal_id"]
+        if db.execute("SELECT 1 FROM signal_excursion_bars WHERE signal_id=? AND candle_key=?",(signal_id,candle_key)).fetchone():
+            return False
+        state=self._excursion_state_for_row(db,row)
+        when=observed_at.astimezone(timezone.utc) if observed_at.tzinfo else observed_at.replace(tzinfo=timezone.utc)
+        last=_parse_dt(state["last_observed_at"]) if state.get("last_observed_at") else None
+        if last is not None and when<=last:
+            return False
+        if last is not None and candle_open_time is not None:
+            opened=candle_open_time.astimezone(timezone.utc) if candle_open_time.tzinfo else candle_open_time.replace(tzinfo=timezone.utc)
+            if opened>last+timedelta(seconds=1):
+                state=excursion_module.record_gap(state,missing_from=last,missing_to=opened,reason="missing completed candle(s) between observations")
+        updated=excursion_module.apply_candle(state,low=low,high=high,close=close,
+            observed_at=when,candle_open_time=candle_open_time,is_partial=is_partial,candle_key=candle_key)
+        inserted=db.execute("INSERT OR IGNORE INTO signal_excursion_bars(signal_id,candle_key,symbol,market_type,timeframe,open_time,close_time,observed_at,open,high,low,close,source,is_partial,detected_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (signal_id,candle_key,row["symbol"],row["market_type"],"15m",_dt(candle_open_time) if candle_open_time else None,_dt(when),_dt(when),float(open_price) if open_price is not None else None,float(high),float(low),float(close),source,int(bool(is_partial)),_dt(detected_at))).rowcount
+        if not inserted: return False
+        self._upsert_excursion(db,signal_id,updated,_dt(detected_at))
+        paper_row=db.execute("SELECT state FROM paper_observations WHERE signal_id=?",(signal_id,)).fetchone()
+        if paper_row:
+            paper_state=_dict(paper_row["state"])
+            paper_updated=paper_module.apply_candle(paper_state,low=low,high=high,close=close,
+                observed_at=when,candle_key=candle_key)
+            self._upsert_paper(db,signal_id,paper_updated,_dt(detected_at))
+        return True
+
+    def _close_unfilled_paper_row(self,db,signal_id,reason,when):
+        paper_row=db.execute("SELECT state FROM paper_observations WHERE signal_id=?",(signal_id,)).fetchone()
+        if not paper_row: return
+        state=_dict(paper_row["state"])
+        if reason=="expired":
+            updated=paper_module.close_expired(state,when=when)
+        else:
+            updated=paper_module.close_unfilled(state,reason=reason,when=when)
+        if updated!=state:
+            self._upsert_paper(db,signal_id,updated,when)
+
+    def record_excursion_gap(self,signal_id,*,missing_from,missing_to,reason,now=None):
+        """Record an explicit market-data gap for an observed signal."""
+        current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        start=_parse_dt(missing_from) if isinstance(missing_from,str) else missing_from.astimezone(timezone.utc)
+        end=_parse_dt(missing_to) if isinstance(missing_to,str) else missing_to.astimezone(timezone.utc)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT s.*,l.status FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE s.signal_id=?",(signal_id,)).fetchone()
+            if not row or row["direction"]==Decision.WAIT.value:
+                db.execute("COMMIT"); return None
+            state=self._excursion_state_for_row(db,row)
+            existing=[item for item in (state.get("gap_details") or [])
+                      if item.get("missing_from")==start.isoformat() and item.get("missing_to")==end.isoformat()]
+            if not existing:
+                state=excursion_module.record_gap(state,missing_from=start,missing_to=end,reason=reason)
+                self._upsert_excursion(db,signal_id,state,current)
+            db.execute("COMMIT")
+        return state
+
+    def excursion(self,signal_id):
+        with self._db() as db:
+            row=db.execute("SELECT state FROM signal_excursions WHERE signal_id=?",(signal_id,)).fetchone()
+        return _dict(row["state"]) if row else None
+
+    def excursion_bars(self,signal_id,*,limit=1000):
+        with self._db() as db:
+            rows=db.execute("SELECT candle_key,symbol,market_type,timeframe,open_time,close_time,observed_at,open,high,low,close,source,is_partial,detected_at FROM signal_excursion_bars WHERE signal_id=? ORDER BY observed_at LIMIT ?",(signal_id,limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    def paper_observation(self,signal_id):
+        with self._db() as db:
+            row=db.execute("SELECT state FROM paper_observations WHERE signal_id=?",(signal_id,)).fetchone()
+        return _dict(row["state"]) if row else None
+
+    def paper_observations(self):
+        with self._db() as db:
+            rows=db.execute("SELECT state FROM paper_observations ORDER BY updated_at").fetchall()
+        return [_dict(row["state"]) for row in rows]
+
+    def signals_under_excursion_observation(self,*,now=None):
+        """Actionable signals still inside their observation window."""
+        current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self._db() as db:
+            rows=db.execute("SELECT s.* FROM signals s JOIN signal_lifecycle l USING(signal_id) WHERE s.direction IN ('LONG','SHORT') AND s.expires_at>? AND l.status IN ('active','stopped_out','target_reached') ORDER BY s.created_at",(_dt(current),)).fetchall()
+            return [self._record(db,row) for row in rows]
+
+    def analytics(self):
+        """Forward cohort aggregates, legacy cohort and historical baseline.
+
+        The primary forward cohort contains only signals with an exact strategy
+        version and commit. Legacy/unversioned signals are reported separately
+        and never enter the primary expectancy or sample-quality numbers.
+        """
+        with self._db() as db:
+            rows=db.execute("SELECT s.signal_id,s.strategy_name,s.strategy_version,s.strategy_commit,s.symbol,s.market_type,s.direction,s.generated_at,s.created_at,l.status as lifecycle_status,e.state as excursion_state,e.cohort as excursion_cohort,e.tracking_started_at,e.tracking_start_price,e.legacy_reason,p.state as paper_state,p.cohort as paper_cohort FROM signals s JOIN signal_lifecycle l USING(signal_id) LEFT JOIN signal_excursions e USING(signal_id) LEFT JOIN paper_observations p USING(signal_id) WHERE s.direction IN ('LONG','SHORT') ORDER BY s.created_at").fetchall()
+        records=[]
+        for row in rows:
+            legacy=not row["strategy_version"] or not row["strategy_commit"]
+            cohort=row["excursion_cohort"] or ("legacy_unversioned" if legacy else "forward")
+            records.append({
+                "signal_id":row["signal_id"],"strategy_name":row["strategy_name"],
+                "strategy_version":None if cohort!="forward" else row["strategy_version"],
+                "strategy_commit":None if cohort!="forward" else row["strategy_commit"],
+                "cohort":cohort,"legacy_reason":row["legacy_reason"],
+                "tracking_started_at":row["tracking_started_at"],
+                "tracking_start_price":row["tracking_start_price"],
+                "symbol":row["symbol"],"market_type":row["market_type"],
+                "direction":row["direction"],"generated_at":row["generated_at"],
+                "created_at":row["created_at"],"status":row["lifecycle_status"],
+                "excursion":_dict(row["excursion_state"]) if row["excursion_state"] else None,
+                "paper":_dict(row["paper_state"]) if row["paper_state"] else None,
+                "paper_cohort":row["paper_cohort"],
+            })
+        forward_records=[record for record in records if record["cohort"]=="forward"]
+        legacy_records=[record for record in records if record["cohort"]!="forward"]
+        forward=analytics_module.summarize_forward(forward_records)
+        forward["cohort"]="forward"
+        legacy=analytics_module.summarize_forward(legacy_records)
+        legacy.update({
+            "cohort":"legacy_unversioned",
+            "label":"Legacy / unversioned cohort",
+            "note":("These signals have no exact strategy version and commit. "
+                    "They are excluded from primary forward expectancy and sample quality. "
+                    "Original entry, lifecycle and excursion outcomes are preserved. "
+                    "Any tracking baseline shown here was recorded when legacy separation was added, "
+                    "not at the original entry."),
+            "signals":[{
+                "signal_id":record["signal_id"],"symbol":record["symbol"],
+                "direction":record["direction"],"status":record["status"],
+                "strategy_name":record["strategy_name"],
+                "mfe_r":(record["excursion"] or {}).get("mfe_r"),
+                "mae_r":(record["excursion"] or {}).get("mae_r"),
+                "close_reason":(record["excursion"] or {}).get("close_reason"),
+                "tracking_started_at":record["tracking_started_at"],
+                "tracking_start_price":record["tracking_start_price"],
+                "legacy_reason":record["legacy_reason"] or "unversioned legacy signal",
+            } for record in legacy_records],
+        })
+        return {"forward":forward,"legacy_unversioned":legacy,
+                "historical_backtest":analytics_module.historical_backtest_summary()}
 
     def _apply_outcome(self,db,signal_id,row,*,low,high,close,when,candle_key,detected_at,extra=None):
         """Shared stop/target decision so both bar and partial-window paths agree."""

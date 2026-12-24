@@ -8,6 +8,7 @@ export const navigation = [
   { to: '/whales', label: 'Whales', shortLabel: 'Whales', icon: 'whale' },
   { to: '/perpetuals', label: 'Perpetuals', shortLabel: 'Perps', icon: 'perps' },
   { to: '/analytics', label: 'Analytics', shortLabel: 'Analytics', icon: 'chart' },
+  { to: '/billing', label: 'Billing', shortLabel: 'Billing', icon: 'card' },
   { to: '/admin', label: 'Admin', shortLabel: 'Admin', icon: 'shield', adminOnly: true },
 ] as const;
 

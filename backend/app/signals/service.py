@@ -8,6 +8,7 @@ from app.data.twelvedata_runtime import MarketClosed, forex_runtime
 from app.models.market import MarketType, timeframe_delta
 from app.signals.models import SignalCreate, SignalStatus
 from app.signals.repository import SignalRepository
+from app.signals.strategy_identity import strategy_identity
 
 
 def _has_data_gap(candles, market_type: MarketType) -> bool:
@@ -24,7 +25,8 @@ def _has_data_gap(candles, market_type: MarketType) -> bool:
 def signal_create_from_analysis(result, *, instrument_id: str | None = None):
     """Convert the unchanged Stage 3 AnalysisResult into a durable signal input."""
     plan=result.plan
-    values={"instrument_id":instrument_id,"symbol":result.symbol,"market_type":result.market_type,"direction":result.direction,"strategy_name":result.strategy_name,"generated_at":result.generated_at,"data_sources":dict(result.data_sources),"data_as_of":dict(result.data_as_of),"data_age_seconds":dict(result.data_age_seconds),"indicators":{key:asdict(snapshot) for key,snapshot in result.indicators.items()},"reasons":result.reasons,"invalidation_conditions":result.invalidation_conditions,"timeframe":",".join(result.data_as_of) or "1h,15m"}
+    identity=strategy_identity(result.strategy_name)
+    values={"instrument_id":instrument_id,"symbol":result.symbol,"market_type":result.market_type,"direction":result.direction,"strategy_name":result.strategy_name,"strategy_version":identity["strategy_version"],"strategy_commit":identity["strategy_commit"],"generated_at":result.generated_at,"data_sources":dict(result.data_sources),"data_as_of":dict(result.data_as_of),"data_age_seconds":dict(result.data_age_seconds),"indicators":{key:asdict(snapshot) for key,snapshot in result.indicators.items()},"reasons":result.reasons,"invalidation_conditions":result.invalidation_conditions,"timeframe":",".join(result.data_as_of) or "1h,15m"}
     if plan is not None:
         risk_profile = getattr(plan, "risk_profile", None)
         market_regime = None
@@ -182,12 +184,16 @@ async def evaluate_latest_market_data(signal_id: str, repository: SignalReposito
         replay_candles=[candle for candle in batch.candles if candle.open_time>=signal.created_at]
         has_provider_gap=any(gap>=signal.created_at for gap in batch.missing_intervals) or _has_data_gap(replay_candles,signal.market_type)
         if has_provider_gap:
+            missing=[gap for gap in batch.missing_intervals if gap>=signal.created_at]
+            gap_start=min(missing) if missing else (replay_candles[0].open_time if replay_candles else signal.created_at)
+            repository.record_excursion_gap(signal_id,missing_from=gap_start,missing_to=latest.close_time,reason="provider candle history has gaps; no price interpolated",now=current)
             repository.record_market_status(source=source,symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",as_of=latest.close_time,received_at=latest.received_at,reason="candle history has gaps; lifecycle outcome is ambiguous",now=current)
             return repository.get_signal(signal_id)
         if any(not candle.is_closed or candle.source!=source or candle.symbol!=signal.symbol or candle.market_type!=signal.market_type or candle.timeframe!="15m" or int(candle.open_time.timestamp())%900 for candle in batch.candles):
             repository.record_market_status(source=source,symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",as_of=latest.close_time,received_at=latest.received_at,reason="provider returned an invalid or inconsistent completed candle",now=current)
             return repository.get_signal(signal_id)
         if batch.candles[0].open_time>signal.created_at:
+            repository.record_excursion_gap(signal_id,missing_from=signal.created_at,missing_to=batch.candles[0].open_time,reason="provider history does not cover the signal lifetime; no price interpolated",now=current)
             repository.record_market_status(source=source,symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",as_of=latest.close_time,received_at=latest.received_at,reason="provider history does not cover the signal lifetime",now=current)
             return repository.get_signal(signal_id)
         # The bar that was forming at publication is outside the completed 15m
@@ -214,7 +220,18 @@ async def evaluate_active_market_data(repository: SignalRepository, *, now: date
     """Fetch one 15m batch per active provider/symbol group and replay it safely."""
     current=now or datetime.now(timezone.utc)
     groups={}
-    for signal in repository.active_signals():
+    # Include recently closed signals inside their observation window so
+    # post-stop target touches and TP2/TP3 excursions can still be recorded.
+    # Their lifecycle status is never changed.
+    observed=list(repository.active_signals())
+    seen={signal.signal_id for signal in observed}
+    try:
+        for signal in repository.signals_under_excursion_observation(now=current):
+            if signal.signal_id not in seen:
+                observed.append(signal); seen.add(signal.signal_id)
+    except Exception:
+        pass
+    for signal in observed:
         if signal.direction.value == "WAIT":
             continue
         key=(signal.data_sources.get("15m"),signal.market_type,signal.symbol)

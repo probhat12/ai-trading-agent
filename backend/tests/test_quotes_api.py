@@ -33,11 +33,12 @@ class FakeQuoteService:
         pass
 
 
-def test_quote_route_requires_authentication(monkeypatch, tmp_path):
+def test_quote_route_is_public_market_data(monkeypatch, tmp_path):
     monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "api.sqlite"))
     monkeypatch.setenv("APP_ENV", "production")
     with TestClient(app, base_url="https://testserver") as client:
-        assert client.get("/market/quotes?symbols=BTC/USDT").status_code == 401
+        # The route is reachable anonymously; validation stays active.
+        assert client.get("/market/quotes?symbols=").status_code == 422
 
 
 def test_quote_route_forwards_symbols_and_market(monkeypatch, tmp_path):

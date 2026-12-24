@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.auth import AuthenticationRepository
 from app.auth_api import (AuthenticationMiddleware, auth_database_path, router as auth_router,
                           validate_origin_configuration)
+from app.billing import BillingRepository, BillingService
+from app.billing.api import router as billing_router
 from app.data.instrument_registry import InstrumentRegistry
 from app.data.binance_snapshots import BinanceSpotSnapshots
 from app.data.candles import CandleService, DEFAULT_LIMIT, DEFAULT_TIMEFRAME, MAX_LIMIT
@@ -99,6 +101,18 @@ async def lifespan(app: FastAPI):
     app.state.auth = AuthenticationRepository(auth_path)
     app.state.auth.ensure_bootstrap_admin(os.getenv("AUTH_BOOTSTRAP_USERNAME"),
                                          os.getenv("AUTH_BOOTSTRAP_PASSWORD"))
+    billing_path = os.getenv("BILLING_DB_PATH", f"{signal_path}.billing.sqlite3")
+    if os.path.realpath(billing_path) in {os.path.realpath(auth_path),
+                                          os.path.realpath(signal_path)}:
+        raise RuntimeError("BILLING_DB_PATH must be separate from AUTH_DB_PATH and SIGNAL_DB_PATH.")
+    app.state.billing_repository = BillingRepository(billing_path)
+    app.state.billing = BillingService(
+        app.state.billing_repository,
+        webhook_secret=os.getenv("BILLING_WEBHOOK_SECRET", ""),
+        provider_mode=os.getenv("BILLING_PROVIDER_MODE", "sandbox"))
+    # Existing workspace accounts predate billing; keep their access as staff.
+    app.state.billing.backfill_provisioned(
+        [user.user_id for user in app.state.auth.list_users() if user.role != "admin"])
     app.state.registry = InstrumentRegistry()
     app.state.crypto_universe = CryptoUniverse(app.state.registry)
     app.state.signals = SignalRepository()
@@ -267,6 +281,7 @@ if CORS_ORIGINS:
 # Added last so it is the outermost guard and sees unauthenticated traffic too.
 app.add_middleware(RateLimitMiddleware)
 app.include_router(auth_router)
+app.include_router(billing_router)
 app.include_router(news_router)
 app.include_router(perpetuals_router)
 app.include_router(whales_router)
@@ -299,6 +314,7 @@ def operational_health():
 
     databases = {
         "authentication": database_status(getattr(app.state, "auth", None)),
+        "billing": database_status(getattr(app.state, "billing_repository", None)),
         "signals": database_status(getattr(app.state, "signals", None)),
         "market_snapshots": database_status(getattr(app.state, "market_snapshot_repository", None)),
         "news": database_status(getattr(app.state, "news_repository", None)),
@@ -624,6 +640,11 @@ async def historical_signals(
     items,total=app.state.signals.list_signals(limit=limit,offset=offset,direction=direction,status=status,symbol=symbol,market_type=market_type,since=from_date,until=until,actionable_only=not include_wait,live_only=view=="live",historical_only=view=="history")
     return {"items":[x.model_dump(mode="json") for x in items],"limit":limit,"offset":offset,"total":total}
 
+@app.get("/signals/analytics")
+async def signal_analytics():
+    """Forward measurement and separately labelled historical baseline."""
+    return app.state.signals.analytics()
+
 @app.get("/signals/{signal_id}")
 async def signal_detail(signal_id: str):
     record=app.state.signals.get_signal(signal_id)
@@ -631,7 +652,11 @@ async def signal_detail(signal_id: str):
     return {"signal":record.model_dump(mode="json"),
             "events":[e.model_dump(mode="json") for e in app.state.signals.events(signal_id)],
             # Present for signals published after live-quote validation existed.
-            "publication":app.state.signals.publication(signal_id)}
+            "publication":app.state.signals.publication(signal_id),
+            # Forward measurement records (MFE/MAE and simulated paper state).
+            "excursion":app.state.signals.excursion(signal_id),
+            "excursion_bars":app.state.signals.excursion_bars(signal_id),
+            "paper_observation":app.state.signals.paper_observation(signal_id)}
 
 @app.post("/signals/{signal_id}/evaluate")
 async def evaluate_signal(signal_id: str):

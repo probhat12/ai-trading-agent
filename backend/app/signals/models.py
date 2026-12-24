@@ -26,6 +26,8 @@ class SignalCreate(BaseModel):
     market_type: MarketType
     direction: Decision
     strategy_name: str = Field(min_length=1, max_length=100)
+    strategy_version: str | None = Field(default=None, max_length=200)
+    strategy_commit: str | None = Field(default=None, max_length=200)
     generated_at: datetime
     expires_at: datetime | None = None
     data_sources: dict[str, str] = Field(default_factory=dict)
@@ -129,6 +131,8 @@ class SignalRecord(BaseModel):
     market_type: MarketType
     direction: Decision
     strategy_name: str
+    strategy_version: str | None = None
+    strategy_commit: str | None = None
     generated_at: datetime
     created_at: datetime
     expires_at: datetime

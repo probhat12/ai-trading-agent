@@ -9,7 +9,7 @@ vi.mock('../api/client', () => ({
   api: {
     authSession: vi.fn(), authLogin: vi.fn(), authLogout: vi.fn(),
     instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
-    latestSignals: vi.fn(), signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), marketMovers: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(), marketQuotes: vi.fn(),
+    latestSignals: vi.fn(), signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), marketMovers: vi.fn(), marketCollection: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(), marketQuotes: vi.fn(),
     predictions: vi.fn(), horizonPredictions: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
@@ -64,6 +64,11 @@ beforeEach(() => {
     { symbol: 'BTC/USDT', market: 'crypto', price: 65000, bid: 64999.5, ask: 65000.5, change_pct: 1.2, source: 'binance_spot', timestamp: '2026-01-01T00:00:00Z', received_at: '2026-01-01T00:00:02Z', is_stale: false, status: 'live', reason: null },
     { symbol: 'EUR/USD', market: 'forex', price: 1.0842, bid: null, ask: null, change_pct: null, source: 'twelvedata_fx', timestamp: null, received_at: null, is_stale: true, status: 'unavailable', reason: 'The forex market is closed; no provider request was made.' },
   ] });
+  mocks.marketCollection.mockResolvedValue({ checked_at: '2026-01-01T00:00:00Z', status: 'available', is_stale: false, data_age_seconds: 30, last_error_type: null,
+    coverage: { instruments: 1, as_of: '2026-01-01T00:00:00Z', classes: { crypto: { instruments: 1, collected: 1, partial: 0, unavailable: 0, stale: 0, failed: 0 } } },
+    latest_cycle: null, note: 'Collected from scheduler candles.',
+    items: [{ market_type: 'crypto', symbol: 'BTC/USDT', asset_class: 'crypto', instrument_id: 'binance:BTC-USDT', provider: 'binance_spot', price: 65000, change_24h_percent: 1.2, volume_24h: 1000000, volatility_percent: 2.5, liquidity_usd: 5000000, candles_as_of: '2026-01-01T00:00:00Z', data_age_seconds: 30, status: 'collected', reason: null, updated_at: '2026-01-01T00:00:00Z', freshness_seconds: 30 }] });
+  mocks.cryptoTop.mockResolvedValue([]);
   mocks.predictions.mockResolvedValue({ items: [], count: 0, benchmarks: ['BTC/USDT', 'ETH/USDT'], last_updated: null, calibration: { generated_at: null, symbols: [], available: false }, note: 'Not trading signals.' });
   mocks.horizonPredictions.mockResolvedValue({ items: [], count: 0, symbols: [], benchmarks: ['BTC/USDT', 'ETH/USDT'], horizons: ['1h', '4h', '24h'], model_version: 'v1', strategy_version: 'frozen', probability: { available: false, note: 'Not calibrated.' }, note: 'Not trading signals.' });
 });
@@ -297,11 +302,22 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByText('ABC/USDT')).toBeInTheDocument();
   });
 
+  it('shows public market overview without a session and keeps protected paths behind sign-in', async () => {
+    setDashboardDefaults();
+    mocks.authSession.mockResolvedValue({ user: null, csrf_token: null, expires_at: null });
+    const { unmount } = renderAt('/');
+    expect(await screen.findByRole('heading', { name: 'Market overview' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Sign in to/ })).not.toBeInTheDocument();
+    unmount();
+    renderAt('/signals');
+    expect(await screen.findByRole('heading', { name: /Sign in to/ }, { timeout: 5000 })).toBeInTheDocument();
+  });
+
   it('shows the sign-in form when no session exists and opens the workspace after login', async () => {
     setDashboardDefaults();
     mocks.authSession.mockResolvedValue({ user: null, csrf_token: null, expires_at: null });
     mocks.authLogin.mockResolvedValue({ user: { user_id: 'admin-1', username: 'test-admin', role: 'admin', active: true, created_at: '2026-01-01T00:00:00Z' }, csrf_token: 'csrf-after-login' });
-    renderAt();
+    renderAt('/login');
     expect(await screen.findByRole('heading', { name: /Sign in to/ }, { timeout: 5000 })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'test-admin' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });

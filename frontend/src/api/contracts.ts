@@ -101,6 +101,8 @@ export interface SignalRecord {
   market_type: 'crypto' | 'forex';
   direction: Decision;
   strategy_name: string;
+  strategy_version?: string | null;
+  strategy_commit?: string | null;
   generated_at: string;
   created_at: string;
   expires_at: string;
@@ -158,6 +160,134 @@ export interface SignalDetail {
   signal: SignalRecord;
   events: LifecycleEvent[];
   publication: SignalPublication | null;
+  excursion?: Record<string, unknown> | null;
+  excursion_bars?: Array<Record<string, unknown>>;
+  paper_observation?: Record<string, unknown> | null;
+}
+
+export interface ForwardExcursionAnalytics {
+  signals_with_observations: number;
+  signals_with_any_state: number;
+  closed_with_excursion_outcome: number;
+  average_mfe_r: number | null;
+  average_mae_r: number | null;
+  average_time_to_mfe_hours: number | null;
+  average_time_to_mae_hours: number | null;
+  stopped_with_excursion: number;
+  stopped_meaningful_favorable_count: number;
+  stopped_meaningful_favorable_pct: number | null;
+  stopped_approached_tp1_count: number;
+  stopped_approached_tp1_pct: number | null;
+  meaningful_favorable_threshold_r: number;
+  approach_fraction: number;
+  target1_touched: number;
+  target2_touched: number;
+  target3_touched: number;
+  target1_approached: number;
+  target2_approached: number;
+  target3_approached: number;
+  post_stop_target_touched: number;
+  ambiguous_signals: number;
+  signals_with_gaps: number;
+  gap_count: number;
+  gross_expectancy_r: number | null;
+  net_expectancy_r: number | null;
+  expectancy_sample_size: number;
+  cost_model_note: string;
+}
+
+export interface ForwardPaperAnalytics {
+  execution_mode: 'paper_simulated';
+  execution_source: string;
+  exchange_execution: false;
+  entry_fill_model: string;
+  total_observations: number;
+  observing_unfilled: number;
+  open: number;
+  unresolved: number;
+  closed_target: number;
+  closed_stop: number;
+  expired_unfilled: number;
+  closed_unfilled: number;
+  status_counts: Record<string, number>;
+  closed_observations: number;
+  gross_expectancy_r: number | null;
+  net_expectancy_r: number | null;
+  expectancy_sample_size: number;
+  average_cost_r: number | null;
+  average_fees_r: number | null;
+  average_slippage_r: number | null;
+  average_spread_r: number | null;
+  funding_r: null;
+  funding_note: string;
+  cost_source: string;
+  ambiguous_observations: number;
+}
+
+export interface ForwardAnalytics {
+  source: string;
+  total_observed_signals: number;
+  active_unresolved: number;
+  target_reached: number;
+  stopped_out: number;
+  expired: number;
+  invalidated: number;
+  expired_or_invalidated: number;
+  lifecycle_status_counts: Record<string, number>;
+  observation_period: { first_signal_at: string | null; last_observation_at: string | null };
+  strategy_versions: Record<string, number>;
+  strategy_commits: Record<string, number>;
+  excursion: ForwardExcursionAnalytics;
+  paper: ForwardPaperAnalytics;
+  sample_quality: { minimum_reliable_sample: number; sample_size: number; reliable: boolean; note: string };
+}
+
+export interface LegacySignalAnalytics {
+  signal_id: string;
+  symbol: string;
+  direction: Decision;
+  status: SignalStatus;
+  strategy_name: string;
+  mfe_r: number | null;
+  mae_r: number | null;
+  close_reason: string | null;
+  tracking_started_at: string | null;
+  tracking_start_price: number | null;
+  legacy_reason: string;
+}
+
+export interface LegacyAnalytics extends ForwardAnalytics {
+  cohort: 'legacy_unversioned';
+  label: string;
+  note: string;
+  signals: LegacySignalAnalytics[];
+}
+
+export interface HistoricalBacktestBaseline {
+  source: string;
+  label: string;
+  note: string;
+  period: { first_signal: string; last_signal: string };
+  symbols: number;
+  signals: number;
+  closed_trades: number;
+  target_reached: number;
+  stopped_out: number;
+  stop_out_rate: number;
+  win_rate: number;
+  gross_expectancy_r: number;
+  net_expectancy_r: number;
+  cost_r: number;
+  mfe_mean_r: number;
+  mae_mean_r: number;
+  cost_model: string;
+  execution_model: string;
+}
+
+export interface SignalAnalyticsResponse {
+  forward: ForwardAnalytics;
+  legacy_unversioned: LegacyAnalytics;
+  historical_backtest: HistoricalBacktestBaseline;
 }
 
 export interface Page<T> {
@@ -1093,4 +1223,141 @@ export interface PerpCandidateAssessment {
   confidence: string;
   missing_data_warnings: string[];
   generated_at: string;
+}
+
+// ---------------------------------------------------------------- billing
+export type BillingReason = 'admin' | 'staff_account' | 'subscription' | 'trial' | 'free';
+
+export interface BillingEntitlement {
+  premium: boolean;
+  reason: BillingReason;
+  account_kind: 'self' | 'provisioned' | null;
+  trial_ends_at: string | null;
+  subscription_status: string | null;
+  subscription_ends_at: string | null;
+  referral_code: string | null;
+  referred_by_user_id: string | null;
+}
+
+export interface BillingPlan {
+  name: string;
+  price_usd_cents: number;
+  currency: string;
+  trial_days: number;
+  subscription_days: number;
+  commission_rate_bps: number;
+}
+
+export interface BillingSubscription {
+  user_id: string;
+  plan: string;
+  status: string;
+  price_usd_cents: number;
+  current_period_start: string;
+  current_period_end: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommissionBalance {
+  earned_usd_cents: number;
+  paid_usd_cents: number;
+  reserved_usd_cents: number;
+  available_usd_cents: number;
+}
+
+export interface BillingPayment {
+  payment_id: string;
+  user_id: string;
+  provider: string;
+  provider_payment_id: string;
+  amount_usd_cents: number;
+  currency: string;
+  status: 'pending' | 'verified' | 'failed';
+  created_at: string;
+  verified_at: string | null;
+}
+
+export interface BillingStatus {
+  entitlement: BillingEntitlement;
+  plan: BillingPlan;
+  subscription: BillingSubscription | null;
+  commission_balance: CommissionBalance;
+  provider: { name: string; mode: string; sandbox: boolean; configured: boolean };
+}
+
+export interface BillingPlans {
+  plan: BillingPlan;
+  provider: { name: string; mode: string; sandbox: boolean };
+  note: string;
+}
+
+export interface BillingCheckout {
+  payment: BillingPayment;
+  invoice_id: string;
+  provider: string;
+  sandbox: boolean;
+  amount_usd_cents: number;
+  currency: string;
+  note: string;
+}
+
+export interface ReferralRecord {
+  referral_id: string;
+  referrer_user_id: string;
+  referred_user_id: string;
+  referral_code: string;
+  created_at: string;
+  earned_usd_cents: number;
+  referred_username?: string | null;
+}
+
+export interface BillingCommission {
+  commission_id: string;
+  payment_id: string;
+  referral_id: string;
+  referrer_user_id: string;
+  referred_user_id: string;
+  amount_usd_cents: number;
+  rate_bps: number;
+  status: 'earned' | 'paid';
+  earned_at: string;
+  paid_at: string | null;
+  withdrawal_id: string | null;
+}
+
+export interface ReferralSummary {
+  referral_code: string | null;
+  referrals: ReferralRecord[];
+  commissions: BillingCommission[];
+  commission_balance: CommissionBalance;
+}
+
+export interface Withdrawal {
+  withdrawal_id: string;
+  user_id: string;
+  amount_usd_cents: number;
+  currency: string;
+  address: string;
+  status: 'requested' | 'approved' | 'paid' | 'rejected';
+  requested_at: string;
+  decided_at: string | null;
+  decided_by: string | null;
+  payout_reference: string | null;
+  note: string | null;
+}
+
+export interface WithdrawalList {
+  items: Withdrawal[];
+  commission_balance: CommissionBalance;
+}
+
+export interface BillingWebhookResult {
+  ok: boolean;
+  outcome: string;
+}
+
+export interface RegistrationSession extends AuthSession {
+  trial_ends_at: string | null;
+  referral_code: string;
 }
