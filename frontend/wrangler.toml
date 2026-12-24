@@ -15,6 +15,6 @@ compatibility_date = "2026-12-01"
 # run deployment/staging/pin-tunnel-host.sh to validate and pin the backend
 # value, set the same value in the Pages project variable, and restart the
 # staging unit. Never a trycloudflare wildcard, and never plain HTTP.
-BACKEND_ORIGIN = "https://replace-with-generated-tunnel-host.trycloudflare.com"
+BACKEND_ORIGIN = "https://assumed-organisation-revolution-dod.trycloudflare.com"
 
 # The Pages Function in functions/api/[[path]].ts needs no KV, D1 or R2.
