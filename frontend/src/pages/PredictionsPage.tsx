@@ -332,7 +332,7 @@ export function PredictionsPage() {
         <p className="page-note">{horizon === '15m' ? 'Short-term direction from completed 15m candles.' : `Directional view over the next ${horizon} with structural context.`} Protected prediction values appear after sign in.</p>
       </section>)}
     </div>
-    <GuestLock title="Sign up / Log in to unlock market predictions."
+    <GuestLock title="Sign in or create an account to unlock market predictions."
       detail="Directional predictions, confidence, expected ranges, horizon history and performance analytics are available to signed-in members with an active trial or subscription. Public market overview and charts stay open." />
   </section>;
 

@@ -55,6 +55,7 @@ research-artifacts/
 
 # Local UI screenshots (never committed)
 screenshots/
+.qa-temp/
 
 # Local Cloudflare Wrangler cache (never committed)
 .wrangler/

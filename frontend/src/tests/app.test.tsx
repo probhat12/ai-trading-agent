@@ -310,10 +310,10 @@ describe('dashboard foundation routes and states', () => {
     mocks.authSession.mockResolvedValue({ user: null, csrf_token: null, expires_at: null });
     const { unmount } = renderAt('/');
     expect(await screen.findByRole('heading', { name: 'Dashboard' }, { timeout: 5000 })).toBeInTheDocument();
-    expect(await screen.findByRole('heading', { name: 'Sign up / Log in to access live signals.' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Sign in or create an account to access live signals.' })).toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: 'Primary navigation' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Sign in' })).toBeInTheDocument();
-    expect(screen.getAllByRole('link', { name: 'Sign up' }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('link', { name: 'Sign in' }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('link', { name: 'Create account' }).length).toBeGreaterThan(0);
     expect(mocks.latestSignals).not.toHaveBeenCalled();
     expect(mocks.signals).not.toHaveBeenCalled();
     expect(mocks.signalDiagnostics).not.toHaveBeenCalled();
@@ -323,11 +323,11 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByRole('heading', { name: 'Market overview' }, { timeout: 5000 })).toBeInTheDocument();
     unmount();
     renderAt('/signals');
-    expect(await screen.findByRole('heading', { name: 'Sign up / Log in to access live signals.' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Sign in or create an account to access live signals.' }, { timeout: 5000 })).toBeInTheDocument();
     expect(mocks.signals).not.toHaveBeenCalled();
     unmount();
     renderAt('/predictions');
-    expect(await screen.findByRole('heading', { name: 'Sign up / Log in to unlock market predictions.' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Sign in or create an account to unlock market predictions.' }, { timeout: 5000 })).toBeInTheDocument();
     expect(mocks.predictions).not.toHaveBeenCalled();
   });
 
@@ -336,10 +336,10 @@ describe('dashboard foundation routes and states', () => {
     renderAt('/');
     expect(await screen.findByRole('heading', { name: 'Dashboard' }, { timeout: 5000 })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
-    expect(await screen.findByRole('link', { name: 'Sign in' }, { timeout: 5000 })).toBeInTheDocument();
+    expect((await screen.findAllByRole('link', { name: 'Sign in' }, { timeout: 5000 })).length).toBeGreaterThan(0);
     expect(screen.getByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: 'Primary navigation' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Sign up / Log in to access live signals.' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Sign in or create an account to access live signals.' })).toBeInTheDocument();
   });
 
   it('shows the sign-in form when no session exists and opens the workspace after login', async () => {

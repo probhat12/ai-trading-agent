@@ -78,10 +78,10 @@ describe('admin workspace', () => {
 
   it('shows a login and signup gate to guests without calling the admin APIs', async () => {
     authState.role = 'guest';
-    render(<MemoryRouter><AdminPage /></MemoryRouter>);
-    expect(await screen.findByText('Sign up / Log in for administrator access.')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Sign up' })).toHaveAttribute('href', '/register');
-    expect(screen.getByRole('link', { name: 'Log in' })).toHaveAttribute('href', '/login');
+    render(<MemoryRouter initialEntries={['/admin']}><AdminPage /></MemoryRouter>);
+    expect(await screen.findByText('Sign in or create an account for administrator access.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Create account' })).toHaveAttribute('href', '/register?next=%2Fadmin');
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login?next=%2Fadmin');
     expect(apiMock.authUsers).not.toHaveBeenCalled();
     expect(apiMock.authAudit).not.toHaveBeenCalled();
   });

@@ -664,7 +664,9 @@ h1, h2, p { margin-top: 0; }
   .analysis-badge { display: none; }
 }
 @media (max-width: 379px) {
-  .local-badge { display: none; }
+  /* The account row has its own line now, so the profile badge fits and stays
+     visible next to Sign out. */
+  .local-badge { max-width: 46vw; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* Market predictions. Analysis-only cards; nothing here implies an order. */
@@ -979,8 +981,21 @@ input, select, textarea { max-width: 100%; }
   .page-content { padding-right: 48px; padding-left: 48px; }
   .topbar { padding-right: 48px; padding-left: 48px; }
 }
+/* Keep the stacked quote layout in narrow desktop panels and let the
+   accounts table fit its panel at desktop widths. */
+@media (min-width: 560px) {
+  .discovery-panel .instrument-row { grid-template-columns: 29px minmax(0, 1fr); }
+  .discovery-panel .instrument-data-stacked { grid-column: 2 / -1; }
+}
+@media (min-width: 1200px) {
+  .table-scroll .admin-table { min-width: 0; }
+}
+/* One stable phone header: brand and theme on the first row, account actions
+   on the second. Guest and signed-in views therefore never change the number
+   of rows, so the topbar height stays the same after sign-in or sign-out. */
 @media (max-width: 559px) {
-  .topbar { padding: 9px 12px; gap: 8px; }
+  .topbar { padding: 9px 12px; gap: 8px; row-gap: 6px; }
+  .topbar-right { flex: 1 0 100%; justify-content: flex-start; }
   .topbar .theme-option { min-width: 32px; min-height: 32px; padding: 0 5px; }
   .topbar-auth-link { min-height: 34px; padding: 0 9px; font-size: 9px; }
   .mobile-brand strong { font-size: 13px; }

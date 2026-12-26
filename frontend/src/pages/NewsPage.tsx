@@ -38,7 +38,7 @@ export function NewsPage() {
 
   if (guest) return <section className="page-content news-page">
     <div className="page-heading"><div><span className="eyebrow">FREE PUBLIC SOURCE · GDELT <span className="eyebrow-line" /></span><h1>News intelligence</h1><p>Source-linked headlines and conservative title-based risk labels. No sentiment score is computed.</p></div></div>
-    <GuestLock title="Sign up / Log in to read news intelligence."
+    <GuestLock title="Sign in or create an account to read news intelligence."
       detail="Collected headlines, source links, asset matches and risk labels are available to signed-in members with an active trial or subscription. Public market data and charts remain open." />
     <div className="guest-preview-grid">
       <section className="panel guest-preview-card"><span className="eyebrow">GDELT DOC 2.0</span><h2>Source-linked headlines</h2><p>Original publisher links and timestamp provenance are preserved for every headline.</p><span className="tag tone-warn">MEMBERS</span></section>

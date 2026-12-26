@@ -134,7 +134,7 @@ export function BillingPage() {
       <section className="panel"><div className="panel-header"><h2>Account billing tools</h2><span className="tag tone-warn">SIGN IN REQUIRED</span></div>
         <p className="page-note">Sign in to see your plan state, referral code, commission balance and withdrawal history.</p></section>
     </div>}
-    <GuestLock title="Sign up / Log in to manage your billing."
+    <GuestLock title="Sign in or create an account to manage your billing."
       detail="Trial state, subscription status, email verification, referral commissions and withdrawal options are available to signed-in accounts. Plans and public market data stay open." />
   </section>;
 

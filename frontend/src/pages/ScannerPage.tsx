@@ -229,7 +229,7 @@ export function ScannerPage() {
       ? <div className="panel"><LoadingState label="Loading market collection" /></div>
       : collectionError ? <div className="panel"><ErrorState title="Market collection unavailable" detail={collectionError} /></div>
         : collection ? <CollectionCard data={collection} /> : null}
-    <GuestLock title="Sign up / Log in to unlock scanner results."
+    <GuestLock title="Sign in or create an account to unlock scanner results."
       detail="Scanner coverage, per-instrument results, failed entry conditions and scan diagnostics are available to signed-in members with an active trial or subscription. Public market collection stays visible above." />
   </section>;
 

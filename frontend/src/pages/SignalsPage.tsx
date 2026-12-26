@@ -145,7 +145,7 @@ export function SignalsPage() {
     <div className="page-heading"><div><span className="eyebrow">SIGNAL WORKSPACE <span className="eyebrow-line" /></span><h1>Latest signals</h1>
       <p>Qualified BUY and SELL setups with a complete entry, stop-loss, take-profit and risk/reward plan. WAIT evaluations stay in diagnostics.</p></div>
       <div className="heading-actions"><Link className="button" to="/register">Start free trial</Link></div></div>
-    <GuestLock title="Sign up / Log in to access live signals."
+    <GuestLock title="Sign in or create an account to access live signals."
       detail="Live signals, historical setups, stops, targets and scan diagnostics are available to signed-in members with an active trial or subscription. Public charts and market data stay open." />
     <div className="guest-preview-grid">
       <section className="panel guest-preview-card"><span className="eyebrow">LIVE SIGNALS</span><h2>Actionable setups</h2><p>Current qualified setups with entry zones, stop-loss, targets and reward-to-risk context.</p><span className="tag tone-warn">MEMBERS</span></section>

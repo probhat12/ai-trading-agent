@@ -193,7 +193,7 @@ export function AnalyticsPage() {
         <strong className="metric-value">—</strong><div className="metric-detail">Members only</div>
       </article>)}
     </div>
-    <GuestLock title="Sign up / Log in to unlock advanced analytics."
+    <GuestLock title="Sign in or create an account to unlock advanced analytics."
       detail="Signal analytics, forward measurement outcomes, paper observations and historical baselines are available to signed-in members with an active trial or subscription." />
     <div className="guest-preview-grid">
       <section className="panel guest-preview-card"><span className="eyebrow">FORWARD MEASUREMENT</span><h2>Outcome tracking</h2><p>MFE and MAE excursions, target touches and stop outcomes recorded after publication.</p><span className="tag tone-warn">MEMBERS</span></section>

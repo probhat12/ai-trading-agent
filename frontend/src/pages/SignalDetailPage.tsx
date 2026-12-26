@@ -123,7 +123,7 @@ export function SignalDetailPage() {
   const notFound = error instanceof ApiError && error.kind === 'http' && error.status === 404;
   if (guest) return <section className="page-content">
     <div className="page-heading"><div><span className="eyebrow">SIGNAL RECORD <span className="eyebrow-line" /></span><h1>Signal detail</h1><p>Read-only record and append-only lifecycle events.</p></div><Link className="button" to="/signals">← Signal history</Link></div>
-    <GuestLock title="Sign up / Log in to view signal details."
+    <GuestLock title="Sign in or create an account to view signal details."
       detail="Signal entries, stops, targets, lifecycle events and recorded indicators are available to signed-in members with an active trial or subscription." />
   </section>;
   return <section className="page-content">

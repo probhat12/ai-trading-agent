@@ -42,12 +42,26 @@ function Glyph({ name }: { name: string }) {
   return <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name] ?? paths.grid} /></svg>;
 }
 
-function visibleNavigation(role: string | undefined) {
-  return navigation.filter((item) => !('adminOnly' in item && item.adminOnly) || role === 'admin');
+/**
+ * One navigation list for every visitor. A guest sees the full product
+ * structure; each protected page shows its own sign-in preview. Signing in or
+ * out must never add or remove an item, so Admin is listed for everyone and
+ * guarded by the Admin page itself.
+ */
+function visibleNavigation() {
+  return navigation;
 }
 
-function SidebarNav({ role }: { role: string | undefined }) {
-  const items = visibleNavigation(role);
+/** Internal page to return to after sign-in. External URLs never pass. */
+function nextPath(search: string) {
+  const next = new URLSearchParams(search).get('next') ?? '';
+  if (!next.startsWith('/') || next.startsWith('//')) return '/';
+  if (next.startsWith('/login') || next.startsWith('/register')) return '/';
+  return next;
+}
+
+function SidebarNav() {
+  const items = visibleNavigation();
   return <nav className="sidebar-nav" aria-label="Primary navigation">
     {items.map((item) => <NavLink key={item.to} to={item.to} end={item.to === '/'} className={({ isActive }) => `nav-link${isActive ? ' is-active' : ''}`}>
       <Glyph name={item.icon} /><span>{item.label}</span>
@@ -57,9 +71,9 @@ function SidebarNav({ role }: { role: string | undefined }) {
 
 const MOBILE_PRIMARY = ['/', '/charts', '/signals', '/predictions'];
 
-function MobileNav({ role, onMore }: { role: string | undefined; onMore: () => void }) {
+function MobileNav({ onMore }: { onMore: () => void }) {
   const location = useLocation();
-  const items = visibleNavigation(role);
+  const items = visibleNavigation();
   const primary = MOBILE_PRIMARY.map((path) => items.find((item) => item.to === path)).filter((item): item is typeof items[number] => Boolean(item));
   const moreActive = !MOBILE_PRIMARY.includes(location.pathname);
   return <nav className="mobile-nav" aria-label="Primary navigation mobile">
@@ -75,8 +89,8 @@ function MobileNav({ role, onMore }: { role: string | undefined; onMore: () => v
   </nav>;
 }
 
-function MobileMoreMenu({ role, onClose }: { role: string | undefined; onClose: () => void }) {
-  const items = visibleNavigation(role);
+function MobileMoreMenu({ onClose }: { onClose: () => void }) {
+  const items = visibleNavigation();
   return <div className="mobile-more-backdrop" onClick={onClose}>
     <nav className="mobile-more-sheet" aria-label="All navigation" onClick={(event) => event.stopPropagation()}>
       <div className="mobile-more-head"><div><span className="eyebrow">EXPLORE BANKRUPT AI</span><strong>All sections</strong></div>
@@ -112,12 +126,12 @@ function AuthenticatedApp() {
   if (auth.unavailable) return <main className="auth-page"><section className="auth-card"><div className="auth-brand"><BrandLockup /></div><h1>Sign-in service unavailable</h1><p>{auth.unavailable}</p><button className="button button-primary" onClick={auth.refresh}>Retry</button></section></main>;
 
   const signedIn = Boolean(auth.user);
-  const role = auth.user?.role;
+  const returnTo = nextPath(location.search);
   return <div className={`app-frame${signedIn ? '' : ' is-guest'}`}>
     <aside className="sidebar">
       <a className="brand" href="/" aria-label={`${BRAND_NAME} home`}><BrandLockup /></a>
       <div className="workspace-label">WORKSPACE</div>
-      <SidebarNav role={role} />
+      <SidebarNav />
       <div className="sidebar-bottom">
         <div className="analysis-note"><span className="note-icon">◈</span><div><strong>Analysis only</strong><small>No trading or account access</small></div></div>
         <span className="sidebar-version">{BRAND_NAME} <span>·</span> 0.1</span>
@@ -135,12 +149,12 @@ function AuthenticatedApp() {
             <button className="button button-subtle auth-logout" onClick={() => { setLogoutError(null); void auth.logout().catch((error: unknown) => setLogoutError(error instanceof Error ? error.message : 'Sign-out failed.')); }}>Sign out</button>
           </> : <>
             <NavLink className="button button-subtle topbar-auth-link" to="/login">Sign in</NavLink>
-            <NavLink className="button button-primary topbar-auth-link" to="/register">Sign up</NavLink>
+            <NavLink className="button button-primary topbar-auth-link" to="/register">Create account</NavLink>
           </>}
         </div>
       </header>
-      <MobileNav role={role} onMore={() => setMoreOpen(true)} />
-      {moreOpen && <MobileMoreMenu role={role} onClose={() => setMoreOpen(false)} />}
+      <MobileNav onMore={() => setMoreOpen(true)} />
+      {moreOpen && <MobileMoreMenu onClose={() => setMoreOpen(false)} />}
       {logoutError && <p className="auth-inline-error" role="alert">{logoutError}</p>}
       <Suspense fallback={<p className="page-loading" role="status">Loading page…</p>}>
         <Routes>
@@ -160,8 +174,8 @@ function AuthenticatedApp() {
           <Route path="/whales" element={<WhalesPage />} />
           <Route path="/perpetuals" element={<PerpetualsPage />} />
           <Route path="/admin" element={<AdminPage />} />
-          <Route path="/login" element={signedIn ? <Navigate to="/" replace /> : <LoginPage />} />
-          <Route path="/register" element={signedIn ? <Navigate to="/" replace /> : <RegisterPage />} />
+          <Route path="/login" element={signedIn ? <Navigate to={returnTo} replace /> : <LoginPage />} />
+          <Route path="/register" element={signedIn ? <Navigate to={returnTo} replace /> : <RegisterPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Suspense>

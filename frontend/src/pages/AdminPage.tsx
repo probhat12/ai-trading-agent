@@ -70,7 +70,7 @@ export function AdminPage() {
 
   if (!auth.user) {
     return <section className="page-content"><div className="page-heading"><div><span className="eyebrow">Administration</span><h1>Administrator access required</h1></div></div>
-      <GuestLock title="Sign up / Log in for administrator access." detail="Only an active administrator can manage accounts and view the audit log." /></section>;
+      <GuestLock title="Sign in or create an account for administrator access." detail="Only an active administrator can manage accounts and view the audit log." /></section>;
   }
   if (auth.user.role !== 'admin') {
     return <section className="page-content"><div className="page-heading"><div><span className="eyebrow">Administration</span><h1>Administrator access required</h1></div></div>

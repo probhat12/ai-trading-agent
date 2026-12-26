@@ -256,7 +256,7 @@ export function PerpetualsPage() {
         <p>Dynamic opportunities across Binance, Bybit, OKX and Hyperliquid public perpetual markets. Research context only, not trade signals.</p></div>
     </div>
     <GuestMarketOverview />
-    <GuestLock title="Sign up / Log in to unlock perpetual analytics."
+    <GuestLock title="Sign in or create an account to unlock perpetual analytics."
       detail="Funding, open interest, liquidation metrics, exchange comparison, contract detail and candidate assessment are available to signed-in members with an active trial or subscription. Public market overview remains visible." />
   </section>;
 

@@ -71,7 +71,7 @@ export function WhalesPage() {
       <section className="panel guest-preview-card"><span className="eyebrow">LIGHTER</span><h2>Exchange-reported activity</h2><p>Read-only public market data with source, timing and quality labels.</p><span className="tag tone-warn">MEMBERS</span></section>
       <section className="panel guest-preview-card"><span className="eyebrow">TRACKED WALLETS</span><h2>Whale watchlists</h2><p>Monitor public wallets and keep a focused view of large-market activity.</p><span className="tag tone-warn">MEMBERS</span></section>
     </div>
-    <GuestLock title="Sign up / Log in to unlock whale intelligence."
+    <GuestLock title="Sign in or create an account to unlock whale intelligence."
       detail="Whale events, verified positions, tracked wallets and advanced analytics are available to signed-in members with an active trial or subscription. Some wallet management actions remain administrator-only." />
   </section>;
 
