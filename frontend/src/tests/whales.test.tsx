@@ -9,7 +9,7 @@ vi.mock('../api/client', () => ({ api: {
   whaleStorage: vi.fn(), whaleSummaries: vi.fn(),
   addWhaleWallet: vi.fn(), setWhaleWalletActive: vi.fn(),
 } }));
-vi.mock('../auth/AuthContext', () => ({ useAuth: () => ({ user: { role: 'admin' }, csrfToken: 'csrf-test' }) }));
+vi.mock('../auth/AuthContext', () => ({ useAuth: () => ({ user: { role: 'admin' }, csrfToken: 'csrf-test' }), useOptionalAuth: () => ({ user: { role: 'admin' }, csrfToken: 'csrf-test' }) }));
 const apiMock = vi.mocked(api);
 const health: WhaleHealth[] = [
   { exchange: 'hyperliquid', enabled: true, availability: 'available', last_attempt_at: null,

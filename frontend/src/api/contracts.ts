@@ -1226,7 +1226,8 @@ export interface PerpCandidateAssessment {
 }
 
 // ---------------------------------------------------------------- billing
-export type BillingReason = 'admin' | 'staff_account' | 'subscription' | 'trial' | 'free';
+export type BillingReason = 'admin' | 'staff_account' | 'subscription' | 'trial' |
+  'email_verification_required' | 'free';
 
 export interface BillingEntitlement {
   premium: boolean;
@@ -1237,6 +1238,22 @@ export interface BillingEntitlement {
   subscription_ends_at: string | null;
   referral_code: string | null;
   referred_by_user_id: string | null;
+  email?: string | null;
+  email_verified?: boolean;
+}
+
+export interface EmailVerificationStatus {
+  email: string | null;
+  verified: boolean;
+  verified_at: string | null;
+  pending_until: string | null;
+}
+
+export interface VerificationDelivery {
+  verified: boolean;
+  delivery: string;
+  email: string | null;
+  expires_at?: string | null;
 }
 
 export interface BillingPlan {
@@ -1261,6 +1278,7 @@ export interface BillingSubscription {
 
 export interface CommissionBalance {
   earned_usd_cents: number;
+  pending_usd_cents?: number;
   paid_usd_cents: number;
   reserved_usd_cents: number;
   available_usd_cents: number;
@@ -1276,6 +1294,8 @@ export interface BillingPayment {
   status: 'pending' | 'verified' | 'failed';
   created_at: string;
   verified_at: string | null;
+  refunded_at?: string | null;
+  refunded_usd_cents?: number;
 }
 
 export interface BillingStatus {
@@ -1284,6 +1304,7 @@ export interface BillingStatus {
   subscription: BillingSubscription | null;
   commission_balance: CommissionBalance;
   provider: { name: string; mode: string; sandbox: boolean; configured: boolean };
+  email?: EmailVerificationStatus | null;
 }
 
 export interface BillingPlans {
@@ -1302,6 +1323,9 @@ export interface BillingCheckout {
   note: string;
 }
 
+export type ReferralStatus = 'pending' | 'confirmed' | 'rejected';
+export type CommissionStatus = 'pending' | 'approved' | 'rejected' | 'paid' | 'reversed';
+
 export interface ReferralRecord {
   referral_id: string;
   referrer_user_id: string;
@@ -1310,6 +1334,24 @@ export interface ReferralRecord {
   created_at: string;
   earned_usd_cents: number;
   referred_username?: string | null;
+  status?: ReferralStatus;
+  risk_flags?: string;
+  reviewed_at?: string | null;
+  reviewed_by?: string | null;
+  note?: string | null;
+}
+
+export interface AdminReferral {
+  referral_id: string;
+  referrer_user_id: string;
+  referred_user_id: string;
+  referral_code: string;
+  created_at: string;
+  status: ReferralStatus;
+  risk_flags: string;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+  note: string | null;
 }
 
 export interface BillingCommission {
@@ -1320,9 +1362,13 @@ export interface BillingCommission {
   referred_user_id: string;
   amount_usd_cents: number;
   rate_bps: number;
-  status: 'earned' | 'paid';
+  status: CommissionStatus;
   earned_at: string;
+  approved_at?: string | null;
+  rejected_at?: string | null;
   paid_at: string | null;
+  reversed_at?: string | null;
+  reversal_reason?: string | null;
   withdrawal_id: string | null;
 }
 
@@ -1360,4 +1406,7 @@ export interface BillingWebhookResult {
 export interface RegistrationSession extends AuthSession {
   trial_ends_at: string | null;
   referral_code: string;
+  email?: string | null;
+  email_verified?: boolean;
+  email_verification?: VerificationDelivery | null;
 }

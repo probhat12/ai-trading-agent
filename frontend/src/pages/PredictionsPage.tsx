@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiError, api } from '../api/client';
 import type { HorizonDirection, HorizonHistory, HorizonKey, HorizonOverview, HorizonPrediction, MarketPrediction, PredictionDirection, PredictionOverview, PredictionPerformance } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
 type OverviewState =
@@ -204,6 +206,8 @@ function errorCopy(error: unknown): { title: string; detail: string } {
 }
 
 export function PredictionsPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [state, setState] = useState<OverviewState>({ status: 'loading' });
   const [horizonState, setHorizonState] = useState<HorizonState>({ status: 'loading' });
   const [performanceState, setPerformanceState] = useState<PerformanceState>({ status: 'loading' });
@@ -214,6 +218,7 @@ export function PredictionsPage() {
   const reload = useCallback(() => setReloadToken((value) => value + 1), []);
 
   useEffect(() => {
+    if (guest) return;
     const controller = new AbortController();
     setState({ status: 'loading' });
     void api.predictions({ signal: controller.signal })
@@ -248,7 +253,7 @@ export function PredictionsPage() {
         });
     }
     return () => controller.abort();
-  }, [reloadToken]);
+  }, [guest, reloadToken]);
 
   // Keep relative ages honest and refresh on the 15m candle cadence.
   useEffect(() => {
@@ -312,6 +317,24 @@ export function PredictionsPage() {
       label, metrics: performance.per_class[label],
     })).filter((row) => row.metrics);
   }, [performance]);
+
+  if (guest) return <section className="page-content predictions-page">
+    <div className="page-heading">
+      <div>
+        <span className="eyebrow">DIRECTIONAL ANALYSIS <span className="eyebrow-line" /></span>
+        <h1>Market predictions</h1>
+        <p>Multi-timeframe directional views computed from completed Binance Spot candles, cross-checked against CoinGecko. These are analysis, not trading signals — there is no entry, stop, or target.</p>
+      </div>
+    </div>
+    <div className="prediction-benchmarks">
+      {(['15m', '1h', '4h', '24h'] as const).map((horizon) => <section className="panel prediction-card guest-preview-card" key={horizon}>
+        <div className="prediction-card-head"><div><span className="eyebrow">HORIZON</span><h2>{horizon}</h2></div><span className="tag tone-warn">MEMBERS</span></div>
+        <p className="page-note">{horizon === '15m' ? 'Short-term direction from completed 15m candles.' : `Directional view over the next ${horizon} with structural context.`} Protected prediction values appear after sign in.</p>
+      </section>)}
+    </div>
+    <GuestLock title="Sign up / Log in to unlock market predictions."
+      detail="Directional predictions, confidence, expected ranges, horizon history and performance analytics are available to signed-in members with an active trial or subscription. Public market overview and charts stay open." />
+  </section>;
 
   return <section className="page-content predictions-page">
     <div className="page-heading">

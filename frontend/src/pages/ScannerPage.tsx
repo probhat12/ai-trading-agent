@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import type { MarketCollectionItem, MarketCollectionResponse, ScannerAssetClass, ScannerItem, ScannerResponse } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
 // The scanner only changes after a completed candle window, so poll gently.
@@ -169,6 +171,8 @@ function CollectionCard({ data }: { data: MarketCollectionResponse }) {
 }
 
 export function ScannerPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [state, setState] = useState<ScanState>({ status: 'loading' });
   const [collection, setCollection] = useState<MarketCollectionResponse | null>(null);
   const [collectionError, setCollectionError] = useState<string | null>(null);
@@ -179,6 +183,7 @@ export function ScannerPage() {
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
 
   useEffect(() => {
+    if (guest) { setState({ status: 'loading' }); return; }
     let active = true;
     setState({ status: 'loading' });
     api.scanner(market)
@@ -186,7 +191,7 @@ export function ScannerPage() {
       .catch((error: unknown) => { if (active) setState({ status: 'error', error }); });
     const timer = window.setInterval(() => setRefresh((value) => value + 1), REFRESH_MS);
     return () => { active = false; window.clearInterval(timer); };
-  }, [market, refresh]);
+  }, [guest, market, refresh]);
 
   useEffect(() => {
     let active = true;
@@ -213,6 +218,20 @@ export function ScannerPage() {
   const data = state.status === 'ready' ? state.data : null;
   const visible = useMemo(() => market === 'all' ? data?.items ?? []
     : (data?.items ?? []).filter((item) => item.asset_class === market), [data, market]);
+
+  if (guest) return <section className="page-content">
+    <div className="page-heading">
+      <div><span className="eyebrow">MULTI-MARKET SCANNER <span className="eyebrow-line" /></span>
+        <h1>Scanner</h1>
+        <p>Every instrument the scanner evaluated in its latest cycle, across crypto, forex and precious metals, with the entry condition that failed. Rows are analysis results, never trade instructions.</p></div>
+    </div>
+    {collectionLoading && !collection
+      ? <div className="panel"><LoadingState label="Loading market collection" /></div>
+      : collectionError ? <div className="panel"><ErrorState title="Market collection unavailable" detail={collectionError} /></div>
+        : collection ? <CollectionCard data={collection} /> : null}
+    <GuestLock title="Sign up / Log in to unlock scanner results."
+      detail="Scanner coverage, per-instrument results, failed entry conditions and scan diagnostics are available to signed-in members with an active trial or subscription. Public market collection stays visible above." />
+  </section>;
 
   return <section className="page-content">
     <div className="page-heading">

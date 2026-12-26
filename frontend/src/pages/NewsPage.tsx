@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { NewsEvent, NewsStatus } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
 const date = (value: string | null) => value ? new Date(value).toLocaleString() : 'Publisher timestamp unavailable';
 const titleCase = (value: string) => value.replaceAll('_', ' ');
 
 export function NewsPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [status, setStatus] = useState<NewsStatus | null>(null);
   const [items, setItems] = useState<NewsEvent[]>([]);
   const [instrument, setInstrument] = useState('');
@@ -19,6 +23,7 @@ export function NewsPage() {
   const retry = useCallback(() => setReload((n) => n + 1), []);
 
   useEffect(() => {
+    if (guest) { setLoading(false); return; }
     let active = true;
     const params = { instrument_id: instrument || undefined, freshness: freshness || undefined, limit: 25, offset };
     setLoading(true); setError(null);
@@ -29,7 +34,18 @@ export function NewsPage() {
       else setError(page.reason instanceof Error ? page.reason.message : 'News events could not be loaded.');
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [instrument, freshness, offset, reload]);
+  }, [guest, instrument, freshness, offset, reload]);
+
+  if (guest) return <section className="page-content news-page">
+    <div className="page-heading"><div><span className="eyebrow">FREE PUBLIC SOURCE · GDELT <span className="eyebrow-line" /></span><h1>News intelligence</h1><p>Source-linked headlines and conservative title-based risk labels. No sentiment score is computed.</p></div></div>
+    <GuestLock title="Sign up / Log in to read news intelligence."
+      detail="Collected headlines, source links, asset matches and risk labels are available to signed-in members with an active trial or subscription. Public market data and charts remain open." />
+    <div className="guest-preview-grid">
+      <section className="panel guest-preview-card"><span className="eyebrow">GDELT DOC 2.0</span><h2>Source-linked headlines</h2><p>Original publisher links and timestamp provenance are preserved for every headline.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">RISK LABELS</span><h2>Title-based context</h2><p>Deterministic category and market-risk labels from headline text, never synthetic sentiment.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">ASSET MATCH</span><h2>Instrument links</h2><p>Matched crypto and market symbols help connect headlines to the market overview.</p><span className="tag tone-warn">MEMBERS</span></section>
+    </div>
+  </section>;
 
   return <section className="page-content news-page">
     <div className="page-heading"><div><span className="eyebrow">FREE PUBLIC SOURCE · GDELT <span className="eyebrow-line" /></span><h1>News intelligence</h1><p>Source-linked headlines and conservative title-based risk labels. No sentiment score is computed.</p></div><button className="button" onClick={retry}>Refresh</button></div>

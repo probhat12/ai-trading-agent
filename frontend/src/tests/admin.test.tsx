@@ -1,17 +1,20 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
 import type { AuditEntry, AuthUser } from '../api/contracts';
 import { AdminPage } from '../pages/AdminPage';
 
-const authState = vi.hoisted(() => ({ role: 'admin' as 'admin' | 'viewer' }));
+const authState = vi.hoisted(() => ({ role: 'admin' as 'admin' | 'viewer' | 'guest' }));
 vi.mock('../api/client', () => ({ api: {
   authUsers: vi.fn(), authAudit: vi.fn(), authCreateUser: vi.fn(), authUpdateUser: vi.fn(),
   billingAdminPayments: vi.fn(), billingAdminCommissions: vi.fn(), billingAdminWithdrawals: vi.fn(),
-  billingAdminDecideWithdrawal: vi.fn(), billingAdminPayWithdrawal: vi.fn(),
+  billingAdminReferrals: vi.fn(), billingAdminDecideWithdrawal: vi.fn(), billingAdminPayWithdrawal: vi.fn(),
+  billingAdminDecideReferral: vi.fn(), billingAdminDecideCommission: vi.fn(),
+  billingAdminReverseCommission: vi.fn(), billingAdminRefundPayment: vi.fn(),
 } }));
 vi.mock('../auth/AuthContext', () => ({ useAuth: () => ({
-  user: { user_id: 'admin-1', username: 'root', role: authState.role, active: true, created_at: '2026-01-01T00:00:00Z' },
+  user: authState.role === 'guest' ? null : { user_id: 'admin-1', username: 'root', role: authState.role, active: true, created_at: '2026-01-01T00:00:00Z' },
   csrfToken: 'csrf-test',
 }) }));
 
@@ -31,6 +34,7 @@ beforeEach(() => {
   apiMock.authUpdateUser.mockResolvedValue({ ...viewer, active: false });
   apiMock.billingAdminPayments.mockResolvedValue([]);
   apiMock.billingAdminCommissions.mockResolvedValue([]);
+  apiMock.billingAdminReferrals.mockResolvedValue([]);
   apiMock.billingAdminWithdrawals.mockResolvedValue([]);
 });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
@@ -68,6 +72,16 @@ describe('admin workspace', () => {
     authState.role = 'viewer';
     render(<AdminPage />);
     expect(await screen.findByText('Administrator access required')).toBeInTheDocument();
+    expect(apiMock.authUsers).not.toHaveBeenCalled();
+    expect(apiMock.authAudit).not.toHaveBeenCalled();
+  });
+
+  it('shows a login and signup gate to guests without calling the admin APIs', async () => {
+    authState.role = 'guest';
+    render(<MemoryRouter><AdminPage /></MemoryRouter>);
+    expect(await screen.findByText('Sign up / Log in for administrator access.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Sign up' })).toHaveAttribute('href', '/register');
+    expect(screen.getByRole('link', { name: 'Log in' })).toHaveAttribute('href', '/login');
     expect(apiMock.authUsers).not.toHaveBeenCalled();
     expect(apiMock.authAudit).not.toHaveBeenCalled();
   });

@@ -5,6 +5,7 @@ export interface StatusStripProps {
   market: { available: number; stale: number; unavailable: number } | null;
   news: NewsStatus | null;
   newsError: boolean;
+  guest?: boolean;
 }
 
 function newsLabel(status: NewsStatus | null, failed: boolean) {
@@ -16,14 +17,14 @@ function newsLabel(status: NewsStatus | null, failed: boolean) {
   return `News ${status.availability}`;
 }
 
-export function StatusStrip({ apiAvailable, market, news, newsError }: StatusStripProps) {
+export function StatusStrip({ apiAvailable, market, news, newsError, guest = false }: StatusStripProps) {
   const connection = apiAvailable === null ? 'Connecting to API' : apiAvailable ? 'API connected' : 'API unavailable';
   const connectionClass = apiAvailable === false ? 'status-offline' : apiAvailable ? 'status-online' : 'status-pending';
   return <div className="status-strip" aria-label="Service status">
     <span className={`status-pill ${connectionClass}`}><span className="status-dot" />{connection}</span>
     <span className="status-divider" aria-hidden="true" />
-    <span className="status-detail"><span className="tiny-label">MARKET DATA</span>{market ? `${market.available} available · ${market.stale} stale · ${market.unavailable} unavailable` : 'No status recorded yet'}</span>
+    <span className="status-detail"><span className="tiny-label">MARKET DATA</span>{guest ? 'Public quotes, movers and charts open' : market ? `${market.available} available · ${market.stale} stale · ${market.unavailable} unavailable` : 'No status recorded yet'}</span>
     <span className="status-divider status-divider-news" aria-hidden="true" />
-    <span className="status-detail status-news"><span className="tiny-label">NEWS PROVIDER</span>{newsLabel(news, newsError)}</span>
+    <span className="status-detail status-news"><span className="tiny-label">NEWS PROVIDER</span>{guest ? 'Sign in for premium status' : newsLabel(news, newsError)}</span>
   </div>;
 }

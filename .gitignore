@@ -56,6 +56,9 @@ research-artifacts/
 # Local UI screenshots (never committed)
 screenshots/
 
+# Local Cloudflare Wrangler cache (never committed)
+.wrangler/
+
 # SQLite runtime files and backup checksums
 *.sqlite3-wal
 *.sqlite3-shm

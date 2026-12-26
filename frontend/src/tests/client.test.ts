@@ -95,6 +95,28 @@ describe('read-only API client', () => {
     await expect(api.instruments()).rejects.toMatchObject({ kind: 'invalid_response' });
   });
 
+  it('explains the email verification requirement for a 402 response', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ detail: 'Premium features need an active trial.', code: 'subscription_required',
+        entitlement: { premium: false, reason: 'email_verification_required' } }), { status: 402 })));
+    await expect(api.signals({ limit: 5 })).rejects.toMatchObject({
+      status: 402,
+      message: 'Verify your email address to activate your 30-day trial. Open Billing to resend the verification link.',
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('explains the premium requirement for a 402 response without a verification reason', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ detail: 'Premium features need an active trial.', code: 'subscription_required',
+        entitlement: { premium: false, reason: 'free' } }), { status: 402 })));
+    await expect(api.signals({ limit: 5 })).rejects.toMatchObject({
+      status: 402,
+      message: 'Premium access required. Start your 30-day trial or subscribe in Billing.',
+    });
+    vi.unstubAllGlobals();
+  });
+
   it('uses the standard timeout for status calls and a retry-aware timeout for instrument search', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {

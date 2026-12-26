@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { Instrument, MarketMover, MarketMovers, MarketSnapshot, MarketStatusItem, NewsStatus, OperationalHealth, Quote, SignalRecord } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { InstrumentSearch } from '../components/InstrumentSearch';
 import { InstrumentWatchlist, type WatchlistResolution } from '../components/InstrumentWatchlist';
@@ -131,6 +133,8 @@ async function resolveWatchlistId(instrumentId: string, signal: AbortSignal): Pr
 }
 
 export function DashboardPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [data, setData] = useState(initialData);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
@@ -150,12 +154,17 @@ export function DashboardPage() {
     const version = ++loadVersion.current;
     inFlight.current = true;
     if (!background) setLoading(true);
-    const results = await Promise.allSettled([
+    const results = await Promise.allSettled(guest ? [
+      api.instruments(), api.cryptoTop(8),
+      api.marketQuotes(DASHBOARD_QUOTE_SYMBOLS, 'auto'), api.marketMovers(5),
+    ] as const : [
       api.instruments(), api.cryptoTop(8), api.latestSignals(50), api.marketStatus(), api.newsStatus(), api.operationalHealth(),
       api.marketQuotes(DASHBOARD_QUOTE_SYMBOLS, 'auto'), api.marketMovers(5),
     ] as const);
     const next: DashboardData = { ...initialData, errors: {} };
-    const keyNames = ['instruments', 'crypto', 'signals', 'market', 'news', 'health', 'quotes', 'movers'] as const;
+    const keyNames = guest
+      ? ['instruments', 'crypto', 'quotes', 'movers'] as const
+      : ['instruments', 'crypto', 'signals', 'market', 'news', 'health', 'quotes', 'movers'] as const;
     results.forEach((result, index) => {
       const key = keyNames[index];
       if (result.status === 'fulfilled') {
@@ -171,7 +180,7 @@ export function DashboardPage() {
         if (key === 'health') next.health = result.value as OperationalHealth;
         if (key === 'quotes') next.quotes = (result.value as { items: Quote[] }).items;
         if (key === 'movers') next.movers = result.value as MarketMovers;
-      } else next.errors[key] = errorMessage(result.reason);
+      } else next.errors[key as keyof typeof next.errors] = errorMessage(result.reason);
     });
     const fulfilled = results.filter((result) => result.status === 'fulfilled').length;
     next.apiAvailable = fulfilled > 0 ? true : false;
@@ -189,7 +198,7 @@ export function DashboardPage() {
         if (version === loadVersion.current) setData((current) => ({ ...current, errors: { ...current.errors, snapshots: errorMessage(reason) } }));
       }
     }
-  }, []);
+  }, [guest]);
 
   const refreshDashboard = useCallback(async () => {
     setWatchlistReloadToken((current) => current + 1);
@@ -303,34 +312,35 @@ export function DashboardPage() {
   return <section className="page-content">
     <PageHeading lastUpdated={lastUpdated} onRefresh={refreshDashboard} loading={loading} stale={isStale} />
     {allFailed && <div className="offline-banner"><span className="status-dot" /><div><strong>Dashboard is offline</strong><p>Could not reach the API. Cached browser data is not being presented as current.</p></div><button className="button button-subtle" onClick={() => void refreshDashboard()}>Retry</button></div>}
-    <StatusStrip apiAvailable={data.apiAvailable} market={marketCounts} news={data.news} newsError={Boolean(data.errors.news)} />
+    <StatusStrip apiAvailable={data.apiAvailable} market={marketCounts} news={data.news} newsError={Boolean(data.errors.news)} guest={guest} />
     <div className="metric-grid">
-      <MetricCard label="ACTIONABLE SIGNALS" value={scanCounts ? String(scanCounts.actionable).padStart(2, '0') : data.signals ? String(data.signals.length).padStart(2, '0') : '—'} detail={scanCounts ? `${scanCounts.scanned} assets scanned · ${scanCounts.rejected} rejected · ${scanCounts.unavailable} unavailable` : data.signals ? 'Qualified BUY and SELL setups' : 'Signal service unavailable'} icon="↗" tone="violet" error={data.errors.signals} onRetry={refreshDashboard} />
+      <MetricCard label="ACTIONABLE SIGNALS" value={scanCounts ? String(scanCounts.actionable).padStart(2, '0') : data.signals ? String(data.signals.length).padStart(2, '0') : '—'} detail={guest ? 'Sign in to view live signals' : scanCounts ? `${scanCounts.scanned} assets scanned · ${scanCounts.rejected} rejected · ${scanCounts.unavailable} unavailable` : data.signals ? 'Qualified BUY and SELL setups' : 'Signal service unavailable'} icon="↗" tone="violet" error={guest ? undefined : data.errors.signals} onRetry={refreshDashboard} />
       <MetricCard label="INSTRUMENTS FOUND" value={data.instruments ? String(data.instruments.length).padStart(2, '0') : '—'} detail={discoveryCounts ? `${discoveryCounts.crypto ?? 0} crypto · ${discoveryCounts.forex ?? 0} forex references` : 'Catalogue unavailable'} icon="◈" tone="blue" error={data.errors.instruments} onRetry={refreshDashboard} />
-      <MetricCard label="MARKET SERIES" value={marketCounts ? String(marketCounts.available).padStart(2, '0') : '—'} detail={marketCounts ? `${marketCounts.stale} stale · ${marketCounts.unavailable} unavailable` : 'No market status recorded'} icon="⌁" tone="mint" error={data.errors.market} onRetry={refreshDashboard} />
-      <MetricCard label="NEWS INTELLIGENCE" value={data.news ? data.news.enabled ? data.news.availability.toUpperCase() : 'OFF' : '—'} detail={data.news ? `${data.news.cached_item_count} cached headlines` : 'Provider status unavailable'} icon="◉" tone="amber" error={data.errors.news} onRetry={refreshDashboard} />
+      <MetricCard label="MARKET SERIES" value={marketCounts ? String(marketCounts.available).padStart(2, '0') : '—'} detail={guest ? 'Sign in for premium market status' : marketCounts ? `${marketCounts.stale} stale · ${marketCounts.unavailable} unavailable` : 'No market status recorded'} icon="⌁" tone="mint" error={guest ? undefined : data.errors.market} onRetry={refreshDashboard} />
+      <MetricCard label="NEWS INTELLIGENCE" value={data.news ? data.news.enabled ? data.news.availability.toUpperCase() : 'OFF' : '—'} detail={guest ? 'Sign in to read news intelligence' : data.news ? `${data.news.cached_item_count} cached headlines` : 'Provider status unavailable'} icon="◉" tone="amber" error={guest ? undefined : data.errors.news} onRetry={refreshDashboard} />
     </div>
-    <LivePredictionSummary />
+    {guest ? <section className="panel"><GuestLock compact title="Sign up / Log in to unlock market predictions." detail="Live prediction summaries and horizon direction are available to signed-in members with an active trial or subscription." /></section> : <LivePredictionSummary />}
     <div className="dashboard-grid">
       <section className="panel signal-panel">
-        <div className="panel-heading"><div><span className="eyebrow">SIGNAL FEED · ACTIONABLE ONLY</span><h2>Latest signals</h2></div><span className="count-chip">{data.signals ? (data.signalsTotal !== null && data.signalsTotal > data.signals.length ? `${data.signals.length} of ${data.signalsTotal} shown` : `${data.signals.length} shown`) : '—'}</span></div>
-        {scanCounts && <div className="scan-summary" aria-label="Latest scan coverage">
+        <div className="panel-heading"><div><span className="eyebrow">SIGNAL FEED · ACTIONABLE ONLY</span><h2>Latest signals</h2></div><span className="count-chip">{guest ? 'Members' : data.signals ? (data.signalsTotal !== null && data.signalsTotal > data.signals.length ? `${data.signals.length} of ${data.signalsTotal} shown` : `${data.signals.length} shown`) : '—'}</span></div>
+        {!guest && scanCounts && <div className="scan-summary" aria-label="Latest scan coverage">
           <div><small>TOTAL SCANNED</small><strong>{scanCounts.scanned}</strong></div>
           <div><small>ACTIONABLE</small><strong>{scanCounts.actionable}</strong></div>
           <div><small>REJECTED</small><strong>{scanCounts.rejected}</strong></div>
           <div><small>UNAVAILABLE</small><strong>{scanCounts.unavailable}</strong></div>
         </div>}
-        <div className="scope-filters" role="group" aria-label="Signal asset filter">
+        {!guest && <div className="scope-filters" role="group" aria-label="Signal asset filter">
           {SIGNAL_SCOPES.map((scope) => <button key={scope} type="button"
             className={`scope-chip ${signalScope === scope ? 'is-active' : ''}`}
             aria-pressed={signalScope === scope} onClick={() => setSignalScope(scope)}>
             {scope === 'all' ? 'All assets' : scope === 'crypto' ? 'Crypto' : 'Metals'}
           </button>)}
-        </div>
-        {data.errors.signals ? <ErrorState detail={data.errors.signals} onRetry={() => void refreshDashboard()} /> : data.signals?.length ? (scopedSignals.length ? <div className="signal-list">{scopedSignals.map((signal) => <SignalCard key={signal.signal_id} signal={signal} />)}</div> : <EmptyState title="No signals in this filter" detail="No actionable setups match this asset scope right now." />) : <EmptyState title="No actionable signals right now. Market conditions do not meet entry criteria." detail="Qualified BUY and SELL setups with a complete risk plan will appear here." />}
-        <p className="panel-footnote">{scan
+        </div>}
+        {guest ? <GuestLock compact title="Sign up / Log in to access live signals." detail="Live entries, stops, targets and scan coverage are visible only to signed-in members with an active trial or subscription." />
+          : data.errors.signals ? <ErrorState detail={data.errors.signals} onRetry={() => void refreshDashboard()} /> : data.signals?.length ? (scopedSignals.length ? <div className="signal-list">{scopedSignals.map((signal) => <SignalCard key={signal.signal_id} signal={signal} />)}</div> : <EmptyState title="No signals in this filter" detail="No actionable setups match this asset scope right now." />) : <EmptyState title="No actionable signals right now. Market conditions do not meet entry criteria." detail="Qualified BUY and SELL setups with a complete risk plan will appear here." />}
+        {!guest && <p className="panel-footnote">{scan
           ? `Last scan ${formatDate(scan.completed_at)} · ${scan.successfully_scanned}/${scan.universe_size} assets successfully scanned${scan.failed ? ` · ${scan.failed} failed` : ''}${scan.universe_stale ? ' · universe snapshot stale' : ''}.`
-          : 'Scan coverage appears after the signal scheduler completes a cycle.'}</p>
+          : 'Scan coverage appears after the signal scheduler completes a cycle.'}</p>}
       </section>
       <section className="panel movers-panel">
         <div className="panel-heading"><div><span className="eyebrow">MARKET MOVERS · NOT TRADE SIGNALS</span><h2>{moverView === 'gainers' ? 'Top 5 gainers' : 'Top 5 losers'}</h2></div><span className={`tag ${data.movers?.stale ? 'tone-warn' : 'tone-muted'}`}>{data.movers ? `${data.movers.supported_count}/${data.movers.universe_size} mapped` : '—'}</span></div>
@@ -381,15 +391,15 @@ export function DashboardPage() {
       </section>
       <section className="panel market-panel">
         <div className="panel-heading"><div><span className="eyebrow">DATA QUALITY</span><h2>Market availability</h2></div><span className="panel-icon">⌁</span></div>
-        {data.errors.market ? <ErrorState detail={data.errors.market} onRetry={() => void refreshDashboard()} /> : data.market?.length ? <div className="market-table-wrap"><table className="market-table"><thead><tr><th>SYMBOL</th><th>FRAME</th><th>STATUS</th><th>AS OF</th></tr></thead><tbody>{data.market.slice(0, 6).map((item) => <tr key={`${item.source}-${item.symbol}-${item.timeframe}`}><td><strong>{item.symbol}</strong><small>{item.source}</small></td><td>{item.timeframe}</td><td><span className={`tag ${statusTone(item.availability)}`}>{item.availability}</span></td><td><strong>{item.as_of ? ageLabel(item.freshness_seconds) : '—'}</strong><small>{formatDate(item.as_of)}</small></td></tr>)}</tbody></table></div> : <EmptyState title="No market status recorded" detail="Status appears after the signal scheduler checks completed market candles." />}
+        {guest ? <GuestLock compact title="Sign up / Log in to view market availability." detail="Premium market status and candle coverage appear after sign in. Public quotes and charts stay open." /> : data.errors.market ? <ErrorState detail={data.errors.market} onRetry={() => void refreshDashboard()} /> : data.market?.length ? <div className="market-table-wrap"><table className="market-table"><thead><tr><th>SYMBOL</th><th>FRAME</th><th>STATUS</th><th>AS OF</th></tr></thead><tbody>{data.market.slice(0, 6).map((item) => <tr key={`${item.source}-${item.symbol}-${item.timeframe}`}><td><strong>{item.symbol}</strong><small>{item.source}</small></td><td>{item.timeframe}</td><td><span className={`tag ${statusTone(item.availability)}`}>{item.availability}</span></td><td><strong>{item.as_of ? ageLabel(item.freshness_seconds) : '—'}</strong><small>{formatDate(item.as_of)}</small></td></tr>)}</tbody></table></div> : <EmptyState title="No market status recorded" detail="Status appears after the signal scheduler checks completed market candles." />}
       </section>
       <section className="panel provider-panel">
         <div className="panel-heading"><div><span className="eyebrow">PROVIDER HEALTH</span><h2>News intelligence</h2></div><span className={`tag ${statusTone(data.news?.availability ?? 'unavailable')}`}>{data.news?.is_stale ? 'stale' : data.news?.enabled ? data.news.availability : 'disabled'}</span></div>
-        {data.errors.news ? <ErrorState detail={data.errors.news} onRetry={() => void refreshDashboard()} /> : data.news ? <div className="provider-content"><div className="provider-stat"><strong>{data.news.cached_item_count}</strong><span>cached items</span></div><div className="provider-detail"><span>Last successful collection</span><strong>{formatDate(data.news.last_success_at)}</strong>{data.news.result_age_seconds !== null && <small>{ageLabel(data.news.result_age_seconds)}</small>}{data.news.is_stale && <small className="tone-short-text">Collection is stale or has not succeeded yet.</small>}</div>{data.news.last_error_type && <div className="warning-note"><span>!</span><p>Latest collection reported <strong>{data.news.last_error_type}</strong>. Previously collected items remain available.</p></div>}</div> : <EmptyState title="Provider status unavailable" detail="The API did not return news health information." />}
+        {guest ? <GuestLock compact title="Sign up / Log in to read news intelligence." detail="Headlines, source links and risk labels are available to signed-in members with an active trial or subscription." /> : data.errors.news ? <ErrorState detail={data.errors.news} onRetry={() => void refreshDashboard()} /> : data.news ? <div className="provider-content"><div className="provider-stat"><strong>{data.news.cached_item_count}</strong><span>cached items</span></div><div className="provider-detail"><span>Last successful collection</span><strong>{formatDate(data.news.last_success_at)}</strong>{data.news.result_age_seconds !== null && <small>{ageLabel(data.news.result_age_seconds)}</small>}{data.news.is_stale && <small className="tone-short-text">Collection is stale or has not succeeded yet.</small>}</div>{data.news.last_error_type && <div className="warning-note"><span>!</span><p>Latest collection reported <strong>{data.news.last_error_type}</strong>. Previously collected items remain available.</p></div>}</div> : <EmptyState title="Provider status unavailable" detail="The API did not return news health information." />}
       </section>
       <section className="panel operational-panel">
         <div className="panel-heading"><div><span className="eyebrow">INTEGRATION MONITORING</span><h2>Application and provider health</h2></div><span className={`tag ${statusTone(data.health?.backend.status ?? 'unavailable')}`}>{data.health?.backend.status ?? 'unknown'}</span></div>
-        {data.errors.health ? <ErrorState detail={data.errors.health} onRetry={() => void refreshDashboard()} /> : data.health ? <div className="operational-grid">
+        {guest ? <GuestLock compact title="Sign up / Log in to view provider health." detail="Operational monitoring and integration health are available to signed-in members." /> : data.errors.health ? <ErrorState detail={data.errors.health} onRetry={() => void refreshDashboard()} /> : data.health ? <div className="operational-grid">
           <div><strong>Signal scheduler</strong><span className={`tag ${statusTone(data.health.jobs.signals.availability)}`}>{data.health.jobs.signals.availability}</span><small>Last complete cycle: {formatDate(data.health.jobs.signals.last_success_at)}</small><small>Latest stored signal: {formatDate(data.health.jobs.signals.last_signal_generation_at)}</small>{data.health.jobs.signals.failed_instrument_count > 0 && <small className="tone-short-text">{data.health.jobs.signals.failed_instrument_count} instrument update failures observed</small>}{data.health.jobs.signals.last_error_type && <small className="tone-short-text">Latest scheduler error: {data.health.jobs.signals.last_error_type}</small>}</div>
           {predictionHealth && <div><strong>Predictions</strong><span className={`tag ${statusTone(predictionHealth.availability)}`}>{predictionHealth.availability}</span><small>{predictionHealth.stored} 15m rows · {predictionHealth.horizon_stored} horizon rows</small><small>Last refresh: {formatDate(predictionHealth.last_refresh?.checked_at)}</small>{predictionError && <small className="tone-short-text">Latest prediction error: {predictionError}</small>}</div>}
           {collectionHealth && <div><strong>Market collection</strong><span className={`tag ${statusTone(collectionHealth.is_stale ? 'stale' : collectionHealth.status)}`}>{collectionHealth.is_stale ? 'stale' : collectionHealth.status}</span><small>{collectionHealth.collected_count} collected · {collectionHealth.failed_count} failed · {collectionHealth.stale_count} stale · {collectionHealth.unavailable_count} unavailable</small><small>Last attempt: {formatDate(collectionHealth.last_attempt_at)}</small>{collectionHealth.is_stale && <small className="tone-short-text">Collected market data is stale.</small>}{collectionHealth.last_error_type && <small className="tone-short-text">Latest collection error: {collectionHealth.last_error_type}</small>}</div>}

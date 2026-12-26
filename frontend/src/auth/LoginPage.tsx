@@ -24,7 +24,7 @@ export function LoginPage() {
     } finally { setPending(false); setPassword(''); }
   };
 
-  return <main className="auth-page">
+  return <div className="auth-page">
     <section className="auth-card" aria-labelledby="login-heading">
       <div className="auth-brand"><BrandLockup /></div>
       <span className="eyebrow">PRIVATE WORKSPACE</span>
@@ -46,5 +46,5 @@ export function LoginPage() {
       <small>No account? <Link to="/register">Create one</Link> · <Link to="/pricing">See plans</Link></small>
       <small>{BRAND_NAME} · analysis workspace only · no account or order access</small>
     </section>
-  </main>;
+  </div>;
 }

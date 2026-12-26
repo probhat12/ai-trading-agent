@@ -8,7 +8,7 @@ import { BillingPage } from '../pages/BillingPage';
 vi.mock('../api/client', () => ({ api: {
   billingStatus: vi.fn(), billingReferrals: vi.fn(), billingWithdrawals: vi.fn(),
   billingCheckout: vi.fn(), billingSandboxConfirm: vi.fn(), billingRequestWithdrawal: vi.fn(),
-  billingPlans: vi.fn(),
+  billingPlans: vi.fn(), billingResendVerification: vi.fn(),
 } }));
 const registerMock = vi.fn();
 vi.mock('../auth/AuthContext', () => ({ useAuth: () => ({
@@ -27,6 +27,8 @@ const status: BillingStatus = {
   subscription: null,
   commission_balance: { earned_usd_cents: 100, paid_usd_cents: 0, reserved_usd_cents: 0, available_usd_cents: 100 },
   provider: { name: 'sandbox_btcpay', mode: 'sandbox', sandbox: true, configured: true },
+  email: { email: 'analyst@example.test', verified: true, verified_at: '2026-12-24T00:00:00Z',
+    pending_until: null },
 };
 
 const referrals: ReferralSummary = {
@@ -35,7 +37,7 @@ const referrals: ReferralSummary = {
     referral_code: 'ABCD2345', created_at: '2026-12-20T00:00:00Z', earned_usd_cents: 100,
     referred_username: 'buyer-one' }],
   commissions: [{ commission_id: 'c1', payment_id: 'p1', referral_id: 'r1', referrer_user_id: 'u-viewer',
-    referred_user_id: 'u-buyer', amount_usd_cents: 100, rate_bps: 1000, status: 'earned',
+    referred_user_id: 'u-buyer', amount_usd_cents: 100, rate_bps: 1000, status: 'approved',
     earned_at: '2026-12-21T00:00:00Z', paid_at: null, withdrawal_id: null }],
   commission_balance: status.commission_balance,
 };
@@ -71,7 +73,7 @@ describe('billing page', () => {
     expect(screen.getByText('ABCD2345')).toBeInTheDocument();
     expect(screen.getAllByText('$1.00').length).toBeGreaterThan(0);
     expect(screen.getByText('buyer-one')).toBeInTheDocument();
-    expect(screen.getByText('earned')).toBeInTheDocument();
+    expect(screen.getByText('approved')).toBeInTheDocument();
   });
 
   it('creates a sandbox invoice and confirms it through the signed webhook path', async () => {
@@ -82,6 +84,24 @@ describe('billing page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Confirm sandbox payment' }));
     await waitFor(() => expect(apiMock.billingSandboxConfirm).toHaveBeenCalledWith('pay-12345678', 'csrf-billing'));
     expect(await screen.findByText(/webhook outcome: verified/)).toBeInTheDocument();
+  });
+
+  it('shows an unverified email status and resends the verification link', async () => {
+    apiMock.billingStatus.mockResolvedValue({
+      ...status,
+      entitlement: { ...status.entitlement, premium: false, reason: 'email_verification_required' },
+      email: { email: 'analyst@example.test', verified: false, verified_at: null,
+        pending_until: '2026-12-25T00:00:00Z' },
+    });
+    apiMock.billingResendVerification.mockResolvedValue({
+      verified: false, delivery: 'outbox', email: 'analyst@example.test',
+    });
+    renderPage();
+    expect(await screen.findByText(/Verify your email address/)).toBeInTheDocument();
+    expect(screen.getByText('NOT VERIFIED')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Resend verification email' }));
+    await waitFor(() => expect(apiMock.billingResendVerification).toHaveBeenCalledWith('csrf-billing'));
+    expect(await screen.findByText(/Verification email queued/)).toBeInTheDocument();
   });
 
   it('requests a withdrawal in cents and clears the form', async () => {

@@ -2,9 +2,9 @@ import type { AuditEntry, AuthSession, AuthUser, CandleIndicators, CandleRespons
   SignalScanStatus, SignalPublication, SignalRecord, SignalScanDiagnostics, SignalStatus, SignalAnalyticsResponse, WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleStorageStatus, WhaleTradeSummary, WhaleWallet, PerpProviderHealth, PerpFeatureRow, PerpMoversResponse, PerpCompareResponse, PerpContractDetail, PerpCandidateAssessment } from './contracts';
 
 import type {
-  BillingCheckout, BillingCommission, BillingPayment, BillingPlans, BillingStatus,
-  BillingWebhookResult, CommissionBalance, ReferralSummary, RegistrationSession,
-  Withdrawal, WithdrawalList,
+  AdminReferral, BillingCheckout, BillingCommission, BillingPayment, BillingPlans, BillingStatus,
+  BillingWebhookResult, CommissionBalance, EmailVerificationStatus, ReferralSummary,
+  RegistrationSession, VerificationDelivery, Withdrawal, WithdrawalList,
 } from './contracts';
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || '/api';
@@ -44,6 +44,22 @@ export function buildApiUrl(path: string, params?: Record<string, string | numbe
   return url.toString();
 }
 
+async function httpError(response: Response): Promise<ApiError> {
+  const retryAfter = parseRetryAfter(response);
+  if (response.status === 402) {
+    let reason: string | undefined;
+    try {
+      const payload = await response.clone().json() as { entitlement?: { reason?: unknown } } | null;
+      if (typeof payload?.entitlement?.reason === 'string') reason = payload.entitlement.reason;
+    } catch { /* keep the default message when the body is not JSON */ }
+    const message = reason === 'email_verification_required'
+      ? 'Verify your email address to activate your 30-day trial. Open Billing to resend the verification link.'
+      : 'Premium access required. Start your 30-day trial or subscribe in Billing.';
+    return new ApiError(message, 'http', 402, retryAfter);
+  }
+  return new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status, retryAfter);
+}
+
 async function getJson<T>(path: string, validate: (value: unknown) => T,
   params?: Record<string, string | number | undefined>, externalSignal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController();
@@ -58,7 +74,7 @@ async function getJson<T>(path: string, validate: (value: unknown) => T,
       signal: controller.signal,
       credentials: 'include',
     });
-    if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status, parseRetryAfter(response));
+    if (!response.ok) throw await httpError(response);
     let payload: unknown;
     try {
       payload = await response.json();
@@ -93,7 +109,7 @@ async function postJson<T>(path: string, body: unknown, validate: (value: unknow
   } catch {
     throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline');
   }
-  if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
+  if (!response.ok) throw await httpError(response);
   let payload: unknown;
   try { payload = await response.json(); } catch { throw new ApiError('The API response was not valid JSON.', 'invalid_response'); }
   try { return validate(payload); } catch { throw new ApiError('The API response did not match the expected schema.', 'invalid_response'); }
@@ -104,7 +120,7 @@ async function patchJson<T>(path: string, body: unknown, validate: (value: unkno
   try { response = await fetch(buildApiUrl(path), { method: 'PATCH', credentials: 'include',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); }
   catch { throw new ApiError('The API is unavailable. Check the connection and try again.', 'offline'); }
-  if (!response.ok) throw new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status);
+  if (!response.ok) throw await httpError(response);
   let payload: unknown;
   try { payload = await response.json(); } catch { throw new ApiError('The API response was not valid JSON.', 'invalid_response'); }
   try { return validate(payload); } catch { throw new ApiError('The API response did not match the expected schema.', 'invalid_response'); }
@@ -1002,9 +1018,12 @@ function validatePerpCandidate(value: unknown): PerpCandidateAssessment {
   return { ...value, explanation, targets } as unknown as PerpCandidateAssessment;
 }
 
-const BILLING_REASONS = ['admin', 'staff_account', 'subscription', 'trial', 'free'];
+const BILLING_REASONS = ['admin', 'staff_account', 'subscription', 'trial',
+  'email_verification_required', 'free'];
 const PAYMENT_STATUSES = ['pending', 'verified', 'failed'];
 const WITHDRAWAL_STATUSES = ['requested', 'approved', 'paid', 'rejected'];
+const COMMISSION_STATUSES = ['pending', 'approved', 'rejected', 'paid', 'reversed'];
+const REFERRAL_STATUSES = ['pending', 'confirmed', 'rejected'];
 
 function validateBalance(value: unknown): CommissionBalance {
   if (!isObject(value) || ['earned_usd_cents', 'paid_usd_cents', 'reserved_usd_cents',
@@ -1027,6 +1046,7 @@ function validateBillingStatus(value: unknown): BillingStatus {
   if (!isObject(value) || !isObject(value.entitlement) || !isObject(value.provider)) {
     throw new Error('Invalid billing status');
   }
+  if (value.email !== undefined && value.email !== null) validateEmailVerificationStatus(value.email);
   const entitlement = value.entitlement;
   if (typeof entitlement.premium !== 'boolean' || !BILLING_REASONS.includes(String(entitlement.reason)) ||
       !(entitlement.account_kind === null || entitlement.account_kind === 'self' || entitlement.account_kind === 'provisioned') ||
@@ -1091,12 +1111,23 @@ function validateCommission(value: unknown): BillingCommission {
   if (!isObject(value) || !isString(value.commission_id) || !isString(value.payment_id) ||
       !isString(value.referral_id) || !isString(value.referrer_user_id) ||
       !isString(value.referred_user_id) || !Number.isInteger(value.amount_usd_cents) ||
-      !Number.isInteger(value.rate_bps) || !['earned', 'paid'].includes(String(value.status)) ||
+      !Number.isInteger(value.rate_bps) || !COMMISSION_STATUSES.includes(String(value.status)) ||
       !isTimestamp(value.earned_at) || !isNullableTimestamp(value.paid_at) ||
       !isNullableString(value.withdrawal_id)) {
     throw new Error('Invalid commission');
   }
   return value as unknown as BillingCommission;
+}
+
+function validateAdminReferral(value: unknown): AdminReferral {
+  if (!isObject(value) || !isString(value.referral_id) || !isString(value.referrer_user_id) ||
+      !isString(value.referred_user_id) || !isString(value.referral_code) ||
+      !isTimestamp(value.created_at) || !REFERRAL_STATUSES.includes(String(value.status)) ||
+      !isString(value.risk_flags) || !isNullableTimestamp(value.reviewed_at) ||
+      !isNullableString(value.reviewed_by) || !isNullableString(value.note)) {
+    throw new Error('Invalid referral review record');
+  }
+  return value as unknown as AdminReferral;
 }
 
 function validateReferralSummary(value: unknown): ReferralSummary {
@@ -1141,15 +1172,45 @@ function validateRegistration(value: unknown): RegistrationSession {
       isNullableTimestamp(value.trial_ends_at)) || !isString(value.referral_code)) {
     throw new Error('Invalid registration response');
   }
+  if (!(value.email === undefined || value.email === null || isString(value.email)) ||
+      !(value.email_verified === undefined || typeof value.email_verified === 'boolean')) {
+    throw new Error('Invalid registration response');
+  }
   return { ...session, trial_ends_at: (value.trial_ends_at as string | null | undefined) ?? null,
-    referral_code: value.referral_code } as RegistrationSession;
+    referral_code: value.referral_code,
+    email: (value.email as string | null | undefined) ?? null,
+    email_verified: value.email_verified === true,
+    email_verification: (value.email_verification as RegistrationSession['email_verification']) ?? null,
+  } as RegistrationSession;
+}
+
+function validateEmailVerificationStatus(value: unknown): EmailVerificationStatus {
+  if (!isObject(value) || !isNullableString(value.email) ||
+      typeof value.verified !== 'boolean' || !isNullableTimestamp(value.verified_at) ||
+      !isNullableTimestamp(value.pending_until)) {
+    throw new Error('Invalid email verification status');
+  }
+  return value as unknown as EmailVerificationStatus;
+}
+
+function validateVerificationDelivery(value: unknown): VerificationDelivery {
+  if (!isObject(value) || typeof value.verified !== 'boolean' || !isString(value.delivery) ||
+      !isNullableString(value.email)) {
+    throw new Error('Invalid verification delivery');
+  }
+  return value as unknown as VerificationDelivery;
 }
 
 export const api = {
   authSession: () => getJson<AuthSession>('/auth/session', validateAuthSession),
   authLogin: (username: string, password: string) => postJson('/auth/login', { username, password }, validateAuthLogin),
-  authRegister: (body: { username: string; password: string; referral_code?: string }) =>
+  authRegister: (body: { username: string; password: string; email: string; referral_code?: string }) =>
     postJson('/auth/register', body, validateRegistration),
+  authVerifyEmail: (token: string) =>
+    postJson('/auth/verify-email', { token }, (value) => {
+      if (!isObject(value) || value.verified !== true) throw new Error('Invalid verification response');
+      return value as unknown as { verified: boolean; email: string | null; verified_at: string | null };
+    }),
   authLogout: (csrfToken: string) => postJson('/auth/logout', {}, (value) => {
     if (!isObject(value) || value.ok !== true) throw new Error('Invalid logout response');
     return true;
@@ -1312,6 +1373,28 @@ export const api = {
     if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid commissions');
     return value.items.map(validateCommission);
   }),
+  billingAdminReferrals: () => getJson('/billing/admin/referrals', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid referrals');
+    return value.items.map(validateAdminReferral);
+  }),
+  billingAdminDecideReferral: (referralId: string, decision: 'confirm' | 'reject',
+    note: string | undefined, csrfToken: string) =>
+    postJson(`/billing/admin/referrals/${encodeURIComponent(referralId)}/${decision}`,
+      { note: note ?? null }, validateAdminReferral, csrfToken),
+  billingAdminDecideCommission: (commissionId: string, decision: 'approve' | 'reject',
+    reason: string | undefined, csrfToken: string) =>
+    postJson(`/billing/admin/commissions/${encodeURIComponent(commissionId)}/${decision}`,
+      { reason: reason ?? null }, validateCommission, csrfToken),
+  billingAdminReverseCommission: (commissionId: string, reason: string, csrfToken: string) =>
+    postJson(`/billing/admin/commissions/${encodeURIComponent(commissionId)}/reverse`,
+      { reason }, validateCommission, csrfToken),
+  billingAdminRefundPayment: (paymentId: string, reason: string, csrfToken: string,
+    amountUsdCents?: number) =>
+    postJson(`/billing/admin/payments/${encodeURIComponent(paymentId)}/refund`,
+      amountUsdCents === undefined ? { reason } : { reason, amount_usd_cents: amountUsdCents },
+      validatePayment, csrfToken),
+  billingResendVerification: (csrfToken: string) =>
+    postJson('/billing/email/resend', {}, validateVerificationDelivery, csrfToken),
   billingAdminWithdrawals: () => getJson('/billing/admin/withdrawals', (value) => {
     if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid withdrawals');
     return value.items.map(validateWithdrawal);

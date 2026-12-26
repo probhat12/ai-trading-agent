@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import type { AuditEntry, AuthUser } from '../api/contracts';
 import { useAuth } from '../auth/AuthContext';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
+import { GuestLock } from '../components/GuestPanel';
 import { BillingAdminPanel } from './BillingAdminPanel';
 
 const timestamp = (value: string) => new Date(value).toLocaleString();
@@ -67,7 +68,11 @@ export function AdminPage() {
     }
   }
 
-  if (auth.user?.role !== 'admin') {
+  if (!auth.user) {
+    return <section className="page-content"><div className="page-heading"><div><span className="eyebrow">Administration</span><h1>Administrator access required</h1></div></div>
+      <GuestLock title="Sign up / Log in for administrator access." detail="Only an active administrator can manage accounts and view the audit log." /></section>;
+  }
+  if (auth.user.role !== 'admin') {
     return <section className="page-content"><div className="page-heading"><div><span className="eyebrow">Administration</span><h1>Administrator access required</h1></div></div>
       <EmptyState title="This workspace is restricted" detail="Only an active administrator can manage accounts and view the audit log." /></section>;
   }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { DashboardPage } from '../pages/DashboardPage';
 import { PredictionsPage } from '../pages/PredictionsPage';
@@ -13,7 +13,9 @@ import { AdminPage } from '../pages/AdminPage';
 import { PublicHomePage } from '../pages/PublicHomePage';
 import { PricingPage } from '../pages/PricingPage';
 import { RegisterPage } from '../pages/RegisterPage';
+import { VerifyEmailPage } from '../pages/VerifyEmailPage';
 import { BillingPage } from '../pages/BillingPage';
+import { ReferralPage } from '../pages/ReferralPage';
 import { navigation } from './navigation';
 import { AuthProvider, useAuth } from '../auth/AuthContext';
 import { LoginPage } from '../auth/LoginPage';
@@ -21,8 +23,6 @@ import { BRAND_NAME, BRAND_TAGLINE, BrandLockup, BrandMark } from '../components
 import { ThemeSelector } from '../components/ThemeSelector';
 import { ThemeProvider } from '../theme/ThemeContext';
 
-// The chart page is the only consumer of lightweight-charts, so it is split
-// into its own chunk and fetched only when the route is opened.
 const ChartsPage = lazy(() => import('../pages/ChartsPage').then((module) => ({ default: module.ChartsPage })));
 
 function Glyph({ name }: { name: string }) {
@@ -42,11 +42,12 @@ function Glyph({ name }: { name: string }) {
   return <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name] ?? paths.grid} /></svg>;
 }
 
-function SidebarNav({ mobile = false }: { mobile?: boolean }) {
-  const auth = useAuth();
-  const items = navigation.filter((item) =>
-    (!('adminOnly' in item && item.adminOnly) || auth.user?.role === 'admin')
-    && !(mobile && item.to === '/scanner'));
+function visibleNavigation(role: string | undefined) {
+  return navigation.filter((item) => !('adminOnly' in item && item.adminOnly) || role === 'admin');
+}
+
+function SidebarNav({ role }: { role: string | undefined }) {
+  const items = visibleNavigation(role);
   return <nav className="sidebar-nav" aria-label="Primary navigation">
     {items.map((item) => <NavLink key={item.to} to={item.to} end={item.to === '/'} className={({ isActive }) => `nav-link${isActive ? ' is-active' : ''}`}>
       <Glyph name={item.icon} /><span>{item.label}</span>
@@ -54,44 +55,49 @@ function SidebarNav({ mobile = false }: { mobile?: boolean }) {
   </nav>;
 }
 
+const MOBILE_PRIMARY = ['/', '/charts', '/signals', '/predictions'];
+
+function MobileNav({ role, onMore }: { role: string | undefined; onMore: () => void }) {
+  const location = useLocation();
+  const items = visibleNavigation(role);
+  const primary = MOBILE_PRIMARY.map((path) => items.find((item) => item.to === path)).filter((item): item is typeof items[number] => Boolean(item));
+  const moreActive = !MOBILE_PRIMARY.includes(location.pathname);
+  return <nav className="mobile-nav" aria-label="Primary navigation mobile">
+    <div className="sidebar-nav mobile-nav-row">
+      {primary.map((item) => <NavLink key={item.to} to={item.to} end={item.to === '/'} className={({ isActive }) => `nav-link${isActive ? ' is-active' : ''}`}>
+        <Glyph name={item.icon} /><span>{item.shortLabel}</span>
+      </NavLink>)}
+      <button type="button" className={`nav-link${moreActive ? ' is-active' : ''}`} onClick={onMore} aria-label="More navigation" aria-haspopup="dialog">
+        <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></svg>
+        <span>More</span>
+      </button>
+    </div>
+  </nav>;
+}
+
+function MobileMoreMenu({ role, onClose }: { role: string | undefined; onClose: () => void }) {
+  const items = visibleNavigation(role);
+  return <div className="mobile-more-backdrop" onClick={onClose}>
+    <nav className="mobile-more-sheet" aria-label="All navigation" onClick={(event) => event.stopPropagation()}>
+      <div className="mobile-more-head"><div><span className="eyebrow">EXPLORE BANKRUPT AI</span><strong>All sections</strong></div>
+        <button type="button" className="button button-subtle" onClick={onClose}>Close</button></div>
+      <div className="mobile-more-grid">
+        {items.map((item) => <NavLink key={item.to} to={item.to} end={item.to === '/'} onClick={onClose}
+          className={({ isActive }) => `mobile-more-item${isActive ? ' is-active' : ''}`}>
+          <Glyph name={item.icon} /><span>{item.label}</span>
+        </NavLink>)}
+      </div>
+    </nav>
+  </div>;
+}
+
 function pageTitle(path: string) {
-  const page = navigation.find((item) => item.to === path || (item.to === '/signals' && path.startsWith('/signals/')));
-  return page?.label ?? 'Dashboard';
+  const page = navigation.find((item) => item.to === path || (item.to === '/signals' && path.startsWith('/signals/')) || (item.to === '/market' && path === '/market'));
+  return page?.label ?? (path === '/login' ? 'Sign in' : path === '/register' ? 'Create account' : 'Dashboard');
 }
 
 export function App() {
   return <ThemeProvider><AuthProvider><AuthenticatedApp /></AuthProvider></ThemeProvider>;
-}
-
-function PublicApp() {
-  return <div className="app-frame">
-    <main className="main-area">
-      <header className="topbar">
-        <a className="brand" href="/" aria-label={`${BRAND_NAME} home`}><BrandLockup /></a>
-        <div className="topbar-right">
-          <nav className="public-nav" aria-label="Public navigation">
-            <NavLink to="/" end className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Market overview</NavLink>
-            <NavLink to="/charts" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Charts</NavLink>
-            <NavLink to="/pricing" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Pricing</NavLink>
-            <NavLink to="/register" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Create account</NavLink>
-            <NavLink to="/login" className={({ isActive }) => `nav-link public-nav-link${isActive ? ' is-active' : ''}`}>Sign in</NavLink>
-          </nav>
-          <ThemeSelector />
-        </div>
-      </header>
-      <Suspense fallback={<p className="page-loading" role="status">Loading charts…</p>}>
-        <Routes>
-          <Route path="/" element={<PublicHomePage />} />
-          <Route path="/charts" element={<ChartsPage />} />
-          <Route path="/pricing" element={<PricingPage />} />
-          <Route path="/register" element={<RegisterPage />} />
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="*" element={<LoginPage />} />
-        </Routes>
-      </Suspense>
-      <footer className="page-footer"><span><strong className="footer-brand">{BRAND_NAME}</strong> · {BRAND_TAGLINE}</span><span>Signals are informational analysis, not trading instructions. Market prices may be indicative or delayed.</span></footer>
-    </main>
-  </div>;
 }
 
 function AuthenticatedApp() {
@@ -99,16 +105,19 @@ function AuthenticatedApp() {
   const title = pageTitle(location.pathname);
   const auth = useAuth();
   const [logoutError, setLogoutError] = useState<string | null>(null);
-  if (auth.checking) return <main className="auth-page"><p role="status">Checking secure session…</p></main>;
-  if (auth.unavailable) return <main className="auth-page"><section className="auth-card"><h1>Sign-in service unavailable</h1><p>{auth.unavailable}</p><button className="button" onClick={auth.refresh}>Retry</button></section></main>;
-  if (!auth.user) return <PublicApp />;
-  return <div className="app-frame">
+  const [moreOpen, setMoreOpen] = useState(false);
+  useEffect(() => { setMoreOpen(false); }, [location.pathname]);
+
+  if (auth.checking) return <main className="auth-page boot-state"><section className="auth-card"><div className="auth-brand"><BrandLockup /></div><p role="status">Checking secure session…</p></section></main>;
+  if (auth.unavailable) return <main className="auth-page"><section className="auth-card"><div className="auth-brand"><BrandLockup /></div><h1>Sign-in service unavailable</h1><p>{auth.unavailable}</p><button className="button button-primary" onClick={auth.refresh}>Retry</button></section></main>;
+
+  const signedIn = Boolean(auth.user);
+  const role = auth.user?.role;
+  return <div className={`app-frame${signedIn ? '' : ' is-guest'}`}>
     <aside className="sidebar">
-      <a className="brand" href="/" aria-label={`${BRAND_NAME} home`}>
-        <BrandLockup />
-      </a>
+      <a className="brand" href="/" aria-label={`${BRAND_NAME} home`}><BrandLockup /></a>
       <div className="workspace-label">WORKSPACE</div>
-      <SidebarNav />
+      <SidebarNav role={role} />
       <div className="sidebar-bottom">
         <div className="analysis-note"><span className="note-icon">◈</span><div><strong>Analysis only</strong><small>No trading or account access</small></div></div>
         <span className="sidebar-version">{BRAND_NAME} <span>·</span> 0.1</span>
@@ -117,29 +126,44 @@ function AuthenticatedApp() {
     <main className="main-area">
       <header className="topbar">
         <div className="mobile-brand"><BrandMark /><strong>BANKRUPT <em>AI</em></strong></div>
-        <div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-sep">/</span><strong>{title}</strong></div>
-        <div className="topbar-right"><ThemeSelector /><span className="local-badge"><span className="status-dot" />{auth.user.username}</span><span className="analysis-badge">READ ONLY</span><button className="button button-subtle auth-logout" onClick={() => { setLogoutError(null); void auth.logout().catch((error: unknown) => setLogoutError(error instanceof Error ? error.message : 'Sign-out failed.')); }}>Sign out</button></div>
+        <div className="breadcrumb"><span>{signedIn ? 'Workspace' : 'Public'}</span><span className="breadcrumb-sep">/</span><strong>{title}</strong></div>
+        <div className="topbar-right">
+          <ThemeSelector />
+          {signedIn ? <>
+            <span className="local-badge"><span className="status-dot" />{auth.user?.username}</span>
+            <span className="analysis-badge">READ ONLY</span>
+            <button className="button button-subtle auth-logout" onClick={() => { setLogoutError(null); void auth.logout().catch((error: unknown) => setLogoutError(error instanceof Error ? error.message : 'Sign-out failed.')); }}>Sign out</button>
+          </> : <>
+            <NavLink className="button button-subtle topbar-auth-link" to="/login">Sign in</NavLink>
+            <NavLink className="button button-primary topbar-auth-link" to="/register">Sign up</NavLink>
+          </>}
+        </div>
       </header>
-      <div className="mobile-nav"><SidebarNav mobile /></div>
+      <MobileNav role={role} onMore={() => setMoreOpen(true)} />
+      {moreOpen && <MobileMoreMenu role={role} onClose={() => setMoreOpen(false)} />}
       {logoutError && <p className="auth-inline-error" role="alert">{logoutError}</p>}
-      <Suspense fallback={<p className="page-loading" role="status">Loading charts…</p>}>
-      <Routes>
-        <Route path="/" element={<DashboardPage />} />
-        <Route path="/charts" element={<ChartsPage />} />
-        <Route path="/predictions" element={<PredictionsPage />} />
-        <Route path="/scanner" element={<ScannerPage />} />
-        <Route path="/signals" element={<SignalsPage />} />
-        <Route path="/signals/:signalId" element={<SignalDetailPage />} />
-        <Route path="/news" element={<NewsPage />} />
-        <Route path="/analytics" element={<AnalyticsPage />} />
-        <Route path="/billing" element={<BillingPage />} />
-        <Route path="/pricing" element={<PricingPage />} />
-        <Route path="/whales" element={<WhalesPage />} />
-        <Route path="/perpetuals" element={<PerpetualsPage />} />
-        <Route path="/admin" element={<AdminPage />} />
-        <Route path="/login" element={<Navigate to="/" replace />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+      <Suspense fallback={<p className="page-loading" role="status">Loading page…</p>}>
+        <Routes>
+          <Route path="/" element={<DashboardPage />} />
+          <Route path="/market" element={<PublicHomePage />} />
+          <Route path="/charts" element={<ChartsPage />} />
+          <Route path="/predictions" element={<PredictionsPage />} />
+          <Route path="/scanner" element={<ScannerPage />} />
+          <Route path="/signals" element={<SignalsPage />} />
+          <Route path="/signals/:signalId" element={<SignalDetailPage />} />
+          <Route path="/news" element={<NewsPage />} />
+          <Route path="/analytics" element={<AnalyticsPage />} />
+          <Route path="/billing" element={<BillingPage />} />
+          <Route path="/referral" element={<ReferralPage />} />
+          <Route path="/verify-email" element={<VerifyEmailPage />} />
+          <Route path="/pricing" element={<PricingPage />} />
+          <Route path="/whales" element={<WhalesPage />} />
+          <Route path="/perpetuals" element={<PerpetualsPage />} />
+          <Route path="/admin" element={<AdminPage />} />
+          <Route path="/login" element={signedIn ? <Navigate to="/" replace /> : <LoginPage />} />
+          <Route path="/register" element={signedIn ? <Navigate to="/" replace /> : <RegisterPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
       </Suspense>
       <footer className="page-footer"><span><strong className="footer-brand">{BRAND_NAME}</strong> · {BRAND_TAGLINE}</span><span>Signals are informational analysis, not trading instructions. Market prices may be indicative or delayed.</span></footer>
     </main>

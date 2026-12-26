@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { ApiError, api } from '../api/client';
 import type { Decision, SignalRecord, SignalScanDiagnostics, SignalStatus } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { SignalHistoryCard } from '../components/SignalHistoryCard';
 
@@ -57,6 +60,8 @@ function ScanDiagnostics({ diagnostics, error }: { diagnostics: SignalScanDiagno
 }
 
 export function SignalsPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [view, setView] = useState<'live' | 'history'>('live');
   const [direction, setDirection] = useState<Exclude<Decision, 'WAIT'> | ''>('');
   const [status, setStatus] = useState<SignalStatus | ''>('');
@@ -88,6 +93,7 @@ export function SignalsPage() {
   }), [direction, fromDate, marketType, pageIndex, status, symbol, untilDate, view]);
 
   useEffect(() => {
+    if (guest) { setRecords(null); setTotal(0); setLoading(false); setError(null); return; }
     if (invalidDates) { setRecords(null); setLoading(false); setError(null); return; }
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -104,9 +110,10 @@ export function SignalsPage() {
       });
     }, symbol.trim() ? 250 : 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [invalidDates, query, refreshKey]);
+  }, [guest, invalidDates, query, refreshKey]);
 
   useEffect(() => {
+    if (guest) { setDiagnostics(null); setDiagnosticsError(null); return; }
     const controller = new AbortController();
     setDiagnosticsError(null);
     void api.signalDiagnostics({ signal: controller.signal }).then((value) => {
@@ -115,7 +122,7 @@ export function SignalsPage() {
       if (!controller.signal.aborted && !(reason instanceof ApiError && reason.kind === 'aborted')) setDiagnosticsError(reason);
     });
     return () => controller.abort();
-  }, [refreshKey]);
+  }, [guest, refreshKey]);
 
   const updateFilter = (apply: () => void) => {
     apply();
@@ -134,8 +141,21 @@ export function SignalsPage() {
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const offline = error instanceof ApiError && error.kind === 'offline';
 
+  if (guest) return <section className="page-content">
+    <div className="page-heading"><div><span className="eyebrow">SIGNAL WORKSPACE <span className="eyebrow-line" /></span><h1>Latest signals</h1>
+      <p>Qualified BUY and SELL setups with a complete entry, stop-loss, take-profit and risk/reward plan. WAIT evaluations stay in diagnostics.</p></div>
+      <div className="heading-actions"><Link className="button" to="/register">Start free trial</Link></div></div>
+    <GuestLock title="Sign up / Log in to access live signals."
+      detail="Live signals, historical setups, stops, targets and scan diagnostics are available to signed-in members with an active trial or subscription. Public charts and market data stay open." />
+    <div className="guest-preview-grid">
+      <section className="panel guest-preview-card"><span className="eyebrow">LIVE SIGNALS</span><h2>Actionable setups</h2><p>Current qualified setups with entry zones, stop-loss, targets and reward-to-risk context.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">HISTORY</span><h2>Signal archive</h2><p>Closed, expired and invalidated setups with append-only lifecycle records for review.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">DIAGNOSTICS</span><h2>Entry conditions</h2><p>Aggregate scanner results show why candidates passed or failed without exposing trade instructions.</p><span className="tag tone-warn">MEMBERS</span></section>
+    </div>
+  </section>;
+
   return <section className="page-content">
-    <div className="page-heading"><div><span className="eyebrow">SIGNAL WORKSPACE <span className="eyebrow-line" /></span><h1>Signals</h1><p>Qualified BUY and SELL setups with a complete entry, stop-loss, take-profit and risk/reward plan. WAIT evaluations stay in diagnostics.</p></div><div className="heading-actions"><button className="button button-refresh" onClick={() => setRefreshKey((n) => n + 1)} disabled={loading}><span className={loading ? 'refresh-icon is-spinning' : 'refresh-icon'} aria-hidden="true">↻</span>Refresh</button></div></div>
+    <div className="page-heading"><div><span className="eyebrow">SIGNAL WORKSPACE <span className="eyebrow-line" /></span><h1>Latest signals</h1><p>Qualified BUY and SELL setups with a complete entry, stop-loss, take-profit and risk/reward plan. WAIT evaluations stay in diagnostics.</p></div><div className="heading-actions"><button className="button button-refresh" onClick={() => setRefreshKey((n) => n + 1)} disabled={loading}><span className={loading ? 'refresh-icon is-spinning' : 'refresh-icon'} aria-hidden="true">↻</span>Refresh</button></div></div>
     <div className="signal-view-tabs" role="tablist" aria-label="Signal views">
       {VIEWS.map((item) => <button key={item.key} type="button" role="tab" aria-selected={view === item.key}
         className={`button ${view === item.key ? 'is-active' : ''}`} onClick={() => changeView(item.key)}>{item.label}</button>)}

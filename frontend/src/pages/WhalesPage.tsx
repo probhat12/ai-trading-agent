@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api/client';
 import type { WhaleEvent, WhaleEventKind, WhaleExchange, WhaleHealth, WhalePosition, WhaleStorage, WhaleTradeSummary, WhaleWallet } from '../api/contracts';
-import { useAuth } from '../auth/AuthContext';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
 const money = (value: number | null) => value === null ? 'Unavailable' : new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(value);
 const timestamp = (value: string) => new Date(value).toLocaleString();
 
 export function WhalesPage() {
-  const auth = useAuth();
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [health, setHealth] = useState<{ enabled: boolean; availability: string; last_error_type: string | null; items: WhaleHealth[]; min_trade_usd?: number; auto_prune?: boolean; storage?: WhaleStorage['status'] } | null>(null);
   const [storage, setStorage] = useState<WhaleStorage | null>(null);
   const [summaries, setSummaries] = useState<WhaleTradeSummary[]>([]);
@@ -33,6 +35,7 @@ export function WhalesPage() {
 
   const reload = useCallback(() => setRefresh((n) => n + 1), []);
   useEffect(() => {
+    if (guest) { setLoading(false); return; }
     let active = true;
     setLoading(true); setError(null);
     Promise.all([api.whaleHealth(), api.whaleEvents({ exchange: exchange || undefined, event_kind: kind || undefined,
@@ -43,23 +46,34 @@ export function WhalesPage() {
       .catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : 'Whale intelligence could not be loaded.'); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [exchange, kind, walletFilter, instrumentFilter, alertsOnly, offset, refresh]);
+  }, [guest, exchange, kind, walletFilter, instrumentFilter, alertsOnly, offset, refresh]);
   useEffect(() => { const timer = window.setInterval(reload, 60_000); return () => window.clearInterval(timer); }, [reload]);
 
   async function addWallet(event: FormEvent) {
     event.preventDefault(); setSaving(true); setFormError(null);
     try {
-      if (!auth.csrfToken) throw new Error('Your session expired. Sign in again.');
+      if (!auth?.csrfToken) throw new Error('Your session expired. Sign in again.');
       await api.addWhaleWallet({ exchange: newExchange, address: newAddress.trim(), label: newLabel.trim() || undefined }, auth.csrfToken);
       setNewAddress(''); setNewLabel(''); reload();
     } catch (reason) { setFormError(reason instanceof Error ? reason.message : 'Wallet could not be added.'); }
     finally { setSaving(false); }
   }
   async function toggleWallet(item: WhaleWallet) {
-    if (!auth.csrfToken) return;
+    if (!auth?.csrfToken) return;
     try { await api.setWhaleWalletActive(item.wallet_id, !item.active, auth.csrfToken); reload(); }
     catch (reason) { setFormError(reason instanceof Error ? reason.message : 'Wallet could not be updated.'); }
   }
+
+  if (guest) return <section className="page-content whale-page">
+    <div className="page-heading"><div><span className="eyebrow">PUBLIC EXCHANGE DATA <span className="eyebrow-line" /></span><h1>Whale intelligence</h1><p>Read-only trade activity and exchange-reported positions for tracked accounts.</p></div></div>
+    <div className="guest-preview-grid">
+      <section className="panel guest-preview-card"><span className="eyebrow">HYPERLIQUID</span><h2>Large trades and positions</h2><p>Public trade activity, position changes and liquidation context for tracked accounts.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">LIGHTER</span><h2>Exchange-reported activity</h2><p>Read-only public market data with source, timing and quality labels.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">TRACKED WALLETS</span><h2>Whale watchlists</h2><p>Monitor public wallets and keep a focused view of large-market activity.</p><span className="tag tone-warn">MEMBERS</span></section>
+    </div>
+    <GuestLock title="Sign up / Log in to unlock whale intelligence."
+      detail="Whale events, verified positions, tracked wallets and advanced analytics are available to signed-in members with an active trial or subscription. Some wallet management actions remain administrator-only." />
+  </section>;
 
   return <section className="page-content whale-page">
     <div className="page-heading"><div><span className="eyebrow">PUBLIC EXCHANGE DATA <span className="eyebrow-line" /></span><h1>Whale intelligence</h1><p>Read-only trade activity and exchange-reported positions for tracked accounts.</p></div>
@@ -100,8 +114,8 @@ export function WhalesPage() {
           {!positions.length ? <p className="whale-muted">No verified positions are stored yet.</p> : <div className="whale-position-list">{positions.slice(0, 30).map((p) => <div className="whale-position" key={`${p.exchange}:${p.wallet}:${p.instrument}`}><div><strong>{p.instrument} <i className={p.direction}>{p.direction}</i></strong><small>{p.exchange} · {p.wallet}</small></div><span><small>NOTIONAL</small>{money(p.notional_usd)}<small>SIZE {p.size} units</small></span><span><small>LEVERAGE</small>{p.leverage === null ? 'Unavailable — position data not available.' : `${p.leverage}x`}</span><span><small>ESTIMATED MARGIN</small>{p.estimated_margin_usd === null ? 'Unavailable — position data not available.' : money(p.estimated_margin_usd)}</span><span><small>AS OF</small>{timestamp(p.observed_at)}</span></div>)}</div>}
         </section>
         <section className="panel"><div className="whale-panel-heading"><h2>Tracked wallets</h2><span>{wallets.length}</span></div>
-          {auth.user?.role === 'admin' && <form className="whale-wallet-form" onSubmit={(e) => void addWallet(e)}><select aria-label="Wallet exchange" value={newExchange} onChange={(e) => setNewExchange(e.target.value as WhaleExchange)}><option value="hyperliquid">Hyperliquid</option><option value="lighter">Lighter</option></select><input aria-label="Wallet address" value={newAddress} onChange={(e) => setNewAddress(e.target.value)} placeholder="Public address or account ID" required /><input aria-label="Wallet label" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder="Optional label" maxLength={100} /><button className="button" disabled={saving}>Track account</button>{formError && <p role="alert" className="filter-validation">{formError}</p>}</form>}
-          {!wallets.length ? <p className="whale-muted">No tracked accounts.</p> : <div className="whale-wallet-list">{wallets.map((w) => <div className="whale-wallet" key={w.wallet_id}><div><strong>{w.label || w.exchange}</strong><code>{w.address}</code></div><span className={w.active ? 'tone-good-text' : 'whale-muted'}>{w.active ? 'Active' : 'Paused'}</span>{auth.user?.role === 'admin' && <button className="button button-subtle" onClick={() => void toggleWallet(w)}>{w.active ? 'Pause' : 'Resume'}</button>}</div>)}</div>}
+          {auth?.user?.role === 'admin' && <form className="whale-wallet-form" onSubmit={(e) => void addWallet(e)}><select aria-label="Wallet exchange" value={newExchange} onChange={(e) => setNewExchange(e.target.value as WhaleExchange)}><option value="hyperliquid">Hyperliquid</option><option value="lighter">Lighter</option></select><input aria-label="Wallet address" value={newAddress} onChange={(e) => setNewAddress(e.target.value)} placeholder="Public address or account ID" required /><input aria-label="Wallet label" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder="Optional label" maxLength={100} /><button className="button" disabled={saving}>Track account</button>{formError && <p role="alert" className="filter-validation">{formError}</p>}</form>}
+          {!wallets.length ? <p className="whale-muted">No tracked accounts.</p> : <div className="whale-wallet-list">{wallets.map((w) => <div className="whale-wallet" key={w.wallet_id}><div><strong>{w.label || w.exchange}</strong><code>{w.address}</code></div><span className={w.active ? 'tone-good-text' : 'whale-muted'}>{w.active ? 'Active' : 'Paused'}</span>{auth?.user?.role === 'admin' && <button className="button button-subtle" onClick={() => void toggleWallet(w)}>{w.active ? 'Pause' : 'Resume'}</button>}</div>)}</div>}
         </section>
       </aside>
     </div>

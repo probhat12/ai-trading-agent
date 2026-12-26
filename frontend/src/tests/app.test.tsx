@@ -97,7 +97,7 @@ describe('dashboard foundation routes and states', () => {
     renderAt();
     await screen.findAllByRole('link', { name: 'Signals' });
     fireEvent.click(screen.getAllByRole('link', { name: 'Signals' })[0]!);
-    expect(await screen.findByRole('heading', { name: 'Signals' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Latest signals' })).toBeInTheDocument();
     expect(await screen.findByText('No actionable signals right now. Market conditions do not meet entry criteria.')).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('link', { name: 'News' })[0]!);
     expect(await screen.findByRole('heading', { name: 'News intelligence' })).toBeInTheDocument();
@@ -177,8 +177,11 @@ describe('dashboard foundation routes and states', () => {
     mocks.signals.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
     mocks.marketStatus.mockResolvedValue({ items: [] });
     mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
+    let resolveQuotes: (value: { checked_at: string; items: [] }) => void = () => {};
+    mocks.marketQuotes.mockReturnValue(new Promise((resolve) => { resolveQuotes = resolve; }));
     renderAt();
     expect(await screen.findByText('Connecting to market services')).toBeInTheDocument();
+    resolveQuotes({ checked_at: '2026-01-01T00:00:02Z', items: [] });
     expect(await screen.findByText('No actionable signals right now. Market conditions do not meet entry criteria.')).toBeInTheDocument();
   });
 
@@ -302,15 +305,41 @@ describe('dashboard foundation routes and states', () => {
     expect(await screen.findByText('ABC/USDT')).toBeInTheDocument();
   });
 
-  it('shows public market overview without a session and keeps protected paths behind sign-in', async () => {
+  it('shows the full guest shell, public market data and locked signals without calling protected APIs', async () => {
     setDashboardDefaults();
     mocks.authSession.mockResolvedValue({ user: null, csrf_token: null, expires_at: null });
     const { unmount } = renderAt('/');
+    expect(await screen.findByRole('heading', { name: 'Dashboard' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Sign up / Log in to access live signals.' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Primary navigation' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: 'Sign up' }).length).toBeGreaterThan(0);
+    expect(mocks.latestSignals).not.toHaveBeenCalled();
+    expect(mocks.signals).not.toHaveBeenCalled();
+    expect(mocks.signalDiagnostics).not.toHaveBeenCalled();
+    expect(mocks.marketQuotes).toHaveBeenCalled();
+    unmount();
+    renderAt('/market');
     expect(await screen.findByRole('heading', { name: 'Market overview' }, { timeout: 5000 })).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: /Sign in to/ })).not.toBeInTheDocument();
     unmount();
     renderAt('/signals');
-    expect(await screen.findByRole('heading', { name: /Sign in to/ }, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Sign up / Log in to access live signals.' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(mocks.signals).not.toHaveBeenCalled();
+    unmount();
+    renderAt('/predictions');
+    expect(await screen.findByRole('heading', { name: 'Sign up / Log in to unlock market predictions.' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(mocks.predictions).not.toHaveBeenCalled();
+  });
+
+  it('keeps the same shell and dashboard after sign out', async () => {
+    setDashboardDefaults();
+    renderAt('/');
+    expect(await screen.findByRole('heading', { name: 'Dashboard' }, { timeout: 5000 })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByRole('link', { name: 'Sign in' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Primary navigation' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Sign up / Log in to access live signals.' })).toBeInTheDocument();
   });
 
   it('shows the sign-in form when no session exists and opens the workspace after login', async () => {

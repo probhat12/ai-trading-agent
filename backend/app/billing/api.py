@@ -66,6 +66,33 @@ class WithdrawalPayoutPayload(BaseModel):
     note: str | None = Field(None, max_length=500)
 
 
+class ReferralDecisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str | None = Field(None, max_length=500)
+
+
+class CommissionDecisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str | None = Field(None, max_length=500)
+
+
+class CommissionReversePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class PaymentRefundPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(min_length=3, max_length=500)
+    amount_usd_cents: int | None = Field(None, gt=0, le=10_000_00)
+
+
+class ResendVerificationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str | None = Field(None, max_length=254)
+    reason: str | None = Field(None, max_length=100)
+
+
 @router.get("/plans")
 async def plans():
     """Public plan facts. No account, price or entitlement detail is exposed."""
@@ -165,8 +192,9 @@ async def btcpay_webhook(request: Request):
     if outcome in {"verified", "duplicate", "already_verified"}:
         _audit(request, "billing.webhook.accepted", target=result.get("user_id"),
                detail=f"outcome={outcome}")
-    elif outcome == "unknown_payment":
-        _audit(request, "billing.webhook.rejected", detail="unknown_payment")
+    elif outcome in {"unknown_payment", "invalid_payment_terms", "ineligible_payment",
+                     "refunded_payment"}:
+        _audit(request, "billing.webhook.rejected", detail=outcome)
     return {"ok": outcome in {"verified", "duplicate", "already_verified"},
             "outcome": outcome}
 
@@ -190,6 +218,23 @@ async def request_withdrawal(payload: WithdrawalCreatePayload, request: Request)
 
 
 # ------------------------------------------------------------------- admin
+@router.post("/email/resend")
+async def resend_verification(request: Request, payload: ResendVerificationPayload | None = None):
+    """Re-send the verification link for the signed-in account with a cooldown."""
+    user = user_from_request(request)
+    service = _service(request)
+    try:
+        result = await asyncio.to_thread(service.send_verification_email,
+                                         user.user_id, resend=True)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(429 if "Wait" in str(exc) else 409, str(exc)) from exc
+    _audit(request, "billing.email.verification_resent", actor=user.username,
+           target=user.user_id, detail=f"delivery={result.get('delivery')}")
+    return result
+
+
 @router.get("/admin/payments")
 async def admin_payments(request: Request, limit: int = 100):
     require_admin(request)
@@ -198,10 +243,117 @@ async def admin_payments(request: Request, limit: int = 100):
 
 
 @router.get("/admin/commissions")
-async def admin_commissions(request: Request, limit: int = 100):
+async def admin_commissions(request: Request, limit: int = 100, status: str | None = None):
     require_admin(request)
     service = _service(request)
-    return {"items": await asyncio.to_thread(service.repository.list_commissions, limit=limit)}
+    return {"items": await asyncio.to_thread(service.repository.list_commissions,
+                                            limit=limit, status=status)}
+
+
+@router.get("/admin/referrals")
+async def admin_referrals(request: Request, limit: int = 100, status: str | None = None):
+    require_admin(request)
+    service = _service(request)
+    return {"items": await asyncio.to_thread(service.repository.list_referrals_for_review,
+                                            limit=limit, status=status)}
+
+
+@router.post("/admin/referrals/{referral_id}/confirm")
+async def confirm_referral(referral_id: str, payload: ReferralDecisionPayload,
+                           request: Request):
+    return await _decide_referral(referral_id, payload, request, approve=True)
+
+
+@router.post("/admin/referrals/{referral_id}/reject")
+async def reject_referral(referral_id: str, payload: ReferralDecisionPayload,
+                          request: Request):
+    return await _decide_referral(referral_id, payload, request, approve=False)
+
+
+async def _decide_referral(referral_id: str, payload: ReferralDecisionPayload,
+                           request: Request, *, approve: bool) -> dict:
+    admin = require_admin(request)
+    service = _service(request)
+    try:
+        referral = await asyncio.to_thread(
+            service.repository.review_referral, referral_id,
+            approve=approve, admin=admin.username, note=payload.note)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    _audit(request, "billing.referral.confirmed" if approve else "billing.referral.rejected",
+           actor=admin.username, target=referral["referred_user_id"], detail=referral_id)
+    return referral
+
+
+@router.post("/admin/commissions/{commission_id}/approve")
+async def approve_commission(commission_id: str, payload: CommissionDecisionPayload,
+                             request: Request):
+    return await _decide_commission(commission_id, payload, request, approve=True)
+
+
+@router.post("/admin/commissions/{commission_id}/reject")
+async def reject_commission(commission_id: str, payload: CommissionDecisionPayload,
+                            request: Request):
+    return await _decide_commission(commission_id, payload, request, approve=False)
+
+
+async def _decide_commission(commission_id: str, payload: CommissionDecisionPayload,
+                             request: Request, *, approve: bool) -> dict:
+    admin = require_admin(request)
+    service = _service(request)
+    try:
+        commission = await asyncio.to_thread(
+            service.repository.decide_commission, commission_id,
+            approve=approve, admin=admin.username, reason=payload.reason)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    _audit(request, "billing.commission.approved" if approve else "billing.commission.rejected",
+           actor=admin.username, target=commission["referrer_user_id"], detail=commission_id)
+    return commission
+
+
+@router.post("/admin/commissions/{commission_id}/reverse")
+async def reverse_commission(commission_id: str, payload: CommissionReversePayload,
+                             request: Request):
+    admin = require_admin(request)
+    service = _service(request)
+    try:
+        commission = await asyncio.to_thread(
+            service.repository.reverse_commission, commission_id,
+            admin=admin.username, reason=payload.reason)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    _audit(request, "billing.commission.reversed", actor=admin.username,
+           target=commission["referrer_user_id"],
+           detail=f"{commission_id} reason={payload.reason}")
+    return commission
+
+
+@router.post("/admin/payments/{payment_id}/refund")
+async def refund_payment(payment_id: str, payload: PaymentRefundPayload, request: Request):
+    admin = require_admin(request)
+    service = _service(request)
+    try:
+        payment = await asyncio.to_thread(
+            service.repository.refund_payment, payment_id,
+            admin=admin.username, reason=payload.reason,
+            amount_usd_cents=payload.amount_usd_cents)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    full = payment["refunded_usd_cents"] >= payment["amount_usd_cents"]
+    _audit(request, "billing.payment.refunded", actor=admin.username,
+           target=payment["user_id"],
+           detail=(f"{payment_id} kind={'full' if full else 'partial'} "
+                   f"amount={payment['refunded_usd_cents']} reason={payload.reason}"))
+    return payment
 
 
 @router.get("/admin/withdrawals")

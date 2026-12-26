@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { PerpCandidateAssessment, PerpCompareResponse, PerpContractDetail, PerpFeatureRow, PerpMoversResponse, PerpProviderHealth } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
+import { GuestMarketOverview } from '../components/GuestMarketOverview';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
 const TABS: { key: string; label: string }[] = [
@@ -190,6 +193,8 @@ function CandidatePanel({ assessment }: { assessment: PerpCandidateAssessment })
 }
 
 export function PerpetualsPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [movers, setMovers] = useState<PerpMoversResponse | null>(null);
   const [providers, setProviders] = useState<PerpProviderHealth[]>([]);
   const [compare, setCompare] = useState<PerpCompareResponse | null>(null);
@@ -206,6 +211,7 @@ export function PerpetualsPage() {
 
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
   useEffect(() => {
+    if (guest) { setLoading(false); return; }
     let active = true;
     setLoading(true); setError(null);
     Promise.all([api.perpMovers(20), api.perpExchanges(), api.perpCompare()])
@@ -218,10 +224,10 @@ export function PerpetualsPage() {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [refresh]);
+  }, [guest, refresh]);
 
   useEffect(() => {
-    if (!selected) {
+    if (guest || !selected) {
       setDetail(null); setCandidate(null); setCandidateError(null);
       return;
     }
@@ -241,7 +247,18 @@ export function PerpetualsPage() {
       })
       .finally(() => { if (active) setCandidateLoading(false); });
     return () => { active = false; };
-  }, [selected]);
+  }, [guest, selected]);
+
+  if (guest) return <section className="page-content">
+    <div className="page-heading">
+      <div><span className="eyebrow">PERPETUAL FUTURES INTELLIGENCE <span className="eyebrow-line" /></span>
+        <h1>Perpetual discovery</h1>
+        <p>Dynamic opportunities across Binance, Bybit, OKX and Hyperliquid public perpetual markets. Research context only, not trade signals.</p></div>
+    </div>
+    <GuestMarketOverview />
+    <GuestLock title="Sign up / Log in to unlock perpetual analytics."
+      detail="Funding, open interest, liquidation metrics, exchange comparison, contract detail and candidate assessment are available to signed-in members with an active trial or subscription. Public market overview remains visible." />
+  </section>;
 
   const rows: PerpFeatureRow[] = movers?.rankings[tab] ?? [];
   const comparableGroups = (compare?.groups ?? []).filter((group) => group.comparable)

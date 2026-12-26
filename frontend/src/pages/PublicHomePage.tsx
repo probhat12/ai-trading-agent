@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiError } from '../api/client';
 import type { Instrument, MarketCollectionResponse, MarketMover, MarketMovers, MarketSnapshot, Quote } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
 import { EmptyState, LoadingState } from '../components/States';
 
 const QUOTE_SYMBOLS = ['BTC/USDT', 'ETH/USDT', 'EUR/USD', 'GBP/USD', 'XAUT/USDT', 'XAG/USD'];
@@ -72,6 +73,7 @@ function SnapshotPrice({ instrument, snapshot }: { instrument: Instrument; snaps
 }
 
 export function PublicHomePage() {
+  const auth = useOptionalAuth();
   const [quotes, setQuotes] = useState<Quote[] | null>(null);
   const [movers, setMovers] = useState<MarketMovers | null>(null);
   const [collection, setCollection] = useState<MarketCollectionResponse | null>(null);
@@ -131,7 +133,7 @@ export function PublicHomePage() {
       </div>
       <div className="heading-actions">
         <Link className="button" to="/charts">Open charts</Link>
-        <Link className="button" to="/login">Sign in</Link>
+        {auth?.user ? <Link className="button" to="/billing">Open billing</Link> : <Link className="button button-primary" to="/register">Start free trial</Link>}
         <button className="button button-refresh" onClick={load} disabled={refreshing}>
           <span className={refreshing ? 'refresh-icon is-spinning' : 'refresh-icon'} aria-hidden="true">↻</span>Refresh
         </button>

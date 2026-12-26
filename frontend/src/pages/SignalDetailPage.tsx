@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ApiError, api } from '../api/client';
 import type { LifecycleEvent, Quote, SignalPublication, SignalRecord } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { RiskCalculator } from '../components/RiskCalculator';
 import { formatTimestamp } from '../components/SignalHistoryCard';
@@ -86,6 +88,8 @@ function SignalDetails({ signal, events, publication, quote, quoteError }: { sig
 }
 
 export function SignalDetailPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const { signalId = '' } = useParams();
   const [data, setData] = useState<{ signal: SignalRecord; events: LifecycleEvent[]; publication: SignalPublication | null } | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -102,7 +106,7 @@ export function SignalDetailPage() {
       if (!controller.signal.aborted && !(reason instanceof ApiError && reason.kind === 'aborted')) setError(reason);
     } finally { if (!controller.signal.aborted) setLoading(false); }
   }, [signalId]);
-  useEffect(() => { const controller = new AbortController(); void load(controller); return () => controller.abort(); }, [load, retry]);
+  useEffect(() => { if (guest) { setLoading(false); return; } const controller = new AbortController(); void load(controller); return () => controller.abort(); }, [guest, load, retry]);
   useEffect(() => {
     if (!data) return;
     const controller = new AbortController();
@@ -117,6 +121,11 @@ export function SignalDetailPage() {
     return () => controller.abort();
   }, [data]);
   const notFound = error instanceof ApiError && error.kind === 'http' && error.status === 404;
+  if (guest) return <section className="page-content">
+    <div className="page-heading"><div><span className="eyebrow">SIGNAL RECORD <span className="eyebrow-line" /></span><h1>Signal detail</h1><p>Read-only record and append-only lifecycle events.</p></div><Link className="button" to="/signals">← Signal history</Link></div>
+    <GuestLock title="Sign up / Log in to view signal details."
+      detail="Signal entries, stops, targets, lifecycle events and recorded indicators are available to signed-in members with an active trial or subscription." />
+  </section>;
   return <section className="page-content">
     <div className="page-heading"><div><span className="eyebrow">SIGNAL RECORD <span className="eyebrow-line" /></span><h1>Signal detail</h1><p>Read-only record and append-only lifecycle events.</p></div><Link className="button" to="/signals">← Signal history</Link></div>
     {loading ? <div className="panel"><LoadingState label="Loading signal detail" /></div> : error ? <div className="panel"><ErrorState title={notFound ? 'Signal not found' : 'Could not load signal detail'} detail={notFound ? 'No signal record exists for this identifier.' : error instanceof Error ? error.message : 'The service could not be reached.'} onRetry={() => setRetry((n) => n + 1)} /></div> : data ? <SignalDetails signal={data.signal} events={data.events} publication={data.publication} quote={quote} quoteError={quoteError} /> : <div className="panel"><EmptyState title="Signal detail unavailable" /></div>}

@@ -10,8 +10,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import re
 import secrets
+import smtplib
 from datetime import datetime, timezone
+from email.message import EmailMessage
 
 from .repository import (
     BillingRepository, COMMISSION_RATE_BPS, SUBSCRIPTION_DAYS,
@@ -19,6 +23,7 @@ from .repository import (
 )
 
 PROVIDER_NAME = "sandbox_btcpay"
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,63}$")
 SUPPORTED_PROVIDER_MODE = "sandbox"
 SETTLED_EVENT_TYPE = "InvoiceSettled"
 FAILED_EVENT_TYPES = frozenset({"InvoiceExpired", "InvoiceInvalid", "InvoicePaymentFailed"})
@@ -30,11 +35,29 @@ def _signature(secret: str, payload: bytes) -> str:
 
 class BillingService:
     def __init__(self, repository: BillingRepository, *, webhook_secret: str = "",
-                 provider_mode: str = SUPPORTED_PROVIDER_MODE):
+                 provider_mode: str = SUPPORTED_PROVIDER_MODE,
+                 email_mode: str | None = None,
+                 email_from: str | None = None,
+                 public_url: str | None = None,
+                 smtp_host: str | None = None, smtp_port: int | None = None,
+                 smtp_username: str | None = None,
+                 smtp_password: str | None = None):
         if provider_mode.strip().casefold() != SUPPORTED_PROVIDER_MODE:
             raise RuntimeError(
                 "Only the sandbox payment provider is supported. "
                 "Live payment activation needs separate approval.")
+        mode = (email_mode or os.getenv("BILLING_EMAIL_MODE", "outbox")).strip().casefold()
+        if mode not in {"outbox", "smtp"}:
+            raise RuntimeError("BILLING_EMAIL_MODE must be outbox or smtp.")
+        self.email_mode = mode
+        self.email_from = (email_from or os.getenv("BILLING_EMAIL_FROM", "")).strip()
+        self.public_url = (public_url or os.getenv("BILLING_PUBLIC_URL", "")).strip().rstrip("/")
+        self.smtp_host = (smtp_host or os.getenv("BILLING_SMTP_HOST", "")).strip()
+        self.smtp_port = int(smtp_port or os.getenv("BILLING_SMTP_PORT", "587"))
+        self.smtp_username = (smtp_username or os.getenv("BILLING_SMTP_USERNAME", "")).strip()
+        self.smtp_password = smtp_password or os.getenv("BILLING_SMTP_PASSWORD", "")
+        if self.email_mode == "smtp" and not (self.smtp_host and self.email_from):
+            raise RuntimeError("BILLING_SMTP_HOST and BILLING_EMAIL_FROM are required for SMTP delivery.")
         self.repository = repository
         self.webhook_secret = webhook_secret.strip()
         self.provider_mode = SUPPORTED_PROVIDER_MODE
@@ -48,12 +71,104 @@ class BillingService:
             raise ValueError("Unknown referral code.")
         return code
 
+    def _normalize_email(self, email: str | None) -> str | None:
+        clean_email = email.strip().casefold() if email and email.strip() else None
+        if clean_email is not None and not _EMAIL_RE.fullmatch(clean_email):
+            raise ValueError("Email address format is not accepted.")
+        return clean_email
+
+    def validate_registration(self, referral_code: str | None,
+                              email: str | None = None) -> tuple[str | None, str | None]:
+        """Check referral and email before the auth account row is created."""
+        code = self.validate_referral_code(referral_code)
+        clean_email = self._normalize_email(email)
+        if not clean_email:
+            raise ValueError("An email address is required to register.")
+        if self.repository.profile_by_email(clean_email) is not None:
+            raise ValueError("An account with that email already exists.")
+        return code, clean_email
+
     def create_profile(self, user_id: str, account_kind: str,
                        referral_code: str | None = None,
+                       email: str | None = None,
+                       signup_ip: str | None = None,
                        now: datetime | None = None) -> dict:
         code = self.validate_referral_code(referral_code)
+        clean_email = self._normalize_email(email)
+        clean_ip = signup_ip.strip()[:64] if signup_ip and signup_ip.strip() else None
         return self.repository.create_profile(user_id, account_kind=account_kind,
-                                              referrer_code=code, now=now)
+                                              referrer_code=code, email=clean_email,
+                                              signup_ip=clean_ip, now=now)
+
+    # ------------------------------------------------------ email verification
+    @staticmethod
+    def _email_configured(profile: dict) -> bool:
+        return bool(profile["email_verified_at"] or profile["legacy_verified"])
+
+    def _verification_url(self, token: str) -> str:
+        path = f"/verify-email?token={token}"
+        if self.public_url:
+            return f"{self.public_url}{path}"
+        return path
+
+    def _deliver_email(self, message: dict) -> str:
+        """Deliver one message. Outbox mode never calls a network provider."""
+        if self.email_mode == "outbox":
+            return "outbox"
+        email = EmailMessage()
+        email["From"] = self.email_from
+        email["To"] = message["email"]
+        email["Subject"] = message["subject"]
+        email.set_content(message["body"])
+        try:
+            with smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=10) as client:
+                client.ehlo()
+                if self.smtp_port == 587:
+                    client.starttls()
+                    client.ehlo()
+                if self.smtp_username:
+                    client.login(self.smtp_username, self.smtp_password)
+                client.send_message(email)
+        except Exception as exc:  # pragma: no cover - network failure path
+            return f"failed:{type(exc).__name__}"
+        return "sent"
+
+    def send_verification_email(self, user_id: str, *, resend: bool = False,
+                                now: datetime | None = None) -> dict:
+        profile = self.repository.profile(user_id)
+        if profile is None:
+            raise LookupError("Billing profile not found.")
+        if profile["account_kind"] != "self":
+            raise ValueError("Staff accounts do not need email verification.")
+        if not profile["email"]:
+            raise ValueError("No email address is stored for this account.")
+        if self._email_configured(profile):
+            return {"verified": True, "delivery": "already_verified", "email": profile["email"]}
+        issued = self.repository.create_email_verification(
+            user_id, profile["email"], now=now, enforce_cooldown=resend)
+        url = self._verification_url(issued["token"])
+        body = ("Verify your BANKRUPT AI account email to start your 30-day premium trial.\n"
+                f"Open this link within 24 hours: {url}\n"
+                "If you did not create this account, ignore this email.")
+        message = self.repository.enqueue_email(
+            user_id, profile["email"], subject="Verify your BANKRUPT AI email",
+            body=body, verification_url=url, now=now)
+        delivery = self._deliver_email(message)
+        return {"verified": False, "delivery": delivery, "email": profile["email"],
+                "expires_at": issued["expires_at"]}
+
+    def verify_email(self, token: str, *, now: datetime | None = None) -> dict:
+        if not token or not token.strip():
+            raise ValueError("A verification token is required.")
+        profile = self.repository.consume_email_verification(token, now=now)
+        return {"verified": True, "email": profile["email"],
+                "verified_at": profile["email_verified_at"]}
+
+    def email_status(self, user_id: str, *, now: datetime | None = None) -> dict:
+        status = self.repository.email_verification_status(user_id, now=now)
+        if status is None:
+            raise LookupError("Billing profile not found.")
+        return status
 
     def backfill_provisioned(self, user_ids: list[str], now: datetime | None = None) -> int:
         created = 0
@@ -74,14 +189,19 @@ class BillingService:
                                and period_end is not None and period_end > current)
         trial_end = parse_timestamp(profile["trial_ends_at"]) if profile else None
         active_trial = trial_end is not None and trial_end > current
+        email_verified = bool(profile and (profile["email_verified_at"]
+                                           or profile["legacy_verified"]))
         if role == "admin":
             premium, reason = True, "admin"
         elif profile is not None and profile["account_kind"] == "provisioned":
             premium, reason = True, "staff_account"
         elif active_subscription:
             premium, reason = True, "subscription"
-        elif active_trial:
+        elif active_trial and email_verified:
             premium, reason = True, "trial"
+        elif active_trial and not email_verified:
+            # The 30-day trial is preserved, but an unverified email cannot use it.
+            premium, reason = False, "email_verification_required"
         else:
             premium, reason = False, "free"
         return {
@@ -93,6 +213,8 @@ class BillingService:
             "subscription_ends_at": subscription["current_period_end"] if subscription else None,
             "referral_code": profile["referral_code"] if profile else None,
             "referred_by_user_id": profile["referred_by_user_id"] if profile else None,
+            "email": profile["email"] if profile else None,
+            "email_verified": email_verified,
         }
 
     # ---------------------------------------------------------------- status
@@ -111,6 +233,7 @@ class BillingService:
             },
             "subscription": self.repository.subscription(user_id),
             "commission_balance": self.repository.balance(user_id),
+            "email": self.repository.email_verification_status(user_id, now=now),
             "provider": {"name": PROVIDER_NAME, "mode": self.provider_mode,
                          "sandbox": True, "configured": bool(self.webhook_secret)},
         }

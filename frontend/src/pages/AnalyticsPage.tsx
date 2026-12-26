@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiError, api } from '../api/client';
 import type { LegacyAnalytics, SignalAnalyticsResponse, SignalRecord } from '../api/contracts';
+import { useOptionalAuth } from '../auth/AuthContext';
+import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 import { MIN_WIN_RATE_SAMPLE, summarizeSignals } from './analytics';
 
@@ -149,6 +151,8 @@ function ForwardMeasurementPanel({ analytics }: { analytics: SignalAnalyticsResp
 }
 
 export function AnalyticsPage() {
+  const auth = useOptionalAuth();
+  const guest = auth !== null && !auth.user;
   const [records, setRecords] = useState<SignalRecord[] | null>(null);
   const [analytics, setAnalytics] = useState<SignalAnalyticsResponse | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -172,13 +176,31 @@ export function AnalyticsPage() {
   }, []);
 
   useEffect(() => {
+    if (guest) { setLoading(false); return; }
     const controller = new AbortController();
     void load(controller);
     return () => controller.abort();
-  }, [load, retry]);
+  }, [guest, load, retry]);
 
   const summary = useMemo(() => records === null ? null : summarizeSignals(records), [records]);
   const offline = error instanceof ApiError && error.kind === 'offline';
+
+  if (guest) return <section className="page-content analytics-page">
+    <div className="page-heading"><div><span className="eyebrow">HISTORICAL RECORDS <span className="eyebrow-line" /></span><h1>Signal analytics</h1><p>Descriptive summaries of stored signal records and recorded lifecycle outcomes.</p></div></div>
+    <div className="analytics-metric-grid">
+      {['Total signals', 'Lifecycle closed', 'Target reached', 'Stopped out'].map((label) => <article className="metric-card analytics-metric guest-preview-card" key={label}>
+        <div className="metric-top"><span className="metric-label">{label.toUpperCase()}</span><span className="analytics-mark" aria-hidden="true">•</span></div>
+        <strong className="metric-value">—</strong><div className="metric-detail">Members only</div>
+      </article>)}
+    </div>
+    <GuestLock title="Sign up / Log in to unlock advanced analytics."
+      detail="Signal analytics, forward measurement outcomes, paper observations and historical baselines are available to signed-in members with an active trial or subscription." />
+    <div className="guest-preview-grid">
+      <section className="panel guest-preview-card"><span className="eyebrow">FORWARD MEASUREMENT</span><h2>Outcome tracking</h2><p>MFE and MAE excursions, target touches and stop outcomes recorded after publication.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">PAPER OBSERVATIONS</span><h2>Simulated execution</h2><p>Clearly labeled paper results. No exchange execution and no account connection.</p><span className="tag tone-warn">MEMBERS</span></section>
+      <section className="panel guest-preview-card"><span className="eyebrow">SAMPLE QUALITY</span><h2>Honest baselines</h2><p>Small samples are shown descriptively, never as a win forecast.</p><span className="tag tone-warn">MEMBERS</span></section>
+    </div>
+  </section>;
 
   return <section className="page-content analytics-page">
     <div className="page-heading"><div><span className="eyebrow">HISTORICAL RECORDS <span className="eyebrow-line" /></span><h1>Signal analytics</h1><p>Descriptive summaries of stored signal records and recorded lifecycle outcomes.</p></div><div className="heading-actions"><button className="button button-refresh" onClick={() => setRetry((value) => value + 1)} disabled={loading}><span className={loading ? 'refresh-icon is-spinning' : 'refresh-icon'} aria-hidden="true">↻</span>Refresh</button></div></div>

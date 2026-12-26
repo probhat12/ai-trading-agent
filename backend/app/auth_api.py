@@ -127,6 +127,7 @@ class RegistrationPayload(BaseModel):
     username: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=12, max_length=72)
     referral_code: str | None = Field(None, min_length=4, max_length=32)
+    email: str | None = Field(None, max_length=254)
 
 
 class PasswordChangePayload(BaseModel):
@@ -196,7 +197,8 @@ def is_public_read(request: Request) -> bool:
 class AuthenticationMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         path = request.url.path
-        if (path in {"/auth/login", "/auth/session", "/auth/register", "/livez"}
+        if (path in {"/auth/login", "/auth/session", "/auth/register",
+                     "/auth/verify-email", "/livez"}
                 or path.startswith("/billing/webhooks/") or request.method == "OPTIONS"):
             return await call_next(request)
         if is_public_read(request):
@@ -278,8 +280,8 @@ async def register(payload: RegistrationPayload, request: Request, response: Res
     if billing is None:
         raise HTTPException(503, "Billing service unavailable.")
     try:
-        referral_code = await asyncio.to_thread(billing.validate_referral_code,
-                                                payload.referral_code)
+        referral_code, email = await asyncio.to_thread(
+            billing.validate_registration, payload.referral_code, payload.email)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     try:
@@ -287,13 +289,20 @@ async def register(payload: RegistrationPayload, request: Request, response: Res
                                        payload.password, "viewer")
     except ValueError as exc:
         raise HTTPException(409 if "already exists" in str(exc) else 422, str(exc)) from exc
+    signup_ip = request.client.host if request.client else None
     try:
         profile = await asyncio.to_thread(billing.create_profile, user.user_id, "self",
-                                          referral_code)
+                                          referral_code, email, signup_ip)
     except ValueError as exc:
         _audit(repository, "account.register_failure", actor=user.username,
                target=user.user_id, detail=str(exc)[:80])
         raise HTTPException(422, str(exc)) from exc
+    try:
+        delivery = await asyncio.to_thread(billing.send_verification_email, user.user_id)
+    except Exception as exc:  # pragma: no cover - delivery must not block signup
+        logger.warning("Verification email for %s was not queued: %s",
+                       user.user_id, type(exc).__name__)
+        delivery = {"verified": False, "delivery": "failed", "email": email}
     token, csrf_token, expires_at = await asyncio.to_thread(repository.create_session,
                                                             user.user_id)
     address = request.client.host if request.client else None
@@ -304,7 +313,35 @@ async def register(payload: RegistrationPayload, request: Request, response: Res
     return {"user": user.public(), "csrf_token": csrf_token,
             "expires_at": expires_at.isoformat(),
             "trial_ends_at": profile["trial_ends_at"],
-            "referral_code": profile["referral_code"]}
+            "referral_code": profile["referral_code"],
+            "email": profile["email"],
+            "email_verified": bool(profile["email_verified_at"] or profile["legacy_verified"]),
+            "email_verification": delivery}
+
+
+class VerifyEmailPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(min_length=16, max_length=512)
+
+
+@router.post("/verify-email")
+async def verify_email(payload: VerifyEmailPayload, request: Request):
+    """Consume one single-use verification link. The token proves the email."""
+    billing = getattr(request.app.state, "billing", None)
+    if billing is None:
+        raise HTTPException(503, "Billing service unavailable.")
+    try:
+        result = await asyncio.to_thread(billing.verify_email, payload.token)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    repository = getattr(request.app.state, "auth", None)
+    if repository is not None:
+        _audit(repository, "account.email_verified", target=None,
+               address=request.client.host if request.client else None,
+               detail=str(result.get("email"))[:80])
+    return result
 
 
 @router.get("/session")
