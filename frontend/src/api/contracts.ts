@@ -408,6 +408,7 @@ export interface SignalScanStatus {
   started_at: string;
   completed_at: string;
   universe_size: number;
+  discovered?: number;
   crypto_targets: number;
   forex_targets: number;
   universe_supported: number;
@@ -430,6 +431,7 @@ export interface SignalScanStatus {
   actionable?: number;
   rejected_candidates?: number;
   unavailable_assets?: number;
+  discovery_skipped?: number;
   condition_stats?: Record<string, ScanConditionStat>;
 }
 

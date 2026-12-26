@@ -207,9 +207,13 @@ class SignalScheduler:
             entry_invalidated = counts["entry_invalidated"]
             condition_stats = self._aggregate_conditions(self._cycle_diagnostics or [])
             # "Unavailable" assets never produced a trustworthy evaluation, so
-            # they are excluded from the per-condition denominators.
+            # they are excluded from the per-condition denominators. Discovery
+            # skips count here too: those assets were found but never scanned,
+            # so the cycle summary must not report them as zero.
+            discovery_skipped = len(universe.skipped) if universe is not None else 0
             unavailable_total = (unavailable + skipped + failed + counts["market_closed"]
-                                 + budget_denied + quote_unavailable + entry_invalidated)
+                                 + budget_denied + quote_unavailable + entry_invalidated
+                                 + discovery_skipped)
             supported = universe.supported_count if universe is not None else len(crypto_symbols)
             discovered = universe.top100_count if universe is not None else len(crypto_symbols)
             skipped_details = [
@@ -253,6 +257,7 @@ class SignalScheduler:
                 "actionable": generated,
                 "rejected_candidates": rejected,
                 "unavailable_assets": unavailable_total,
+                "discovery_skipped": discovery_skipped,
                 "condition_stats": condition_stats,
                 "failed_symbols": [symbol for symbol, status in results if status == "failed"][:100],
                 "skipped_symbols": [symbol for symbol, status in results
@@ -267,7 +272,7 @@ class SignalScheduler:
                     actionable=generated, rejected=rejected, unavailable=unavailable_total,
                     condition_stats=condition_stats, discovered=discovered, supported=supported,
                     skipped=skipped + counts["cooldown"], failed=failed,
-                    skipped_details=skipped_details)
+                    discovery_skipped=discovery_skipped, skipped_details=skipped_details)
                 # Per-asset view of the same cycle. Without it the scanner can
                 # only report counts, not which market failed which condition.
                 self.repository.replace_scan_results(

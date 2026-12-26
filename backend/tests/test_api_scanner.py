@@ -12,13 +12,15 @@ UTC = timezone.utc
 NOW = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
 
 
-def seed(repo, rows):
+def seed(repo, rows, *, unavailable=None, discovery_skipped=0, skipped_details=()):
     scan_id = repo.record_scan_diagnostics(
         started_at=NOW, completed_at=NOW, attempted=len(rows), assets_scanned=2,
-        actionable=1, rejected=1, unavailable=len(rows) - 2,
+        actionable=1, rejected=1,
+        unavailable=len(rows) - 2 if unavailable is None else unavailable,
         condition_stats={"trend_1h": {"label": "1H trend", "passed": 2, "failed": 0,
                                       "not_evaluated": 0}},
-        discovered=100, supported=3, skipped=len(rows) - 2, failed=0)
+        discovered=100, supported=3, skipped=len(rows) - 2, failed=0,
+        discovery_skipped=discovery_skipped, skipped_details=skipped_details)
     repo.replace_scan_results(scan_id=scan_id, scanned_at=NOW, rows=rows)
     return scan_id
 
@@ -88,6 +90,26 @@ def test_scanner_returns_per_asset_rows_with_coverage_and_market_filter(monkeypa
         assert client.get("/scanner?market=equities").status_code == 422
         assert client.get("/scanner?limit=2").json()["truncated"] is True
         assert app.state.signals.latest_scan_results()["scan_id"] == scan_id
+
+
+def test_scanner_and_diagnostics_report_the_same_unavailable_assets(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGNAL_DB_PATH", str(tmp_path / "api.sqlite"))
+    with TestClient(app, base_url="https://testserver") as client:
+        login(client)
+        seed(app.state.signals, ROWS, unavailable=2, discovery_skipped=1,
+             skipped_details=[{"symbol": "LEO", "reason": "no verified Binance Spot pair",
+                               "stage": "discovery"},
+                              {"symbol": "EUR/USD", "reason": "market_closed", "stage": "scan"}])
+        scanner = client.get("/scanner").json()
+        diagnostics = client.get("/signals/diagnostics").json()["scan"]
+        coverage_total = sum(bucket["unavailable"] for bucket in scanner["coverage"].values())
+        # The Scanner counts the discovery skip as an unavailable asset, and the
+        # Signals diagnostics now report the same total.
+        assert coverage_total == 2
+        assert diagnostics["unavailable_assets"] == coverage_total
+        assert diagnostics["discovery_skipped"] == 1
+        reasons = {item["symbol"]: item["reason"] for item in diagnostics["skipped_details"]}
+        assert reasons["LEO"] == "no verified Binance Spot pair"
 
 
 def test_scanner_keeps_only_the_latest_cycle(monkeypatch, tmp_path):

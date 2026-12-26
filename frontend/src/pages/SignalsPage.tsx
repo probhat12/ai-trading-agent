@@ -37,6 +37,7 @@ function ScanDiagnostics({ diagnostics, error }: { diagnostics: SignalScanDiagno
       <p className="panel-footnote">No completed scan has been recorded yet. WAIT evaluations stay in diagnostics and are never shown as trading signals.</p></div>;
   }
   const conditions = Object.entries(scan.condition_stats ?? {});
+  const discoverySkipped = scan.discovery_skipped ?? 0;
   return <div className="panel scan-diagnostics">
     <div className="panel-heading"><div><span className="eyebrow">SCAN DIAGNOSTICS</span><h2>Entry conditions</h2></div>
       <span className="count-chip">{diagnostics.stored_wait_evaluations.toLocaleString()} legacy WAIT evaluations</span></div>
@@ -45,7 +46,11 @@ function ScanDiagnostics({ diagnostics, error }: { diagnostics: SignalScanDiagno
       <div><small>ACTIONABLE</small><strong>{(scan.actionable ?? scan.generated).toLocaleString()}</strong></div>
       <div><small>REJECTED</small><strong>{(scan.rejected_candidates ?? scan.rejected ?? 0).toLocaleString()}</strong></div>
       <div><small>UNAVAILABLE</small><strong>{(scan.unavailable_assets ?? (scan.failed + scan.skipped + scan.market_closed + scan.budget_denied)).toLocaleString()}</strong></div>
+      {discoverySkipped > 0 && <div><small>SKIPPED AT DISCOVERY</small><strong>{discoverySkipped.toLocaleString()}</strong></div>}
     </div>
+    {discoverySkipped > 0 && <p className="panel-footnote">
+      Unavailable includes {discoverySkipped.toLocaleString()} asset{discoverySkipped === 1 ? '' : 's'} that discovery could not map to a supported provider pair, so the scanner never evaluated them. The Scanner page lists each skipped asset with its reason.
+    </p>}
     {conditions.length ? <div className="condition-table" role="table" aria-label="Entry condition pass and fail counts">
       <div className="condition-row condition-head" role="row"><span role="columnheader">Condition</span><span role="columnheader">Passed</span><span role="columnheader">Failed</span><span role="columnheader">Not evaluated</span></div>
       {conditions.map(([key, stat]) => <div className="condition-row" role="row" key={key}>

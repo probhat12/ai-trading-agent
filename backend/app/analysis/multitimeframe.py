@@ -1,13 +1,15 @@
 """Multi-timeframe reading: 4H direction, 1H structure, 15M entry context.
 
-The 4H series is built by aggregating four completed 1H candles at a time. No
-provider request is added and no candle is invented: only whole groups of four
-completed hourly candles become one 4H candle.
+The 4H series is built by aggregating completed 1H candles into real UTC
+calendar buckets (00:00, 04:00, 08:00, 12:00, 16:00, 20:00). No provider
+request is added and no candle is invented: a bucket becomes one 4H candle only
+when all four hourly candles of that bucket are present and closed. Partial
+buckets are dropped, so the 4H reading does not change with the hour a scan runs.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 from app.analysis.structure import MarketStructure, detect_structure
@@ -35,35 +37,62 @@ class MultiTimeframe:
     summary: str
 
 
+def _calendar_bucket(open_time: datetime, span: timedelta) -> datetime:
+    """Start of the real UTC bucket that contains ``open_time``.
+
+    Buckets are counted from the Unix epoch, so a 4H span always starts at
+    00:00, 04:00, 08:00, 12:00, 16:00 or 20:00 UTC.
+    """
+    seconds = int(span.total_seconds())
+    if seconds <= 0:
+        raise ValueError("aggregation span must be positive")
+    start = int(open_time.astimezone(timezone.utc).timestamp()) // seconds * seconds
+    return datetime.fromtimestamp(start, tz=timezone.utc)
+
+
 def aggregate_candles(candles: Sequence[OHLCVCandle], factor: int, timeframe: str) -> tuple[OHLCVCandle, ...]:
-    """Merge ``factor`` completed candles into one higher-timeframe candle."""
+    """Merge ``factor`` completed candles into calendar-aligned higher candles.
+
+    For 1H candles and a factor of 4 this yields real UTC 4H candles. A bucket
+    is emitted only when every candle of the bucket exists, is closed, comes
+    from one source, and starts at its expected offset. An incomplete bucket —
+    for example the newest 4H candle of a scan that runs at 10:15 — is dropped
+    instead of being built from a partial group.
+    """
     if factor < 2:
         raise ValueError("aggregation factor must be at least 2")
-    step = timedelta(seconds=int((candles[0].close_time - candles[0].open_time).total_seconds())) if candles else timedelta(0)
-    usable = (len(candles) // factor) * factor
-    if usable < factor:
+    if not candles:
         return ()
-    window = candles[len(candles) - usable:]
+    step = timedelta(seconds=int((candles[0].close_time - candles[0].open_time).total_seconds()))
+    if step <= timedelta(0):
+        raise ValueError("candles must have a positive interval")
+    span = step * factor
+    buckets: dict[datetime, list[OHLCVCandle]] = {}
+    for candle in candles:
+        buckets.setdefault(_calendar_bucket(candle.open_time, span), []).append(candle)
     merged: list[OHLCVCandle] = []
-    for start in range(0, usable, factor):
-        group = window[start:start + factor]
+    for start, bucket in sorted(buckets.items()):
+        group = sorted(bucket, key=lambda candle: candle.open_time)
+        if len(group) != factor:
+            continue
         if any(not candle.is_closed for candle in group):
             continue
         if len({candle.source for candle in group}) != 1:
             continue
+        if any(candle.open_time != start + step * index for index, candle in enumerate(group)):
+            continue
+        if group[-1].close_time != start + span:
+            continue
         volumes = [candle.volume for candle in group]
         merged.append(OHLCVCandle(
             symbol=group[0].symbol, market_type=group[0].market_type, timeframe=timeframe,
-            open_time=group[0].open_time, close_time=group[-1].close_time,
+            open_time=start, close_time=start + span,
             received_at=max(candle.received_at for candle in group), source=group[0].source,
             open=group[0].open, high=max(candle.high for candle in group),
             low=min(candle.low for candle in group), close=group[-1].close,
             volume=(sum(volumes) if all(value is not None for value in volumes) else None),  # type: ignore[arg-type]
             is_closed=True,
         ))
-    for group in merged:
-        if group.close_time != group.open_time + step * factor:
-            raise ValueError("aggregated candle does not match its timeframe")
     return tuple(merged)
 
 

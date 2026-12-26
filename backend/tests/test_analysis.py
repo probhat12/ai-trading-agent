@@ -233,17 +233,60 @@ def test_market_context_measures_effort_without_sentiment_or_forecast():
 def test_four_hour_candles_aggregate_completed_hourly_data_without_inventing_bars():
     hourly = _path_candles([100 + index for index in range(9)], timeframe="1h")
     four_hour = aggregate_candles(hourly, 4, "4h")
+    # 00:00-04:00 and 04:00-08:00 are complete; the 08:00 bucket is incomplete.
     assert len(four_hour) == 2
     first = four_hour[0]
-    # One leftover hourly candle is dropped; only whole groups of four are used.
-    assert first.open == hourly[1].open
-    assert first.close == hourly[4].close
-    assert first.high == max(candle.high for candle in hourly[1:5])
-    assert first.low == min(candle.low for candle in hourly[1:5])
-    assert first.volume == pytest.approx(sum(candle.volume for candle in hourly[1:5]))
+    assert first.open_time == BASE and first.close_time == BASE + timedelta(hours=4)
+    assert first.open == hourly[0].open
+    assert first.close == hourly[3].close
+    assert first.high == max(candle.high for candle in hourly[0:4])
+    assert first.low == min(candle.low for candle in hourly[0:4])
+    assert first.volume == pytest.approx(sum(candle.volume for candle in hourly[0:4]))
     assert first.timeframe == "4h" and first.is_closed
+    second = four_hour[1]
+    assert second.open_time == BASE + timedelta(hours=4)
+    assert second.close_time == BASE + timedelta(hours=8)
     with pytest.raises(ValueError):
         aggregate_candles(hourly, 1, "1h")
+
+
+def test_four_hour_candles_use_real_utc_boundaries_for_every_execution_hour():
+    # A 1h series that ends at 20:00, 21:00, 22:00 or 23:00 has the same last
+    # completed 4H candle (16:00-20:00). The old grouping changed it each hour.
+    end = datetime(2026, 1, 2, 20, tzinfo=timezone.utc)
+    # One timestamp-stable hourly series, cut at four different execution hours.
+    full = _path_candles([100 + (index % 17) for index in range(72)], timeframe="1h",
+                         end_time=datetime(2026, 1, 3, tzinfo=timezone.utc))
+    completed = []
+    for hour in range(4):
+        hourly = tuple(candle for candle in full if candle.close_time <= end + timedelta(hours=hour))
+        assert len(hourly) >= 4
+        four_hour = aggregate_candles(hourly, 4, "4h")
+        assert four_hour, "a full bucket must exist"
+        assert all(candle.open_time.hour % 4 == 0 for candle in four_hour)
+        assert all(candle.close_time - candle.open_time == timedelta(hours=4)
+                   for candle in four_hour)
+        completed.append(four_hour[-1])
+    signature = lambda candle: (candle.open_time, candle.close_time, candle.open,
+                               candle.high, candle.low, candle.close, candle.volume)
+    assert all(signature(candle) == signature(completed[0]) for candle in completed)
+    assert completed[0].open_time == datetime(2026, 1, 2, 16, tzinfo=timezone.utc)
+
+
+def test_four_hour_candles_drop_incomplete_and_gapped_buckets():
+    # 00:00-11:00 gives two full buckets plus a 3-hour bucket at 08:00.
+    hourly = _path_candles([100 + index for index in range(11)], timeframe="1h")
+    assert len(aggregate_candles(hourly, 4, "4h")) == 2
+    # A missing 03:00 candle leaves the 00:00 bucket incomplete: it is dropped,
+    # never filled.
+    gapped = tuple(candle for candle in hourly if candle.open_time != BASE + timedelta(hours=3))
+    four_hour = aggregate_candles(gapped, 4, "4h")
+    assert [candle.open_time for candle in four_hour] == [BASE + timedelta(hours=4)]
+    # An open (unclosed) hourly candle also blocks its bucket.
+    partial = tuple(candle.model_copy(update={"is_closed": False})
+                    if candle.open_time == BASE + timedelta(hours=5) else candle
+                    for candle in hourly)
+    assert [candle.open_time for candle in aggregate_candles(partial, 4, "4h")] == [BASE]
 
 
 def test_multi_timeframe_alignment_and_conflict_report_are_explicit():

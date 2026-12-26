@@ -277,6 +277,10 @@ export function ScannerPage() {
             <CoverageCard key={name} label={(CLASS_LABELS[name] ?? name).toUpperCase()} bucket={bucket} />)}
         </div>
 
+        {(data.scan.discovery_skipped ?? 0) > 0 && <p className="panel-footnote" role="status">
+          {(data.scan.discovery_skipped ?? 0).toLocaleString()} of {(data.scan.discovered ?? data.scan.universe_size).toLocaleString()} discovered assets were skipped at discovery and never scanned, so they count as unavailable. The Reason column gives the skip reason for each row.
+        </p>}
+
         {!data.scheduler_configured && <div className="offline-banner"><span className="status-dot" />
           <div><strong>Signal scheduler is not configured</strong><p>Rows below are from the last stored cycle and will not refresh until the scheduler runs.</p></div></div>}
 

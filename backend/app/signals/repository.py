@@ -153,6 +153,7 @@ class SignalRepository:
               unavailable INTEGER NOT NULL, condition_stats TEXT NOT NULL,
               discovered INTEGER NOT NULL DEFAULT 0, supported INTEGER NOT NULL DEFAULT 0,
               skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+              discovery_skipped INTEGER NOT NULL DEFAULT 0,
               skipped_details TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_scan_diagnostics_completed ON scan_diagnostics(completed_at DESC);
@@ -178,6 +179,10 @@ class SignalRepository:
                     db.execute(f"ALTER TABLE scan_diagnostics ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
             if "skipped_details" not in existing:
                 db.execute("ALTER TABLE scan_diagnostics ADD COLUMN skipped_details TEXT NOT NULL DEFAULT '[]'")
+            # Discovery skips were counted per asset but missing from the cycle
+            # summary, so the Scanner and the Signals diagnostics disagreed.
+            if "discovery_skipped" not in existing:
+                db.execute("ALTER TABLE scan_diagnostics ADD COLUMN discovery_skipped INTEGER NOT NULL DEFAULT 0")
             # Additive migration: events now keep the market time and the time
             # this process detected the event as separate values. Existing rows
             # keep NULL detection time and are never rewritten.
@@ -401,7 +406,7 @@ class SignalRepository:
         with self._db() as db: rows=dict(db.execute("SELECT setting_key,setting_value FROM notification_settings").fetchall())
         return {k:v=="true" for k,v in rows.items()}
 
-    def record_scan_diagnostics(self, *, started_at, completed_at, attempted, assets_scanned, actionable, rejected, unavailable, condition_stats, discovered=0, supported=0, skipped=0, failed=0, skipped_details=(), keep=200):
+    def record_scan_diagnostics(self, *, started_at, completed_at, attempted, assets_scanned, actionable, rejected, unavailable, condition_stats, discovered=0, supported=0, skipped=0, failed=0, discovery_skipped=0, skipped_details=(), keep=200):
         """Store one aggregate scan snapshot; WAIT evaluations never become signals.
 
         Returns the scan identifier so the per-asset rows of the same cycle can
@@ -411,9 +416,9 @@ class SignalRepository:
         with self._db() as db:
             db.execute("INSERT OR REPLACE INTO scan_diagnostics("
                        "scan_id,started_at,completed_at,attempted,assets_scanned,actionable,rejected,unavailable,"
-                       "condition_stats,discovered,supported,skipped,failed,skipped_details) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       (scan_id,_dt(started_at),_dt(completed_at),int(attempted),int(assets_scanned),int(actionable),int(rejected),int(unavailable),_json(condition_stats),int(discovered),int(supported),int(skipped),int(failed),_json(list(skipped_details))))
+                       "condition_stats,discovered,supported,skipped,failed,discovery_skipped,skipped_details) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (scan_id,_dt(started_at),_dt(completed_at),int(attempted),int(assets_scanned),int(actionable),int(rejected),int(unavailable),_json(condition_stats),int(discovered),int(supported),int(skipped),int(failed),int(discovery_skipped),_json(list(skipped_details))))
             if keep > 0:
                 db.execute("DELETE FROM scan_diagnostics WHERE scan_id NOT IN (SELECT scan_id FROM scan_diagnostics ORDER BY completed_at DESC LIMIT ?)",(int(keep),))
         return scan_id
@@ -428,6 +433,7 @@ class SignalRepository:
                 "unavailable_assets":row["unavailable"],"condition_stats":_dict(row["condition_stats"]),
                 "discovered":row["discovered"],"supported":row["supported"],
                 "skipped_assets":row["skipped"],"failed_assets":row["failed"],
+                "discovery_skipped":row["discovery_skipped"],
                 "skipped_details":_dict(row["skipped_details"]) if row["skipped_details"] else []}
 
     def replace_scan_results(self, *, scan_id: str, scanned_at: datetime, rows):

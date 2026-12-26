@@ -354,9 +354,60 @@ def decide_precision(
     return _finish(direction, plan, reason=reason, gate=None, items=items, trace=trace, **common)
 
 
+# Entry gates in the order the precision engine applies them. Only used to
+# report which conditions a WAIT cycle reached; it never changes a decision.
+GATE_ORDER = ("multi_timeframe", "confirmation_15m", "liquidity", "volume",
+              "volatility", "market_context", "chase_risk", "risk_reward")
+
+
+def _wait_statuses(assessment: ContextualAssessment,
+                   gate: str | None) -> dict[str, tuple[str, str]]:
+    """Condition outcomes for a WAIT cycle, without an assumed trade side.
+
+    A WAIT has no LONG or SHORT direction, so nothing is compared with an
+    invented side. A gate is ``failed`` only when it stopped the cycle,
+    ``passed`` when the cycle moved past it, and ``not_evaluated`` when the
+    cycle never reached it.
+    """
+    mtf = assessment.multi_timeframe
+    structure_1h = assessment.structure_1h
+    structure_15m = assessment.structure_15m
+    gate_index = GATE_ORDER.index(gate) if gate in GATE_ORDER else None
+
+    def gate_status(key: str, passed_detail: str) -> tuple[str, str]:
+        if gate_index is None:
+            return ("not_evaluated", "the cycle recorded no blocking gate")
+        index = GATE_ORDER.index(key)
+        if index < gate_index:
+            return ("passed", passed_detail)
+        if index == gate_index:
+            return ("failed", assessment.decision_reason)
+        return ("not_evaluated", f"not reached: the cycle stopped at {gate}")
+
+    return {
+        "trend_1h": ("passed" if structure_1h.bias != "range" else "failed",
+                     f"1h structure bias is {structure_1h.bias}"),
+        "market_structure": ("passed" if structure_15m.bias != "range" else "failed",
+                             structure_15m.summary),
+        "multi_timeframe": gate_status("multi_timeframe", mtf.summary),
+        "confirmation_15m": gate_status("confirmation_15m", structure_15m.summary),
+        "liquidity": gate_status("liquidity", assessment.liquidity.summary),
+        "volume": gate_status("volume", assessment.volume.summary if assessment.volume.available
+                              else assessment.volume.reason),
+        "volatility": gate_status("volatility",
+                                  f"volatility regime is {assessment.context.volatility_regime}"),
+        "market_context": gate_status("market_context", assessment.context.summary),
+        "news_context": ("not_evaluated", assessment.context.news_status),
+        "chase_risk": gate_status("chase_risk", "chase guard"),
+        "risk_reward": gate_status("risk_reward", assessment.decision_reason),
+    }
+
+
 def _statuses(assessment: ContextualAssessment, direction: DecisionDirection,
               gate: str | None) -> dict[str, tuple[str, str]]:
     mtf = assessment.multi_timeframe
+    if direction == DecisionDirection.WAIT:
+        return _wait_statuses(assessment, gate)
     side = "bullish" if direction == DecisionDirection.LONG else "bearish"
     statuses: dict[str, tuple[str, str]] = {
         "trend_1h": ("passed" if assessment.structure_1h.bias == side else "failed",

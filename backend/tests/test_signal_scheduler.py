@@ -457,3 +457,11 @@ def test_scan_cycle_persists_one_row_per_asset_with_market_class_and_condition(t
     # The aggregate row and the per-asset rows describe the same cycle.
     stored = repo.latest_scan_diagnostics()
     assert stored["discovered"] == 100 and stored["supported"] == 3
+    # Discovery skips are part of the cycle summary and of unavailable_assets.
+    assert scheduler.last_scan["discovery_skipped"] == 1
+    assert stored["discovery_skipped"] == 1
+    assert stored["unavailable_assets"] == 3  # entry_invalidated + market_closed + discovery
+    discovery = [item for item in stored["skipped_details"]
+                 if item["stage"] == "discovery"]
+    assert discovery == [{"symbol": "LEO", "reason": "no verified Binance Spot pair",
+                          "stage": "discovery"}]

@@ -220,6 +220,37 @@ def test_precision_rejects_unrealistic_target_without_inventing_one():
     assert result.plan is None
 
 
+def test_wait_condition_report_does_not_assume_a_bearish_side():
+    from app.analysis.precision import _statuses
+
+    # A bullish 1h view that waits on volume must not report its 1h condition
+    # as a failed bearish trend.
+    result = decide_precision(**_inputs("bullish", volume=_volume(relative_volume=0.5)))
+    assert result.direction == DecisionDirection.WAIT and result.gate == "volume"
+    statuses = _statuses(result.assessment, result.direction, result.gate)
+    assert statuses["trend_1h"][0] == "passed"
+    assert statuses["multi_timeframe"][0] == "passed"
+    assert statuses["confirmation_15m"][0] == "passed"
+    assert statuses["volume"][0] == "failed"
+    assert statuses["volatility"][0] == "not_evaluated"
+    assert statuses["chase_risk"][0] == "not_evaluated"
+    assert statuses["risk_reward"][0] == "not_evaluated"
+    assert statuses["market_structure"][0] == "passed"
+    # Only the actual blocking gate is failed.
+    assert [key for key, (status, _) in statuses.items() if status == "failed"] == ["volume"]
+
+    # A bullish 1h reading is still a direction when the 4h disagrees.
+    conflict = decide_precision(**_inputs(
+        "bearish", higher_side="bearish", primary_side="bullish"))
+    assert conflict.direction == DecisionDirection.WAIT
+    assert conflict.gate == "multi_timeframe"
+    statuses = _statuses(conflict.assessment, conflict.direction, conflict.gate)
+    assert statuses["trend_1h"][0] == "passed"
+    assert statuses["multi_timeframe"][0] == "failed"
+    assert statuses["confirmation_15m"][0] == "not_evaluated"
+    assert statuses["risk_reward"][0] == "not_evaluated"
+
+
 def test_evidence_score_remains_a_balance_not_a_probability():
     items = [EvidenceItem("a", "A", "supports", 2.0, ""),
              EvidenceItem("b", "B", "opposes", 1.0, "")]
