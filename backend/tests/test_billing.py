@@ -232,6 +232,289 @@ def test_withdrawal_needs_admin_approval_and_payout_recording():
     assert referrer_id
 
 
+def test_admin_withdrawal_filter_reasons_and_finance_totals():
+    with TestClient(app, base_url=https) as referrer:
+        first = register(referrer, "referrer-filter")
+        code = first["referral_code"]
+        referrer_id = first["user"]["user_id"]
+    with TestClient(app, base_url=https) as buyer:
+        register(buyer, "buyer-filter", referral_code=code)
+        checkout = buyer.post("/billing/checkout", json={})
+        buyer.post("/billing/sandbox/confirm",
+                   json={"payment_id": checkout.json()["payment"]["payment_id"]})
+    before = app.state.billing_repository.balance(referrer_id)
+    assert before["earned_usd_cents"] >= 100
+    body = {"amount_usd_cents": 100, "currency": "USDT",
+            "address": "TXyz1234567890abcdef"}
+    requested = referrer.post("/billing/withdrawals", json=body)
+    assert requested.status_code == 201, requested.text
+    withdrawal_id = requested.json()["withdrawal_id"]
+
+    with TestClient(app, base_url=https) as admin:
+        login(admin)
+        item = admin.get("/billing/admin/withdrawals").json()["items"][0]
+        assert item["username"] == "referrer-filter"
+        assert item["email"] == "referrer-filter@example.test"
+        assert item["earned_usd_cents"] == before["earned_usd_cents"]
+        assert item["reserved_usd_cents"] == 100
+        assert item["available_usd_cents"] == before["earned_usd_cents"] - 100
+        assert item["pending_usd_cents"] == 0
+        assert item["paid_usd_cents"] == 0
+        assert len(admin.get("/billing/admin/withdrawals?status=requested").json()["items"]) == 1
+        assert len(admin.get("/billing/admin/withdrawals?status=approved").json()["items"]) == 0
+        missing_reason = admin.post(
+            f"/billing/admin/withdrawals/{withdrawal_id}/approve", json={})
+        assert missing_reason.status_code == 422
+        short_reason = admin.post(
+            f"/billing/admin/withdrawals/{withdrawal_id}/approve", json={"note": " "})
+        assert short_reason.status_code == 422
+        approved = admin.post(
+            f"/billing/admin/withdrawals/{withdrawal_id}/approve",
+            json={"note": "checked"})
+        assert approved.status_code == 200
+        assert len(admin.get("/billing/admin/withdrawals?status=approved").json()["items"]) == 1
+        assert len(admin.get("/billing/admin/withdrawals?status=requested").json()["items"]) == 0
+        paid = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/pay",
+                          json={"payout_reference": "tx-filter-paid"})
+        assert paid.status_code == 200, paid.text
+
+    metrics = app.state.billing_repository.admin_metrics()
+    assert metrics["withdrawal_requested_count"] == 0
+    assert metrics["withdrawal_approved_count"] == 0
+    assert metrics["withdrawal_paid_count"] == 1
+    assert metrics["withdrawal_paid_usd_cents"] == 100
+    assert metrics["pending_withdrawals"] == 0
+    assert metrics["referral_commission_approved_unpaid_usd_cents"] == before["earned_usd_cents"] - 100
+    assert metrics["referral_commission_pending_usd_cents"] == 0
+
+
+def test_withdrawal_decision_history_survives_payout_and_reference_is_validated():
+    with TestClient(app, base_url=https) as referrer:
+        first = register(referrer, "referrer-history")
+        code = first["referral_code"]
+    with TestClient(app, base_url=https) as buyer:
+        register(buyer, "buyer-history", referral_code=code)
+        checkout = buyer.post("/billing/checkout", json={})
+        buyer.post("/billing/sandbox/confirm",
+                   json={"payment_id": checkout.json()["payment"]["payment_id"]})
+    body = {"amount_usd_cents": 100, "currency": "USDT",
+            "address": "TXyz1234567890abcdef"}
+    requested = referrer.post("/billing/withdrawals", json=body)
+    assert requested.status_code == 201, requested.text
+    withdrawal_id = requested.json()["withdrawal_id"]
+
+    with TestClient(app, base_url=https) as admin:
+        login(admin)
+        approved = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/approve",
+                              json={"note": "approval docs checked"})
+        assert approved.status_code == 200, approved.text
+        approval = approved.json()
+        assert approval["note"] == "approval docs checked"
+        assert approval["decided_by"] == "workspace-admin"
+        assert approval["decided_at"]
+        assert approval["payout_at"] is None
+
+        for invalid in ("", "   ", " a "):
+            rejected = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/pay",
+                                  json={"payout_reference": invalid})
+            assert rejected.status_code == 422, (invalid, rejected.text)
+
+        paid = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/pay",
+                          json={"payout_reference": "  tx-history-1  "})
+        assert paid.status_code == 200, paid.text
+        payout = paid.json()
+        assert payout["status"] == "paid"
+        assert payout["payout_reference"] == "tx-history-1"
+        assert payout["payout_at"] is not None
+        assert payout["payout_by"] == "workspace-admin"
+        # The original decision details must stay intact after payout.
+        assert payout["decided_at"] == approval["decided_at"]
+        assert payout["decided_by"] == approval["decided_by"]
+        assert payout["note"] == "approval docs checked"
+
+        again = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/pay",
+                           json={"payout_reference": "tx-history-2"})
+        assert again.status_code == 409
+        stored = admin.get("/billing/admin/withdrawals?status=paid").json()["items"][0]
+        assert stored["decided_at"] == approval["decided_at"]
+        assert stored["decided_by"] == approval["decided_by"]
+        assert stored["note"] == "approval docs checked"
+        assert stored["payout_reference"] == "tx-history-1"
+        assert stored["payout_at"] is not None
+
+
+def test_withdrawal_rejection_history_is_preserved():
+    with TestClient(app, base_url=https) as referrer:
+        first = register(referrer, "referrer-reject-history")
+        code = first["referral_code"]
+    with TestClient(app, base_url=https) as buyer:
+        register(buyer, "buyer-reject-history", referral_code=code)
+        checkout = buyer.post("/billing/checkout", json={})
+        buyer.post("/billing/sandbox/confirm",
+                   json={"payment_id": checkout.json()["payment"]["payment_id"]})
+    requested = referrer.post("/billing/withdrawals", json={
+        "amount_usd_cents": 100, "currency": "USDT",
+        "address": "TXyz1234567890abcdef"})
+    assert requested.status_code == 201, requested.text
+    withdrawal_id = requested.json()["withdrawal_id"]
+    with TestClient(app, base_url=https) as admin:
+        login(admin)
+        rejected = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/reject",
+                              json={"note": "wrong payout network"})
+        assert rejected.status_code == 200, rejected.text
+        decision = rejected.json()
+        assert decision["status"] == "rejected"
+        assert decision["note"] == "wrong payout network"
+        assert decision["decided_by"] == "workspace-admin"
+        assert decision["decided_at"]
+        pay = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/pay",
+                         json={"payout_reference": "tx-should-not-pay"})
+        assert pay.status_code == 409
+        stored = admin.get("/billing/admin/withdrawals?status=rejected").json()["items"][0]
+        assert stored["note"] == "wrong payout network"
+        assert stored["decided_at"] == decision["decided_at"]
+        assert stored["payout_reference"] is None
+
+
+def _admin_login(client: TestClient, username: str,
+                 password: str = "a strong separate password 91") -> dict:
+    response = client.post("/admin/auth/login",
+                           json={"username": username, "password": password},
+                           headers={"Origin": ORIGIN})
+    assert response.status_code == 200, response.text
+    client.headers.update({"Origin": ORIGIN,
+                           "X-CSRF-Token": response.json()["csrf_token"]})
+    return response.json()
+
+
+def test_payout_address_is_masked_in_lists_and_revealed_only_by_owner_or_finance():
+    full_address = "TXyz1234567890abcdef"
+    with TestClient(app, base_url=https) as owner:
+        login(owner)
+        for username, role in (("privacy-finance", "admin"),
+                               ("privacy-support", "admin"),
+                               ("privacy-viewer", "viewer")):
+            payload = {"username": username,
+                       "password": "a strong separate password 91", "role": role}
+            if role == "admin":
+                payload["admin_role"] = username.split("-")[1]
+            created = owner.post("/auth/users", json=payload)
+            assert created.status_code == 201, created.text
+    with TestClient(app, base_url=https) as referrer:
+        first = register(referrer, "referrer-privacy")
+        code = first["referral_code"]
+    with TestClient(app, base_url=https) as buyer:
+        register(buyer, "buyer-privacy", referral_code=code)
+        checkout = buyer.post("/billing/checkout", json={})
+        buyer.post("/billing/sandbox/confirm",
+                   json={"payment_id": checkout.json()["payment"]["payment_id"]})
+    with TestClient(app, base_url=https) as referrer:
+        login(referrer, "referrer-privacy", PASSWORD)
+        created_withdrawal = referrer.post("/billing/withdrawals", json={
+            "amount_usd_cents": 100, "currency": "USDT", "address": full_address})
+        assert created_withdrawal.status_code == 201, created_withdrawal.text
+        withdrawal_id = created_withdrawal.json()["withdrawal_id"]
+        assert created_withdrawal.json()["address"] == "TXyz…cdef"
+        own = referrer.get("/billing/withdrawals")
+        assert own.status_code == 200
+        assert full_address not in own.text
+        assert own.json()["items"][0]["address"] == "TXyz…cdef"
+
+    with TestClient(app, base_url=https) as owner:
+        login(owner)
+        listing = owner.get("/billing/admin/withdrawals")
+        assert listing.status_code == 200
+        assert full_address not in listing.text
+        assert listing.json()["items"][0]["address"] == "TXyz…cdef"
+        dashboard = owner.get("/admin/dashboard")
+        assert dashboard.status_code == 200
+        assert full_address not in dashboard.text
+        assert "address" not in dashboard.json()
+        revealed = owner.get(f"/billing/admin/withdrawals/{withdrawal_id}/payout-address")
+        assert revealed.status_code == 200
+        assert revealed.json() == {"withdrawal_id": withdrawal_id, "address": full_address}
+        missing = owner.get("/billing/admin/withdrawals/does-not-exist/payout-address")
+        assert missing.status_code == 404
+        audit = owner.get("/auth/audit")
+        assert audit.status_code == 200
+        assert full_address not in audit.text
+
+    with TestClient(app, base_url=https) as finance:
+        _admin_login(finance, "privacy-finance")
+        revealed = finance.get(f"/billing/admin/withdrawals/{withdrawal_id}/payout-address")
+        assert revealed.status_code == 200
+        assert revealed.json()["address"] == full_address
+        listing = finance.get("/billing/admin/withdrawals")
+        assert listing.status_code == 200
+        assert full_address not in listing.text
+        assert listing.json()["items"][0]["address"] == "TXyz…cdef"
+
+    with TestClient(app, base_url=https) as support:
+        _admin_login(support, "privacy-support")
+        assert support.get(
+            f"/billing/admin/withdrawals/{withdrawal_id}/payout-address").status_code == 403
+        assert support.get("/billing/admin/withdrawals").status_code == 403
+
+    with TestClient(app, base_url=https) as viewer:
+        login(viewer, "privacy-viewer", "a strong separate password 91")
+        assert viewer.get(
+            f"/billing/admin/withdrawals/{withdrawal_id}/payout-address").status_code == 403
+
+    with TestClient(app, base_url=https) as anonymous:
+        assert anonymous.get(
+            f"/billing/admin/withdrawals/{withdrawal_id}/payout-address").status_code == 401
+        assert anonymous.get("/billing/admin/withdrawals").status_code == 401
+
+
+def test_withdrawal_status_filter_applies_before_limit_and_reports_total():
+    base = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    with TestClient(app, base_url=https) as admin:
+        repository: BillingRepository = app.state.billing_repository
+        with repository._db() as db:
+            for index in range(100):
+                db.execute(
+                    "INSERT INTO billing_withdrawals(withdrawal_id,user_id,amount_usd_cents,"
+                    "currency,address,status,requested_at,decided_at,decided_by,note) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"w-rejected-{index:03d}", "filter-user", 100, "USDT",
+                     "TXyz1234567890abcdef", "rejected",
+                     (base + timedelta(minutes=index + 10)).isoformat(),
+                     (base + timedelta(minutes=index + 11)).isoformat(), "root", "not eligible"))
+            for index in range(3):
+                db.execute(
+                    "INSERT INTO billing_withdrawals(withdrawal_id,user_id,amount_usd_cents,"
+                    "currency,address,status,requested_at,decided_at,decided_by,note,"
+                    "payout_reference,payout_at,payout_by) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"w-paid-{index:03d}", "filter-user", 100, "USDT",
+                     "TXyz1234567890abcdef", "paid",
+                     (base + timedelta(minutes=index)).isoformat(),
+                     (base + timedelta(minutes=index + 1)).isoformat(), "root",
+                     "approved", f"tx-paid-{index}",
+                     (base + timedelta(minutes=index + 2)).isoformat(), "root"))
+        login(admin)
+        unfiltered = admin.get("/billing/admin/withdrawals")
+        assert unfiltered.status_code == 200
+        assert len(unfiltered.json()["items"]) == 100
+        assert unfiltered.json()["total"] == 103
+        assert all(item["status"] == "rejected" for item in unfiltered.json()["items"])
+
+        paid = admin.get("/billing/admin/withdrawals?status=paid")
+        assert paid.status_code == 200
+        assert len(paid.json()["items"]) == 3
+        assert paid.json()["total"] == 3
+        assert all(item["status"] == "paid" for item in paid.json()["items"])
+        assert {item["withdrawal_id"] for item in paid.json()["items"]} == {
+            "w-paid-000", "w-paid-001", "w-paid-002"}
+
+        limited = admin.get("/billing/admin/withdrawals?status=paid&limit=2")
+        assert len(limited.json()["items"]) == 2
+        assert limited.json()["total"] == 3
+        rejected = admin.get("/billing/admin/withdrawals?status=rejected&limit=100")
+        assert len(rejected.json()["items"]) == 100
+        assert rejected.json()["total"] == 100
+
+
 def test_admin_created_accounts_keep_workspace_access_without_a_trial():
     with TestClient(app, base_url=https) as admin:
         login(admin)
@@ -629,6 +912,107 @@ def test_email_verification_token_expires_and_duplicate_email_is_rejected():
         assert legacy["email"] is None
 
 
+def test_password_reset_flow_is_generic_single_use_and_revokes_sessions():
+    from app.auth import PASSWORD_RESET_MAX_PER_WINDOW, validate_password
+    with TestClient(app, base_url=https) as client:
+        session = register(client, "reset-user")
+        user_id = session["user"]["user_id"]
+        email = "reset-user@example.test"
+        old_session_cookie = client.cookies.get("__Host-signal_session")
+        repository: BillingRepository = app.state.billing_repository
+        auth_repository = app.state.auth
+
+        # Known and unknown addresses get the same generic response.
+        known = client.post("/auth/password/forgot", json={"email": email}, headers={"Origin": ORIGIN})
+        assert known.status_code == 200
+        generic = known.json()
+        assert generic["ok"] is True and "If an account exists" in generic["message"]
+        unknown = client.post("/auth/password/forgot", json={"email": "nobody@example.test"},
+                              headers={"Origin": ORIGIN})
+        assert unknown.status_code == 200 and unknown.json() == generic
+        assert auth_repository.list_users()  # account list is unchanged
+        with repository._db() as db:
+            messages = db.execute("SELECT * FROM billing_email_outbox ORDER BY created_at").fetchall()
+        reset_message = [m for m in messages if m["subject"] == "Reset your BANKRUPT AI password"]
+        assert len(reset_message) == 1  # unknown address does not queue mail
+        url = reset_message[0]["verification_url"]
+        assert "/reset-password?token=" in url
+        token = url.split("token=", 1)[1]
+        assert len(token) >= 32
+        with auth_repository._db() as db:
+            rows = db.execute("SELECT * FROM auth_password_resets WHERE user_id=?", (user_id,)).fetchall()
+        assert len(rows) == 1
+        assert len(rows[0]["token_hash"]) == 64 and rows[0]["token_hash"] != token
+        stored = auth_repository._db()
+        # Message body and URL contain the token only for email delivery; no API response does.
+        assert token not in known.text
+
+        # Cooldown prevents a second email inside 60 seconds but keeps the response generic.
+        again = client.post("/auth/password/forgot", json={"email": email}, headers={"Origin": ORIGIN})
+        assert again.status_code == 200 and again.json() == generic
+        with repository._db() as db:
+            count = db.execute("SELECT COUNT(*) FROM billing_email_outbox WHERE subject='Reset your BANKRUPT AI password'").fetchone()[0]
+        assert count == 1
+
+        # A new reset link invalidates the earlier link.
+        newer = auth_repository.create_password_reset(
+            user_id, email, now=datetime.now(timezone.utc) + timedelta(minutes=5), enforce_cooldown=False)
+        stale = client.post("/auth/password/reset", json={"token": token,
+                              "new_password": "another strong password 77"})
+        assert stale.status_code == 400
+
+        # Invalid and expired tokens are rejected without changing the password.
+        invalid = client.post("/auth/password/reset", json={"token": "x" * 40,
+                               "new_password": "another strong password 77"})
+        assert invalid.status_code == 400
+        with pytest.raises(ValueError):
+            validate_password("short")
+        expired_issue = auth_repository.create_password_reset(
+            user_id, email, now=datetime.now(timezone.utc) - timedelta(hours=2), enforce_cooldown=False)
+        expired = client.post("/auth/password/reset", json={"token": expired_issue["token"],
+                               "new_password": "another strong password 77"})
+        assert expired.status_code == 400
+        assert client.post("/auth/login", json={"username": "reset-user", "password": PASSWORD},
+                           headers={"Origin": ORIGIN}).status_code == 200
+
+        # A valid token changes the password, revokes old sessions and consumes the token.
+        fresh = auth_repository.create_password_reset(
+            user_id, email, now=datetime.now(timezone.utc) + timedelta(minutes=6), enforce_cooldown=False)
+        # Use a separate client for the reset so the old session cookie can be checked separately.
+        with TestClient(app, base_url=https) as anonymous:
+            reset = anonymous.post("/auth/password/reset", json={
+                "token": fresh["token"], "new_password": "another strong password 77"})
+            assert reset.status_code == 200
+            assert reset.json()["ok"] is True
+            assert fresh["token"] not in reset.text
+            reused = anonymous.post("/auth/password/reset", json={
+                "token": fresh["token"], "new_password": "yet another strong password 88"})
+            assert reused.status_code == 400
+        assert client.get("/signals/latest").status_code == 401  # old session revoked
+        with TestClient(app, base_url=https) as relogin:
+            old = relogin.post("/auth/login", json={"username": "reset-user", "password": PASSWORD},
+                                headers={"Origin": ORIGIN})
+            assert old.status_code == 401
+            new_login = relogin.post("/auth/login", json={"username": "reset-user",
+                                       "password": "another strong password 77"},
+                                     headers={"Origin": ORIGIN})
+            assert new_login.status_code == 200
+            status = relogin.get("/billing/status").json()
+            assert status["email"]["verified"] is True
+            assert status["entitlement"]["reason"] == "trial"
+
+    # Address rate limit returns 429 after the configured limit.
+    with TestClient(app, base_url=https, client=("198.51.100.77", 50000)) as limited:
+        for _ in range(PASSWORD_RESET_MAX_PER_WINDOW):
+            response = limited.post("/auth/password/forgot", json={"email": "nobody@example.test"},
+                                    headers={"Origin": ORIGIN})
+            assert response.status_code == 200
+        blocked = limited.post("/auth/password/forgot", json={"email": "nobody@example.test"},
+                                headers={"Origin": ORIGIN})
+        assert blocked.status_code == 429
+        assert int(blocked.headers["retry-after"]) > 0
+
+
 def test_partial_and_repeated_withdrawals_keep_the_ledger_exact(tmp_path):
     service = _service(tmp_path)
     repository = service.repository
@@ -805,3 +1189,136 @@ def test_email_delivery_is_configurable_and_fails_closed(tmp_path, monkeypatch):
         BillingService(repository, webhook_secret="x", email_mode="pigeon")
     with pytest.raises(RuntimeError, match="BILLING_SMTP_HOST"):
         BillingService(repository, webhook_secret="x", email_mode="smtp")
+
+
+def test_ban_preserves_subscription_and_blocks_banned_user_financial_actions():
+    with TestClient(app, base_url=https) as referrer:
+        first = register(referrer, "ban-actions-referrer")
+        code = first["referral_code"]
+    with TestClient(app, base_url=https) as buyer:
+        second = register(buyer, "ban-actions-buyer", referral_code=code)
+        buyer_id = second["user"]["user_id"]
+        checkout = buyer.post("/billing/checkout", json={})
+        payment_id = checkout.json()["payment"]["payment_id"]
+        confirmed = buyer.post("/billing/sandbox/confirm", json={"payment_id": payment_id})
+        assert confirmed.json()["outcome"] == "verified"
+
+    with TestClient(app, base_url=https) as admin:
+        login(admin)
+        banned = admin.post(f"/admin/users/{buyer_id}/restrictions",
+                            json={"action": "ban", "reason": "payment fraud"})
+        assert banned.status_code == 200, banned.text
+        # A ban does not cancel or alter the subscription or commission ledger.
+        assert app.state.billing_repository.subscription(buyer_id)["status"] == "active"
+        commissions = app.state.billing_repository.list_commissions(limit=10)
+        assert commissions and commissions[0]["status"] == "approved"
+        assert commissions[0]["amount_usd_cents"] == 100
+        # Corrective refunds remain available to finance while the ban is active.
+        refund = admin.post(f"/billing/admin/payments/{payment_id}/refund",
+                            json={"reason": "fraud refund"})
+        assert refund.status_code == 200, refund.text
+
+    # The banned account cannot start a new checkout or withdrawal.
+    assert buyer.post("/billing/checkout", json={}).status_code == 401
+    assert buyer.post("/billing/withdrawals", json={
+        "amount_usd_cents": 100, "currency": "USDT",
+        "address": "TXyz1234567890abcdef"}).status_code == 401
+    assert buyer.post("/billing/sandbox/confirm",
+                      json={"payment_id": payment_id}).status_code == 401
+
+
+def test_ban_blocks_payout_and_commission_approvals_until_restriction_is_lifted():
+    with TestClient(app, base_url=https) as referrer:
+        first = register(referrer, "ban-payout-referrer")
+        code = first["referral_code"]
+        referrer_id = first["user"]["user_id"]
+    with TestClient(app, base_url=https) as buyer:
+        register(buyer, "ban-payout-buyer", referral_code=code)
+        checkout = buyer.post("/billing/checkout", json={})
+        buyer.post("/billing/sandbox/confirm",
+                   json={"payment_id": checkout.json()["payment"]["payment_id"]})
+    withdrawal = referrer.post("/billing/withdrawals", json={
+        "amount_usd_cents": 100, "currency": "USDT",
+        "address": "TXyz1234567890abcdef"})
+    assert withdrawal.status_code == 201, withdrawal.text
+    withdrawal_id = withdrawal.json()["withdrawal_id"]
+
+    with TestClient(app, base_url=https) as admin:
+        login(admin)
+        assert admin.post(f"/admin/users/{referrer_id}/restrictions",
+                          json={"action": "ban", "reason": "fraud review"}
+                          ).status_code == 200
+        # Pending records survive the ban unchanged, and audit history stays.
+        stored = app.state.billing_repository.withdrawal(withdrawal_id)
+        assert stored["status"] == "requested" and stored["decided_by"] is None
+        commission = app.state.billing_repository.list_commissions(
+            referrer_user_id=referrer_id)[0]
+        assert commission["status"] == "approved"
+        assert app.state.billing_repository.balance(referrer_id)["reserved_usd_cents"] == 100
+        events = [item["event"] for item in admin.get("/auth/audit").json()["items"]]
+        assert "admin.user.banned" in events
+        assert "billing.withdrawal.requested" in events
+
+        blocked = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/approve",
+                             json={"note": "approved while banned"})
+        assert blocked.status_code == 409
+        assert "active ban restriction" in blocked.text
+        assert app.state.billing_repository.withdrawal(withdrawal_id)["status"] == "requested"
+
+        # After unban the pending withdrawal can be approved normally.
+        assert admin.post(f"/admin/users/{referrer_id}/unban",
+                          json={"reason": "review complete"}).status_code == 200
+        approved = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/approve",
+                              json={"note": "checked after review"})
+        assert approved.status_code == 200, approved.text
+
+        # An already-approved withdrawal cannot be paid while the account is banned.
+        assert admin.post(f"/admin/users/{referrer_id}/restrictions",
+                          json={"action": "ban", "reason": "new fraud report"}
+                          ).status_code == 200
+        blocked_pay = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/pay",
+                                 json={"payout_reference": "tx-blocked"})
+        assert blocked_pay.status_code == 409
+        assert "active ban restriction" in blocked_pay.text
+        held = app.state.billing_repository.withdrawal(withdrawal_id)
+        assert held["status"] == "approved" and held["payout_reference"] is None
+        assert app.state.billing_repository.balance(referrer_id)["reserved_usd_cents"] == 100
+
+        # Pending commission approval is blocked; a corrective rejection is allowed.
+        assert admin.post(f"/admin/users/{referrer_id}/unban",
+                          json={"reason": "needed for payout"}).status_code == 200
+        with TestClient(app, base_url=https) as second_buyer:
+            register(second_buyer, "ban-payout-buyer-2", referral_code=code)
+            checkout = second_buyer.post("/billing/checkout", json={})
+            second_buyer.post("/billing/sandbox/confirm",
+                              json={"payment_id": checkout.json()["payment"]["payment_id"]})
+        commissions = app.state.billing_repository.list_commissions(
+            referrer_user_id=referrer_id)
+        pending_commission = next(item for item in commissions
+                                  if item["commission_id"] != commission["commission_id"])
+        with app.state.billing_repository._db() as db:
+            db.execute("UPDATE billing_commissions SET status='pending',approved_at=NULL "
+                       "WHERE commission_id=?", (pending_commission["commission_id"],))
+        assert admin.post(f"/admin/users/{referrer_id}/restrictions",
+                          json={"action": "ban", "reason": "commission review"}
+                          ).status_code == 200
+        blocked_approve = admin.post(
+            f"/billing/admin/commissions/{pending_commission['commission_id']}/approve",
+            json={"reason": "approve while banned"})
+        assert blocked_approve.status_code == 409
+        assert "active ban restriction" in blocked_approve.text
+        assert app.state.billing_repository.commission(
+            pending_commission["commission_id"])["status"] == "pending"
+        rejected = admin.post(
+            f"/billing/admin/commissions/{pending_commission['commission_id']}/reject",
+            json={"reason": "rejected during ban review"})
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["status"] == "rejected"
+
+        # The approved withdrawal can be paid after the restriction is lifted.
+        assert admin.post(f"/admin/users/{referrer_id}/unban",
+                          json={"reason": "review complete again"}).status_code == 200
+        paid = admin.post(f"/billing/admin/withdrawals/{withdrawal_id}/pay",
+                          json={"payout_reference": "tx-after-unban"})
+        assert paid.status_code == 200, paid.text
+        assert paid.json()["status"] == "paid"

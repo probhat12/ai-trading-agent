@@ -16,7 +16,32 @@ SESSION_HOURS = 8
 LOGIN_WINDOW = timedelta(minutes=15)
 LOGIN_LOCK = timedelta(minutes=15)
 LOGIN_FAILURE_LIMIT = 5
+PASSWORD_RESET_TTL_MINUTES = 60
+PASSWORD_RESET_COOLDOWN_SECONDS = 60
+PASSWORD_RESET_WINDOW_MINUTES = 15
+PASSWORD_RESET_MAX_PER_WINDOW = 5
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$")
+ADMIN_ROLES = ("owner", "finance", "support")
+ADMIN_PERMISSIONS = {
+    "owner": frozenset({"dashboard:read", "users:read", "users:restrict",
+                        "premium:manage", "billing:manage", "audit:read",
+                        "admins:manage"}),
+    "finance": frozenset({"dashboard:read", "users:read", "billing:manage",
+                          "audit:read"}),
+    "support": frozenset({"dashboard:read", "users:read", "users:restrict",
+                          "audit:read"}),
+}
+
+
+def admin_permissions(role: str, admin_role: str | None) -> frozenset[str]:
+    """Return permissions for an administrator.
+
+    Legacy administrator rows without an explicit admin_role are treated as
+    owners. New administrators are always created with an explicit role.
+    """
+    if role != "admin":
+        return frozenset()
+    return ADMIN_PERMISSIONS.get(admin_role or "owner", frozenset())
 
 
 def utc_now() -> datetime:
@@ -57,11 +82,16 @@ class AuthUser:
     role: str
     active: bool
     created_at: str
+    admin_role: str | None = None
 
-    def public(self) -> dict[str, str | bool]:
+    def public(self) -> dict[str, str | bool | None]:
         return {"user_id": self.user_id, "username": self.username,
                 "role": self.role, "active": self.active,
                 "created_at": self.created_at}
+
+    def admin_public(self) -> dict[str, object]:
+        return {**self.public(), "admin_role": self.admin_role,
+                "permissions": sorted(admin_permissions(self.role, self.admin_role))}
 
 
 class AuthenticationRepository:
@@ -99,7 +129,8 @@ class AuthenticationRepository:
                     role TEXT NOT NULL CHECK(role IN ('admin','viewer')),
                     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    admin_role TEXT CHECK(admin_role IN ('owner','finance','support'))
                 );
                 CREATE TABLE IF NOT EXISTS auth_sessions(
                     token_hash TEXT PRIMARY KEY,
@@ -128,7 +159,55 @@ class AuthenticationRepository:
                     detail TEXT
                 );
                 CREATE INDEX IF NOT EXISTS auth_audit_time ON auth_audit_log(occurred_at DESC);
+                CREATE TABLE IF NOT EXISTS auth_password_resets(
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES auth_users(user_id),
+                    email TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    consumed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS auth_password_resets_user ON auth_password_resets(user_id,created_at DESC);
+                CREATE TABLE IF NOT EXISTS auth_password_reset_limits(
+                    scope TEXT NOT NULL CHECK(scope IN ('email','address')),
+                    subject TEXT NOT NULL,
+                    window_started_at TEXT NOT NULL,
+                    requests INTEGER NOT NULL,
+                    PRIMARY KEY(scope,subject)
+                );
+                CREATE TABLE IF NOT EXISTS admin_restrictions(
+                    restriction_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES auth_users(user_id),
+                    action TEXT NOT NULL CHECK(action IN ('ban','suspend')),
+                    reason TEXT NOT NULL,
+                    admin_id TEXT NOT NULL,
+                    admin_username TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    lifted_at TEXT,
+                    lifted_by TEXT,
+                    lift_reason TEXT,
+                    account_was_active INTEGER NOT NULL DEFAULT 1
+                        CHECK(account_was_active IN (0,1))
+                );
+                CREATE INDEX IF NOT EXISTS admin_restrictions_user
+                    ON admin_restrictions(user_id,created_at DESC);
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(auth_users)")}
+            if "admin_role" not in columns:
+                db.execute("ALTER TABLE auth_users ADD COLUMN admin_role TEXT "
+                           "CHECK(admin_role IN ('owner','finance','support'))")
+            restriction_columns = {row[1] for row in
+                                   db.execute("PRAGMA table_info(admin_restrictions)")}
+            if "account_was_active" not in restriction_columns:
+                # Existing restrictions are assumed to have been applied to an
+                # active account, which preserves the earlier unban behavior.
+                db.execute("ALTER TABLE admin_restrictions ADD COLUMN account_was_active "
+                           "INTEGER NOT NULL DEFAULT 1")
+            # Existing administrators keep full control; new administrators are
+            # created with an explicit, least-privilege admin role.
+            db.execute("UPDATE auth_users SET admin_role='owner' "
+                       "WHERE role='admin' AND admin_role IS NULL")
 
     def ensure_bootstrap_admin(self, username: str | None, password: str | None,
                                *, now: datetime | None = None) -> None:
@@ -150,14 +229,48 @@ class AuthenticationRepository:
             normalized = normalize_username(username)
             validate_password(password)
             digest = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12))
-            db.execute("INSERT INTO auth_users VALUES(?,?,?,?,?,?,?)",
-                       (secrets.token_hex(16), normalized, digest, "admin", 1, current, current))
+            db.execute("INSERT INTO auth_users(user_id,username,password_hash,role,active,created_at,updated_at,admin_role) "
+                       "VALUES(?,?,?,?,?,?,?,?)",
+                       (secrets.token_hex(16), normalized, digest, "admin", 1, current, current, "owner"))
             db.execute("COMMIT")
 
     @staticmethod
     def _user(row: sqlite3.Row) -> AuthUser:
+        admin_role = row["admin_role"] if "admin_role" in row.keys() else None
         return AuthUser(row["user_id"], row["username"], row["role"],
-                        bool(row["active"]), row["created_at"])
+                        bool(row["active"]), row["created_at"], admin_role)
+
+    def _expire_suspensions(self, db: sqlite3.Connection, now: datetime) -> None:
+        """Lift expired temporary suspensions without overriding an independent disable.
+
+        A suspension only reactivates an account when the account was active when
+        the restriction was applied, and no other active restriction remains.
+        """
+        moment = timestamp(now)
+        expired = db.execute(
+            "SELECT restriction_id,user_id,account_was_active FROM admin_restrictions "
+            "WHERE action='suspend' AND lifted_at IS NULL AND expires_at IS NOT NULL "
+            "AND expires_at<=?", (moment,)).fetchall()
+        if not expired:
+            return
+        for row in expired:
+            db.execute("UPDATE admin_restrictions SET lifted_at=expires_at,lifted_by='system',"
+                       "lift_reason='suspension expired' WHERE restriction_id=?",
+                       (row["restriction_id"],))
+        reactivate: dict[str, bool] = {}
+        for row in expired:
+            user_id = row["user_id"]
+            reactivate[user_id] = (reactivate.get(user_id, False)
+                                   or bool(row["account_was_active"]))
+        for user_id, was_active in reactivate.items():
+            if not was_active:
+                continue
+            active_restriction = db.execute(
+                "SELECT 1 FROM admin_restrictions WHERE user_id=? AND lifted_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?) LIMIT 1", (user_id, moment)).fetchone()
+            if active_restriction is None:
+                db.execute("UPDATE auth_users SET active=1,updated_at=? WHERE user_id=?",
+                           (moment, user_id))
 
     @staticmethod
     def _coerce_password_hash(value: object) -> bytes:
@@ -242,6 +355,7 @@ class AuthenticationRepository:
         if retry_after is not None:
             return None
         with self._db() as db:
+            self._expire_suspensions(db, current)
             row = db.execute("SELECT * FROM auth_users WHERE username=? COLLATE NOCASE",
                              (normalized,)).fetchone()
         stored = self._coerce_password_hash(row["password_hash"]) if row else self._dummy_hash
@@ -269,6 +383,7 @@ class AuthenticationRepository:
             return None
         current = now or utc_now()
         with self._db() as db:
+            self._expire_suspensions(db, current)
             row = db.execute("SELECT u.*,s.csrf_token,s.expires_at,s.token_hash FROM auth_sessions s JOIN auth_users u USING(user_id) WHERE s.token_hash=?",
                              (_token_hash(token),)).fetchone()
             if row is None:
@@ -319,54 +434,354 @@ class AuthenticationRepository:
 
     def list_users(self) -> list[AuthUser]:
         with self._db() as db:
+            self._expire_suspensions(db, utc_now())
             rows = db.execute("SELECT * FROM auth_users ORDER BY username").fetchall()
         return [self._user(row) for row in rows]
 
+    def get_user(self, user_id: str) -> AuthUser | None:
+        with self._db() as db:
+            self._expire_suspensions(db, utc_now())
+            row = db.execute("SELECT * FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
+        return self._user(row) if row else None
+
     def create_user(self, username: str, password: str, role: str,
-                    *, now: datetime | None = None) -> AuthUser:
+                    *, admin_role: str | None = None,
+                    now: datetime | None = None) -> AuthUser:
         normalized = normalize_username(username)
         validate_password(password)
         if role not in {"admin", "viewer"}:
             raise ValueError("Role must be admin or viewer.")
+        if role == "admin":
+            admin_role = admin_role or "support"
+            if admin_role not in ADMIN_ROLES:
+                raise ValueError("Admin role must be owner, finance, or support.")
+        else:
+            admin_role = None
         digest = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12))
         current = timestamp(now or utc_now())
         user_id = secrets.token_hex(16)
         with self._db() as db:
             try:
-                db.execute("INSERT INTO auth_users VALUES(?,?,?,?,?,?,?)",
-                           (user_id, normalized, digest, role, 1, current, current))
+                db.execute("INSERT INTO auth_users(user_id,username,password_hash,role,active,created_at,updated_at,admin_role) "
+                           "VALUES(?,?,?,?,?,?,?,?)",
+                           (user_id, normalized, digest, role, 1, current, current, admin_role))
             except sqlite3.IntegrityError as exc:
                 raise ValueError("A user with that username already exists.") from exc
             row = db.execute("SELECT * FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
         return self._user(row)
 
     def update_user(self, user_id: str, *, role: str | None = None,
-                    active: bool | None = None, now: datetime | None = None) -> AuthUser | None:
+                    active: bool | None = None, admin_role: str | None = None,
+                    now: datetime | None = None) -> AuthUser | None:
         if role is not None and role not in {"admin", "viewer"}:
             raise ValueError("Role must be admin or viewer.")
-        if role is None and active is None:
-            raise ValueError("Provide a role or active state.")
+        if admin_role is not None and admin_role not in ADMIN_ROLES:
+            raise ValueError("Admin role must be owner, finance, or support.")
+        if role is None and active is None and admin_role is None:
+            raise ValueError("Provide a role, admin role, or active state.")
         current = timestamp(now or utc_now())
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._expire_suspensions(db, now or utc_now())
             row = db.execute("SELECT * FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
             if row is None:
                 db.execute("COMMIT")
                 return None
             next_role = role or row["role"]
             next_active = int(active if active is not None else row["active"])
+            if next_role == "viewer":
+                next_admin_role = None
+            elif role == "admin" and row["role"] != "admin":
+                next_admin_role = admin_role or "support"
+            else:
+                next_admin_role = admin_role or row["admin_role"] or "owner"
+            active_restriction = db.execute(
+                "SELECT 1 FROM admin_restrictions WHERE user_id=? AND lifted_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?) LIMIT 1",
+                (user_id, current)).fetchone()
+            if active is True and active_restriction is not None:
+                db.execute("ROLLBACK")
+                raise ValueError("Cannot reactivate an account with an active restriction.")
             if row["role"] == "admin" and row["active"] and (next_role != "admin" or not next_active):
                 count = db.execute("SELECT COUNT(*) FROM auth_users WHERE active=1 AND role='admin'").fetchone()[0]
                 if count <= 1:
                     db.execute("ROLLBACK")
                     raise ValueError("The final active administrator cannot be disabled or demoted.")
-            db.execute("UPDATE auth_users SET role=?,active=?,updated_at=? WHERE user_id=?",
-                       (next_role, next_active, current, user_id))
+            if (row["role"] == "admin" and row["active"]
+                    and (row["admin_role"] or "owner") == "owner"
+                    and (next_role != "admin" or not next_active or next_admin_role != "owner")):
+                owners = db.execute("SELECT COUNT(*) FROM auth_users WHERE active=1 AND role='admin' "
+                                    "AND (admin_role='owner' OR admin_role IS NULL)").fetchone()[0]
+                if owners <= 1:
+                    db.execute("ROLLBACK")
+                    raise ValueError("The final active owner cannot be disabled, demoted, or reassigned.")
+            db.execute("UPDATE auth_users SET role=?,admin_role=?,active=?,updated_at=? WHERE user_id=?",
+                       (next_role, next_admin_role, next_active, current, user_id))
+            if active is False:
+                # An explicit disable is an independent restriction. Lifting a
+                # ban or suspension later must not reactivate this account.
+                db.execute("UPDATE admin_restrictions SET account_was_active=0 "
+                           "WHERE user_id=? AND lifted_at IS NULL", (user_id,))
             if not next_active:
                 db.execute("DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
             updated = db.execute("SELECT * FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
             db.execute("COMMIT")
         return self._user(updated)
+
+    def active_user(self, user_id: str) -> AuthUser | None:
+        with self._db() as db:
+            self._expire_suspensions(db, utc_now())
+            row = db.execute("SELECT * FROM auth_users WHERE user_id=? AND active=1",
+                             (user_id,)).fetchone()
+        return self._user(row) if row else None
+
+    @staticmethod
+    def _restriction(row: sqlite3.Row) -> dict:
+        return dict(row)
+
+    def list_restrictions(self, user_id: str) -> list[dict]:
+        with self._db() as db:
+            self._expire_suspensions(db, utc_now())
+            rows = db.execute(
+                "SELECT * FROM admin_restrictions WHERE user_id=? "
+                "ORDER BY created_at DESC, rowid DESC", (user_id,)).fetchall()
+        return [self._restriction(row) for row in rows]
+
+    def active_restrictions_map(self, *, now: datetime | None = None) -> dict[str, dict]:
+        current = timestamp(now or utc_now())
+        with self._db() as db:
+            self._expire_suspensions(db, now or utc_now())
+            rows = db.execute(
+                "SELECT * FROM admin_restrictions WHERE lifted_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?) "
+                "ORDER BY created_at ASC, rowid ASC", (current,)).fetchall()
+        active: dict[str, dict] = {}
+        for row in rows:
+            active[row["user_id"]] = self._restriction(row)
+        return active
+
+    def admin_metrics(self, *, now: datetime | None = None) -> dict:
+        current = (now or utc_now()).astimezone(timezone.utc)
+        since = timestamp(current - timedelta(days=30))
+        with self._db() as db:
+            self._expire_suspensions(db, current)
+            total = db.execute("SELECT COUNT(*) FROM auth_users").fetchone()[0]
+            active = db.execute("SELECT COUNT(*) FROM auth_users WHERE active=1").fetchone()[0]
+            recent = db.execute("SELECT COUNT(*) FROM auth_users WHERE created_at>=?",
+                                (since,)).fetchone()[0]
+            admins = db.execute(
+                "SELECT COUNT(*) FROM auth_users WHERE role='admin'").fetchone()[0]
+        return {"total_users": total, "active_users": active,
+                "new_registrations_30d": recent, "administrator_accounts": admins}
+
+    def active_restriction(self, user_id: str, *, now: datetime | None = None) -> dict | None:
+        current = timestamp(now or utc_now())
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM admin_restrictions WHERE user_id=? AND lifted_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?) "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (user_id, current)).fetchone()
+        return self._restriction(row) if row else None
+
+    def restrict_user(self, user_id: str, *, action: str, reason: str,
+                      admin: AuthUser, expires_at: datetime | None = None,
+                      now: datetime | None = None) -> dict:
+        """Ban or temporarily suspend a non-administrator account.
+
+        The restriction row records the administrator ID, action, reason and
+        timestamp. Sessions are revoked immediately by deactivating the account.
+        """
+        if action not in {"ban", "suspend"}:
+            raise ValueError("Restriction action must be ban or suspend.")
+        clean_reason = reason.strip()
+        if len(clean_reason) < 3:
+            raise ValueError("A restriction reason of at least 3 characters is required.")
+        current = (now or utc_now()).astimezone(timezone.utc)
+        moment = timestamp(current)
+        expiry = timestamp(expires_at) if expires_at is not None else None
+        if action == "suspend" and expires_at is None:
+            raise ValueError("A temporary suspension requires an end time.")
+        if action == "ban" and expires_at is not None:
+            raise ValueError("A ban cannot have an end time.")
+        if expires_at is not None and expires_at <= current:
+            raise ValueError("The suspension end time must be in the future.")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._expire_suspensions(db, current)
+            row = db.execute("SELECT * FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
+            if row is None:
+                db.execute("ROLLBACK")
+                raise LookupError("User not found.")
+            if row["user_id"] == admin.user_id:
+                db.execute("ROLLBACK")
+                raise ValueError("Administrators cannot restrict their own account.")
+            if row["role"] == "admin":
+                db.execute("ROLLBACK")
+                raise ValueError("Administrator accounts are managed from the administrators page.")
+            # Overlapping restrictions stay active independently. A ban is not
+            # replaced or lifted by a later suspension (or the reverse).
+            restriction_id = secrets.token_hex(16)
+            db.execute(
+                "INSERT INTO admin_restrictions(restriction_id,user_id,action,reason,"
+                "admin_id,admin_username,created_at,expires_at,account_was_active) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (restriction_id, user_id, action, clean_reason[:500], admin.user_id,
+                 admin.username[:64], moment, expiry, int(row["active"])))
+            db.execute("UPDATE auth_users SET active=0,updated_at=? WHERE user_id=?",
+                       (moment, user_id))
+            db.execute("DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
+            saved = db.execute("SELECT * FROM admin_restrictions WHERE restriction_id=?",
+                               (restriction_id,)).fetchone()
+            db.execute("COMMIT")
+        return self._restriction(saved)
+
+    def lift_user_restriction(self, user_id: str, *, admin: AuthUser, reason: str,
+                              now: datetime | None = None) -> dict:
+        """Unban or release a suspended account without overriding an independent disable."""
+        clean_reason = reason.strip()
+        if len(clean_reason) < 3:
+            raise ValueError("An unban reason of at least 3 characters is required.")
+        current = (now or utc_now()).astimezone(timezone.utc)
+        moment = timestamp(current)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
+            if row is None:
+                db.execute("ROLLBACK")
+                raise LookupError("User not found.")
+            active = db.execute(
+                "SELECT restriction_id,account_was_active FROM admin_restrictions "
+                "WHERE user_id=? AND lifted_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?) "
+                "ORDER BY created_at DESC, rowid DESC", (user_id, moment)).fetchall()
+            if not active:
+                db.execute("ROLLBACK")
+                raise ValueError("This account has no active restriction.")
+            db.execute("UPDATE admin_restrictions SET lifted_at=?,lifted_by=?,lift_reason=? "
+                       "WHERE user_id=? AND lifted_at IS NULL",
+                       (moment, admin.username[:64], clean_reason[:500], user_id))
+            remaining = db.execute(
+                "SELECT 1 FROM admin_restrictions WHERE user_id=? AND lifted_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?) LIMIT 1", (user_id, moment)).fetchone()
+            if remaining is None and any(item["account_was_active"] for item in active):
+                db.execute("UPDATE auth_users SET active=1,updated_at=? WHERE user_id=?",
+                           (moment, user_id))
+            lifted = db.execute("SELECT * FROM admin_restrictions WHERE user_id=? "
+                                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                                (user_id,)).fetchone()
+            db.execute("COMMIT")
+        return self._restriction(lifted)
+
+    def audit_for_user(self, user_id: str, username: str, *, limit: int = 50) -> list[dict]:
+        limit = max(1, min(int(limit), 200))
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT audit_id,occurred_at,event,actor,target,address,detail "
+                "FROM auth_audit_log WHERE target=? OR actor=? "
+                "ORDER BY occurred_at DESC, rowid DESC LIMIT ?",
+                (user_id, username, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _password_reset_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def reserve_password_reset_attempt(self, scope: str, subject: str, *,
+                                       now: datetime | None = None,
+                                       limit: int = PASSWORD_RESET_MAX_PER_WINDOW,
+                                       window_minutes: int = PASSWORD_RESET_WINDOW_MINUTES) -> int | None:
+        """Count a reset request for an email or address without storing it in clear."""
+        if scope not in {"email", "address"}:
+            raise ValueError("Password reset scope must be email or address.")
+        current = (now or utc_now()).astimezone(timezone.utc)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cutoff = timestamp(current - timedelta(minutes=2 * window_minutes))
+            db.execute("DELETE FROM auth_password_reset_limits WHERE window_started_at<?",
+                       (cutoff,))
+            row = db.execute("SELECT * FROM auth_password_reset_limits WHERE scope=? AND subject=?",
+                             (scope, subject)).fetchone()
+            if row is None or current - parse_timestamp(row["window_started_at"]) >= timedelta(minutes=window_minutes):
+                started, requests = current, 1
+            else:
+                started, requests = parse_timestamp(row["window_started_at"]), row["requests"] + 1
+            retry_after = None
+            if requests > limit:
+                retry_after = max(1, int(window_minutes * 60 - (current - started).total_seconds()))
+            db.execute("INSERT INTO auth_password_reset_limits VALUES(?,?,?,?) "
+                       "ON CONFLICT(scope,subject) DO UPDATE SET window_started_at=excluded.window_started_at,requests=excluded.requests",
+                       (scope, subject, timestamp(started), requests))
+            db.execute("COMMIT")
+        return retry_after
+
+    def create_password_reset(self, user_id: str, email: str, *,
+                              now: datetime | None = None,
+                              ttl_minutes: int = PASSWORD_RESET_TTL_MINUTES,
+                              enforce_cooldown: bool = True) -> dict:
+        """Issue a single-use reset token. Only its SHA-256 hash is stored."""
+        current = (now or utc_now()).astimezone(timezone.utc)
+        moment = timestamp(current)
+        clean_email = email.strip().casefold()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            user = db.execute("SELECT user_id FROM auth_users WHERE user_id=? AND active=1",
+                              (user_id,)).fetchone()
+            if user is None:
+                db.execute("ROLLBACK")
+                raise LookupError("Account is not active.")
+            latest = db.execute(
+                "SELECT created_at FROM auth_password_resets WHERE user_id=? "
+                "ORDER BY created_at DESC LIMIT 1", (user_id,)).fetchone()
+            if enforce_cooldown and latest is not None:
+                last = parse_timestamp(latest["created_at"])
+                if last is not None and (current - last).total_seconds() < PASSWORD_RESET_COOLDOWN_SECONDS:
+                    db.execute("ROLLBACK")
+                    raise ValueError("Wait before requesting another password reset email.")
+            # A new link invalidates every earlier unused link for this account.
+            db.execute("UPDATE auth_password_resets SET consumed_at=? "
+                       "WHERE user_id=? AND consumed_at IS NULL", (moment, user_id))
+            token = secrets.token_urlsafe(32)
+            expires_at = timestamp(current + timedelta(minutes=ttl_minutes))
+            db.execute("INSERT INTO auth_password_resets(token_hash,user_id,email,created_at,expires_at,consumed_at) "
+                       "VALUES(?,?,?,?,?,NULL)",
+                       (self._password_reset_hash(token), user_id, clean_email, moment, expires_at))
+            db.execute("COMMIT")
+        return {"token": token, "expires_at": expires_at}
+
+    def reset_password_with_token(self, token: str, new_password: str, *,
+                                  now: datetime | None = None) -> str:
+        """Consume one reset token, update the bcrypt hash and revoke all sessions."""
+        validate_password(new_password)
+        if not token or len(token) > 512:
+            raise ValueError("Password reset link is not valid or has expired.")
+        current = (now or utc_now()).astimezone(timezone.utc)
+        moment = timestamp(current)
+        token_hash = self._password_reset_hash(token.strip())
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM auth_password_resets WHERE token_hash=?",
+                             (token_hash,)).fetchone()
+            if row is None or row["consumed_at"] is not None:
+                db.execute("ROLLBACK")
+                raise ValueError("Password reset link is not valid or has expired.")
+            expires_at = parse_timestamp(row["expires_at"])
+            if expires_at is None or expires_at <= current:
+                db.execute("ROLLBACK")
+                raise ValueError("Password reset link is not valid or has expired.")
+            user = db.execute("SELECT user_id FROM auth_users WHERE user_id=? AND active=1",
+                              (row["user_id"],)).fetchone()
+            if user is None:
+                db.execute("ROLLBACK")
+                raise ValueError("Password reset link is not valid or has expired.")
+            digest = bcrypt.hashpw(new_password.encode("utf-8"), bcrypt.gensalt(rounds=12))
+            db.execute("UPDATE auth_users SET password_hash=?,updated_at=? WHERE user_id=?",
+                       (digest, moment, row["user_id"]))
+            db.execute("UPDATE auth_password_resets SET consumed_at=? "
+                       "WHERE user_id=? AND consumed_at IS NULL", (moment, row["user_id"]))
+            db.execute("DELETE FROM auth_sessions WHERE user_id=?", (row["user_id"],))
+            db.execute("COMMIT")
+        return row["user_id"]
 
     def change_password(self, user_id: str, current_password: str, new_password: str,
                         *, now: datetime | None = None) -> tuple[str, str, datetime] | None:

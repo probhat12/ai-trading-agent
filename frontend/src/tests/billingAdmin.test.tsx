@@ -7,6 +7,7 @@ import { BillingAdminPanel } from '../pages/BillingAdminPanel';
 vi.mock('../api/client', () => ({ api: {
   billingAdminPayments: vi.fn(), billingAdminCommissions: vi.fn(),
   billingAdminReferrals: vi.fn(), billingAdminWithdrawals: vi.fn(),
+  billingAdminRevealWithdrawalAddress: vi.fn(),
   billingAdminDecideWithdrawal: vi.fn(), billingAdminPayWithdrawal: vi.fn(),
   billingAdminDecideReferral: vi.fn(), billingAdminDecideCommission: vi.fn(),
   billingAdminReverseCommission: vi.fn(), billingAdminRefundPayment: vi.fn(),

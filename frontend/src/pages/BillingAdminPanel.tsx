@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { AdminReferral, BillingCommission, BillingPayment, Withdrawal } from '../api/contracts';
 import { useAuth } from '../auth/AuthContext';
@@ -14,6 +14,9 @@ export function BillingAdminPanel() {
   const [referrals, setReferrals] = useState<AdminReferral[]>([]);
   const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([]);
   const [references, setReferences] = useState<Record<string, string>>({});
+  const [revealedAddresses, setRevealedAddresses] = useState<Record<string, string>>({});
+  const revealTimers = useRef<Record<string, number>>({});
+  const mounted = useRef(true);
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [refundAmounts, setRefundAmounts] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -22,6 +25,15 @@ export function BillingAdminPanel() {
   const [refresh, setRefresh] = useState(0);
 
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      Object.values(revealTimers.current).forEach((timer) => window.clearTimeout(timer));
+      revealTimers.current = {};
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -133,6 +145,59 @@ export function BillingAdminPanel() {
     }
   }
 
+  function clearRevealTimer(withdrawalId: string) {
+    const timer = revealTimers.current[withdrawalId];
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      delete revealTimers.current[withdrawalId];
+    }
+  }
+
+  async function revealAddress(withdrawal: Withdrawal) {
+    setError(null); setNotice(null);
+    try {
+      const result = await api.billingAdminRevealWithdrawalAddress(withdrawal.withdrawal_id);
+      if (!mounted.current) return;
+      clearRevealTimer(withdrawal.withdrawal_id);
+      setRevealedAddresses((current) => ({
+        ...current, [withdrawal.withdrawal_id]: result.address,
+      }));
+      revealTimers.current[withdrawal.withdrawal_id] = window.setTimeout(() => {
+        delete revealTimers.current[withdrawal.withdrawal_id];
+        if (!mounted.current) return;
+        setRevealedAddresses((current) => {
+          if (!(withdrawal.withdrawal_id in current)) return current;
+          const next = { ...current };
+          delete next[withdrawal.withdrawal_id];
+          return next;
+        });
+      }, 60_000);
+    } catch (reason) {
+      if (!mounted.current) return;
+      setError(reason instanceof Error ? reason.message : 'The payout address could not be revealed.');
+    }
+  }
+
+  function hideAddress(withdrawal: Withdrawal) {
+    clearRevealTimer(withdrawal.withdrawal_id);
+    setRevealedAddresses((current) => {
+      const next = { ...current };
+      delete next[withdrawal.withdrawal_id];
+      return next;
+    });
+  }
+
+  async function copyAddress(withdrawal: Withdrawal) {
+    const revealed = revealedAddresses[withdrawal.withdrawal_id];
+    if (!revealed) return;
+    try {
+      await navigator.clipboard.writeText(revealed);
+      setNotice(`Payout address copied for ${withdrawal.withdrawal_id.slice(0, 8)}.`);
+    } catch {
+      setError('The payout address could not be copied.');
+    }
+  }
+
   async function pay(withdrawal: Withdrawal) {
     if (!auth.csrfToken) { setError('Your session expired. Sign in again.'); return; }
     const reference = (references[withdrawal.withdrawal_id] ?? '').trim();
@@ -235,7 +300,20 @@ export function BillingAdminPanel() {
             <td>{when(item.requested_at)}</td>
             <td>{item.user_id.slice(0, 8)}</td>
             <td>{money(item.amount_usd_cents)} {item.currency}</td>
-            <td><code>{item.address.slice(0, 18)}…</code></td>
+            <td><code>{item.address}</code>
+              {revealedAddresses[item.withdrawal_id]
+                ? <div>
+                  <code>{revealedAddresses[item.withdrawal_id]}</code>
+                  <div className="heading-actions">
+                    <button className="button button-subtle"
+                      onClick={() => void copyAddress(item)}>Copy payout address</button>
+                    <button className="button button-subtle"
+                      onClick={() => hideAddress(item)}>Hide payout address</button>
+                  </div>
+                </div>
+                : <button className="button button-subtle"
+                  onClick={() => void revealAddress(item)}>Reveal payout address</button>}
+            </td>
             <td><span className={`tag ${item.status === 'paid' ? 'tone-good' : item.status === 'rejected' ? 'tone-short' : 'tone-warn'}`}>{item.status}</span></td>
             <td>
               {item.status === 'requested' && <div className="heading-actions">

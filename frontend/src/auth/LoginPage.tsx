@@ -38,6 +38,7 @@ export function LoginPage() {
         <label htmlFor="login-password">Password</label>
         <input id="login-password" type="password" autoComplete="current-password" required maxLength={72}
           value={password} onChange={(event) => setPassword(event.target.value)} />
+        <small><Link to="/forgot-password">Forgot password?</Link></small>
         {error && <p className="auth-error" role="alert">{error}</p>}
         <button className="button auth-submit" type="submit" disabled={pending}>
           {pending ? 'Signing in…' : 'Sign in'}

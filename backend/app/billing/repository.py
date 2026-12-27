@@ -41,6 +41,14 @@ def _referral_code() -> str:
     return "".join(secrets.choice(REFERRAL_ALPHABET) for _ in range(8))
 
 
+def mask_payout_address(address: str | None) -> str:
+    """Mask a payout address so only its first and last four characters show."""
+    value = (address or "").strip()
+    if len(value) <= 8:
+        return "*" * len(value)
+    return f"{value[:4]}…{value[-4:]}"
+
+
 class BillingRepository:
     def __init__(self, database_path: str | Path):
         self.path = str(database_path)
@@ -154,6 +162,8 @@ class BillingRepository:
             db.execute("COMMIT")
         self._migrate_v2()
         self._migrate_v3()
+        self._migrate_v4()
+        self._migrate_v5()
 
     def _migrate_v2(self) -> None:
         """Add verified email, referral review and the full commission lifecycle.
@@ -292,6 +302,47 @@ class BillingRepository:
                        "WHERE status='reversed' AND reversed_usd_cents=0")
             db.execute("INSERT INTO billing_schema_migrations(version,applied_at) VALUES(?,?)",
                        (3, timestamp(utc_now())))
+            db.execute("COMMIT")
+
+    def _migrate_v4(self) -> None:
+        """Add manual premium grants recorded by administrators."""
+        with self._db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS billing_manual_grants("
+                       "user_id TEXT PRIMARY KEY,"
+                       "granted_by TEXT NOT NULL,"
+                       "granted_at TEXT NOT NULL,"
+                       "expires_at TEXT,"
+                       "revoked_at TEXT,"
+                       "revoked_by TEXT,"
+                       "revoked_reason TEXT,"
+                       "reason TEXT NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO billing_schema_migrations(version,applied_at) "
+                       "VALUES(4,?)", (timestamp(utc_now()),))
+            db.execute("COMMIT")
+
+    def _migrate_v5(self) -> None:
+        """Keep payout details separate from the approval decision."""
+        with self._db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            versions = {row[0] for row in db.execute(
+                "SELECT version FROM billing_schema_migrations")}
+            if 5 in versions:
+                db.execute("COMMIT")
+                return
+            columns = {row[1] for row in db.execute(
+                "PRAGMA table_info(billing_withdrawals)")}
+            for column in ("payout_at", "payout_by", "payout_note"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE billing_withdrawals ADD COLUMN {column} TEXT")
+            # Existing paid rows stored the payout in the decision columns.
+            db.execute("UPDATE billing_withdrawals SET payout_at=decided_at,"
+                       "payout_by=decided_by,payout_note=note "
+                       "WHERE status='paid' AND payout_at IS NULL")
+            db.execute("INSERT INTO billing_schema_migrations(version,applied_at) VALUES(?,?)",
+                       (5, timestamp(utc_now())))
             db.execute("COMMIT")
 
     # ---------------------------------------------------------------- profiles
@@ -764,6 +815,12 @@ class BillingRepository:
             rows = db.execute(query, tuple(params) + (limit,)).fetchall()
         return [dict(row) for row in rows]
 
+    def commission(self, commission_id: str) -> dict | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM billing_commissions WHERE commission_id=?",
+                             (commission_id,)).fetchone()
+        return dict(row) if row else None
+
     def decide_commission(self, commission_id: str, *, approve: bool, admin: str,
                           reason: str | None = None,
                           now: datetime | None = None) -> dict:
@@ -933,9 +990,11 @@ class BillingRepository:
                 db.execute("ROLLBACK")
                 raise ValueError("Withdrawal exceeds the available commission balance.")
             withdrawal_id = secrets.token_hex(16)
-            db.execute("INSERT INTO billing_withdrawals VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO billing_withdrawals(withdrawal_id,user_id,"
+                       "amount_usd_cents,currency,address,status,requested_at) "
+                       "VALUES(?,?,?,?,?,?,?)",
                        (withdrawal_id, user_id, amount_usd_cents, currency, address,
-                        "requested", timestamp(current), None, None, None, None))
+                        "requested", timestamp(current)))
             row = db.execute("SELECT * FROM billing_withdrawals WHERE withdrawal_id=?",
                              (withdrawal_id,)).fetchone()
             db.execute("COMMIT")
@@ -947,17 +1006,34 @@ class BillingRepository:
                              (withdrawal_id,)).fetchone()
         return dict(row) if row else None
 
-    def list_withdrawals(self, *, user_id: str | None = None, limit: int = 100) -> list[dict]:
-        limit = max(1, min(int(limit), 500))
-        query = "SELECT * FROM billing_withdrawals"
-        params: tuple = ()
+    @staticmethod
+    def _withdrawal_filters(*, user_id: str | None = None,
+                            status: str | None = None) -> tuple[str, tuple]:
+        clauses: list[str] = []
+        params: list[str] = []
         if user_id:
-            query += " WHERE user_id=?"
-            params = (user_id,)
-        query += " ORDER BY requested_at DESC LIMIT ?"
+            clauses.append("user_id=?")
+            params.append(user_id)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", tuple(params)
+
+    def list_withdrawals(self, *, user_id: str | None = None, limit: int = 100,
+                         status: str | None = None) -> list[dict]:
+        limit = max(1, min(int(limit), 500))
+        where, params = self._withdrawal_filters(user_id=user_id, status=status)
+        query = "SELECT * FROM billing_withdrawals" + where + " ORDER BY requested_at DESC LIMIT ?"
         with self._db() as db:
             rows = db.execute(query, params + (limit,)).fetchall()
         return [dict(row) for row in rows]
+
+    def count_withdrawals(self, *, user_id: str | None = None,
+                          status: str | None = None) -> int:
+        where, params = self._withdrawal_filters(user_id=user_id, status=status)
+        with self._db() as db:
+            row = db.execute("SELECT COUNT(*) FROM billing_withdrawals" + where, params).fetchone()
+        return int(row[0])
 
     def decide_withdrawal(self, withdrawal_id: str, *, approve: bool, admin: str,
                           note: str | None = None, now: datetime | None = None) -> dict:
@@ -983,6 +1059,10 @@ class BillingRepository:
 
     def pay_withdrawal(self, withdrawal_id: str, *, admin: str, payout_reference: str,
                        note: str | None = None, now: datetime | None = None) -> dict:
+        clean_reference = (payout_reference or "").strip()
+        if len(clean_reference) < 3:
+            raise ValueError("A payout reference of at least 3 characters is required.")
+        clean_note = (note or "").strip() or None
         current = (now or utc_now()).astimezone(timezone.utc)
         moment = timestamp(current)
         with self._db() as db:
@@ -1034,9 +1114,9 @@ class BillingRepository:
             if remaining != 0:
                 db.execute("ROLLBACK")
                 raise ValueError("The commission ledger no longer covers this withdrawal.")
-            db.execute("UPDATE billing_withdrawals SET status='paid',decided_at=?,decided_by=?,"
-                       "payout_reference=?,note=? WHERE withdrawal_id=?",
-                       (moment, admin, payout_reference, note, withdrawal_id))
+            db.execute("UPDATE billing_withdrawals SET status='paid',payout_reference=?,"
+                       "payout_at=?,payout_by=?,payout_note=? WHERE withdrawal_id=?",
+                       (clean_reference, moment, admin, clean_note, withdrawal_id))
             updated = db.execute("SELECT * FROM billing_withdrawals WHERE withdrawal_id=?",
                                  (withdrawal_id,)).fetchone()
             db.execute("COMMIT")
@@ -1053,3 +1133,138 @@ class BillingRepository:
                     "SELECT COUNT(*) FROM billing_withdrawals "
                     "WHERE status IN ('requested','approved')").fetchone()[0],
             }
+
+    # ------------------------------------------------------------ admin views
+    def admin_profiles(self) -> list[dict]:
+        """Return non-secret profile fields for the administrator area."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT user_id,email,email_verified_at,legacy_verified,account_kind,"
+                "trial_started_at,trial_ends_at,referral_code,referred_by_user_id,"
+                "risk_status,risk_reason,created_at,updated_at "
+                "FROM billing_profiles").fetchall()
+        return [dict(row) for row in rows]
+
+    def admin_metrics(self, *, now: datetime | None = None) -> dict:
+        current = (now or utc_now()).astimezone(timezone.utc)
+        moment = timestamp(current)
+        since = timestamp(current - timedelta(days=30))
+        with self._db() as db:
+            verified_users = db.execute(
+                "SELECT COUNT(*) FROM billing_profiles "
+                "WHERE email_verified_at IS NOT NULL OR legacy_verified=1").fetchone()[0]
+            trial_accounts = db.execute(
+                "SELECT COUNT(*) FROM billing_profiles WHERE account_kind='self' "
+                "AND trial_ends_at IS NOT NULL AND trial_ends_at>?", (moment,)).fetchone()[0]
+            premium_subscribers = db.execute(
+                "SELECT COUNT(*) FROM billing_subscriptions WHERE status='active' "
+                "AND current_period_end>?", (moment,)).fetchone()[0]
+            manual_grants = db.execute(
+                "SELECT COUNT(*) FROM billing_manual_grants WHERE revoked_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?)", (moment,)).fetchone()[0]
+            pending_withdrawals = db.execute(
+                "SELECT COUNT(*) FROM billing_withdrawals "
+                "WHERE status IN ('requested','approved')").fetchone()[0]
+            withdrawal_requested = db.execute(
+                "SELECT COUNT(*) AS count, COALESCE(SUM(amount_usd_cents),0) AS amount "
+                "FROM billing_withdrawals WHERE status='requested'").fetchone()
+            withdrawal_approved = db.execute(
+                "SELECT COUNT(*) AS count, COALESCE(SUM(amount_usd_cents),0) AS amount "
+                "FROM billing_withdrawals WHERE status='approved'").fetchone()
+            withdrawal_paid = db.execute(
+                "SELECT COUNT(*) AS count, COALESCE(SUM(amount_usd_cents),0) AS amount "
+                "FROM billing_withdrawals WHERE status='paid'").fetchone()
+            commission_pending = db.execute(
+                "SELECT COALESCE(SUM(amount_usd_cents),0) FROM billing_commissions "
+                "WHERE status='pending'").fetchone()[0]
+            commission_approved_unpaid = db.execute(
+                "SELECT COALESCE(SUM(MAX(0,amount_usd_cents-withdrawn_usd_cents-"
+                "reversed_usd_cents)),0) FROM billing_commissions "
+                "WHERE status='approved'").fetchone()[0]
+            payments = db.execute(
+                "SELECT COUNT(*) AS count, COALESCE(SUM(amount_usd_cents),0) AS amount "
+                "FROM billing_payments WHERE status='verified'").fetchone()
+            recent = db.execute(
+                "SELECT COUNT(*) AS count, COALESCE(SUM(amount_usd_cents),0) AS amount "
+                "FROM billing_payments WHERE status='verified' AND verified_at>=?",
+                (since,)).fetchone()
+            pending_payments = db.execute(
+                "SELECT COUNT(*) FROM billing_payments WHERE status='pending'").fetchone()[0]
+        return {
+            "verified_users": verified_users,
+            "trial_accounts": trial_accounts,
+            "premium_subscribers": premium_subscribers,
+            "manual_premium_grants": manual_grants,
+            "pending_withdrawals": pending_withdrawals,
+            "withdrawal_requested_count": withdrawal_requested["count"],
+            "withdrawal_requested_usd_cents": withdrawal_requested["amount"],
+            "withdrawal_approved_count": withdrawal_approved["count"],
+            "withdrawal_approved_usd_cents": withdrawal_approved["amount"],
+            "withdrawal_paid_count": withdrawal_paid["count"],
+            "withdrawal_paid_usd_cents": withdrawal_paid["amount"],
+            "referral_commission_pending_usd_cents": commission_pending,
+            "referral_commission_approved_unpaid_usd_cents": commission_approved_unpaid,
+            "payments_verified_count": payments["count"],
+            "payments_verified_usd_cents": payments["amount"],
+            "payments_last_30d_count": recent["count"],
+            "payments_last_30d_usd_cents": recent["amount"],
+            "payments_pending_count": pending_payments,
+        }
+
+    def manual_grant(self, user_id: str, *, now: datetime | None = None) -> dict | None:
+        current = timestamp(now or utc_now())
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM billing_manual_grants WHERE user_id=? "
+                "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)",
+                (user_id, current)).fetchone()
+        return dict(row) if row else None
+
+    def grant_manual_premium(self, user_id: str, *, admin: str, reason: str,
+                             now: datetime | None = None,
+                             duration_days: int | None = None) -> dict:
+        clean_reason = reason.strip()
+        if len(clean_reason) < 3:
+            raise ValueError("A grant reason of at least 3 characters is required.")
+        current = (now or utc_now()).astimezone(timezone.utc)
+        if duration_days is not None and (duration_days < 1 or duration_days > 3650):
+            raise ValueError("Grant duration must be between 1 and 3650 days.")
+        expires = (timestamp(current + timedelta(days=duration_days))
+                   if duration_days is not None else None)
+        moment = timestamp(current)
+        with self._db() as db:
+            profile = db.execute("SELECT 1 FROM billing_profiles WHERE user_id=?",
+                                 (user_id,)).fetchone()
+            if profile is None:
+                raise LookupError("User has no billing profile.")
+            db.execute(
+                "INSERT INTO billing_manual_grants(user_id,granted_by,granted_at,"
+                "expires_at,revoked_at,revoked_by,revoked_reason,reason) "
+                "VALUES(?,?,?,?,NULL,NULL,NULL,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET granted_by=excluded.granted_by,"
+                "granted_at=excluded.granted_at,expires_at=excluded.expires_at,"
+                "revoked_at=NULL,revoked_by=NULL,revoked_reason=NULL,reason=excluded.reason",
+                (user_id, admin[:64], moment, expires, clean_reason[:500]))
+            row = db.execute("SELECT * FROM billing_manual_grants WHERE user_id=?",
+                             (user_id,)).fetchone()
+        return dict(row)
+
+    def revoke_manual_premium(self, user_id: str, *, admin: str, reason: str,
+                              now: datetime | None = None) -> dict:
+        clean_reason = reason.strip()
+        if len(clean_reason) < 3:
+            raise ValueError("A revoke reason of at least 3 characters is required.")
+        moment = timestamp(now or utc_now())
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM billing_manual_grants WHERE user_id=? "
+                "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)",
+                (user_id, moment)).fetchone()
+            if row is None:
+                raise LookupError("User has no active manual premium grant.")
+            db.execute("UPDATE billing_manual_grants SET revoked_at=?,revoked_by=?,"
+                       "revoked_reason=? WHERE user_id=?",
+                       (moment, admin[:64], clean_reason[:500], user_id))
+            updated = db.execute("SELECT * FROM billing_manual_grants WHERE user_id=?",
+                                 (user_id,)).fetchone()
+        return dict(updated)

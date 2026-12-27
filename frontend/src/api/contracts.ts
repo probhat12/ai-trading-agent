@@ -517,14 +517,26 @@ export interface MarketCollectionCycle {
   error_type: string | null;
 }
 
+export interface MarketCollectionCategoryHealth extends MarketCollectionClassCoverage {
+  status: string;
+  optional: boolean;
+  affected: boolean;
+  last_error: string | null;
+}
+
 export interface MarketCollectionResponse {
   checked_at: string;
   status: 'available' | 'stale' | 'degraded' | 'unavailable' | 'empty' | string;
   is_stale: boolean;
   data_age_seconds: number | null;
   last_error_type: string | null;
+  last_error_message?: string | null;
+  categories?: Record<string, MarketCollectionCategoryHealth>;
+  affected_categories?: string[];
+  status_detail?: string | null;
   coverage: {
     instruments: number;
+    historical_instruments?: number;
     as_of: string;
     classes: Record<string, MarketCollectionClassCoverage>;
   };
@@ -581,11 +593,16 @@ export interface MarketCollectionJobHealth {
   stale_count: number;
   failed_count: number;
   unavailable_count: number;
+  historical_count?: number;
   universe_discovered: number;
   universe_supported: number;
   stale_after_seconds: number;
   is_stale: boolean;
   last_error_type: string | null;
+  last_error_message?: string | null;
+  categories?: Record<string, MarketCollectionCategoryHealth>;
+  affected_categories?: string[];
+  status_detail?: string | null;
   enabled: boolean;
   running: boolean;
   availability: string;

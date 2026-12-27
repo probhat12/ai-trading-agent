@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import secrets
@@ -13,7 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse
 
-from app.auth import AuthenticationRepository, AuthUser, SESSION_HOURS, normalize_username, validate_password
+from app.auth import (AuthenticationRepository, AuthUser, SESSION_HOURS, admin_permissions,
+                      normalize_username, validate_password)
 from app.billing.access import is_premium_path, PREMIUM_README
 
 
@@ -114,11 +116,13 @@ class UserCreatePayload(BaseModel):
     username: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=12, max_length=72)
     role: str = Field(pattern="^(admin|viewer)$")
+    admin_role: str | None = Field(None, pattern="^(owner|finance|support)$")
 
 
 class UserUpdatePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: str | None = Field(None, pattern="^(admin|viewer)$")
+    admin_role: str | None = Field(None, pattern="^(owner|finance|support)$")
     active: bool | None = None
 
 
@@ -147,6 +151,14 @@ def require_admin(request: Request) -> AuthUser:
     user = user_from_request(request)
     if user.role != "admin":
         raise HTTPException(403, "Administrator access is required.")
+    return user
+
+
+def require_permission(request: Request, permission: str) -> AuthUser:
+    """Enforce one administrator permission on the server."""
+    user = require_admin(request)
+    if permission not in admin_permissions(user.role, user.admin_role):
+        raise HTTPException(403, "Your administrator role does not allow this action.")
     return user
 
 
@@ -198,7 +210,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         path = request.url.path
         if (path in {"/auth/login", "/auth/session", "/auth/register",
-                     "/auth/verify-email", "/livez"}
+                     "/auth/verify-email", "/auth/password/forgot",
+                     "/auth/password/reset", "/admin/auth/login",
+                     "/admin/auth/session", "/livez"}
                 or path.startswith("/billing/webhooks/") or request.method == "OPTIONS"):
             return await call_next(request)
         if is_public_read(request):
@@ -218,6 +232,10 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         user, csrf_token = session
         request.state.auth_user = user
         request.state.auth_csrf_token = csrf_token
+        # The administrator area is never available to ordinary accounts,
+        # even for read-only requests.
+        if path.startswith("/admin/") and user.role != "admin":
+            return JSONResponse({"detail": "Administrator access is required."}, status_code=403)
         if request.method not in {"GET", "HEAD"}:
             if not _origin_is_allowed(request) or not _csrf_ok(request, csrf_token):
                 return JSONResponse({"detail": "Request origin or CSRF token was not accepted."}, status_code=403)
@@ -324,6 +342,23 @@ class VerifyEmailPayload(BaseModel):
     token: str = Field(min_length=16, max_length=512)
 
 
+class ForgotPasswordPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ResetPasswordPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(min_length=16, max_length=512)
+    new_password: str = Field(min_length=12, max_length=72)
+
+
+PASSWORD_RESET_RESPONSE = {
+    "ok": True,
+    "message": "If an account exists for that email, a password reset link has been sent.",
+}
+
+
 @router.post("/verify-email")
 async def verify_email(payload: VerifyEmailPayload, request: Request):
     """Consume one single-use verification link. The token proves the email."""
@@ -342,6 +377,81 @@ async def verify_email(payload: VerifyEmailPayload, request: Request):
                address=request.client.host if request.client else None,
                detail=str(result.get("email"))[:80])
     return result
+
+
+@router.post("/password/forgot")
+async def forgot_password(payload: ForgotPasswordPayload, request: Request, response: Response):
+    """Request a reset link. The response never shows whether the email is registered."""
+    if request.headers.get("origin") and not _origin_is_allowed(request):
+        raise HTTPException(403, "Request origin was not accepted.")
+    repository: AuthenticationRepository = request.app.state.auth
+    billing = getattr(request.app.state, "billing", None)
+    if billing is None:
+        raise HTTPException(503, "Billing service unavailable.")
+    address = request.client.host if request.client else "unknown"
+    retry_after = await asyncio.to_thread(
+        repository.reserve_password_reset_attempt, "address", address[:128])
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(retry_after)
+        raise HTTPException(429, "Too many password reset requests. Try again later.",
+                            headers={"Retry-After": str(retry_after)})
+    clean_email = payload.email.strip().casefold()
+    email_subject = hashlib.sha256(clean_email.encode("utf-8")).hexdigest()
+    email_retry = await asyncio.to_thread(
+        repository.reserve_password_reset_attempt, "email", email_subject)
+    profile = None
+    if email_retry is None:
+        try:
+            profile = await asyncio.to_thread(billing.repository.profile_by_email, clean_email)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Password reset lookup failed: %s", type(exc).__name__)
+    if profile and profile.get("email") and profile.get("user_id"):
+        user_id = str(profile["user_id"])
+        user = await asyncio.to_thread(repository.active_user, user_id)
+        if user is not None:
+            issued = None
+            try:
+                issued = await asyncio.to_thread(
+                    repository.create_password_reset, user_id, str(profile["email"]))
+            except ValueError:
+                issued = None  # Per-account cooldown: keep the same generic response.
+            if issued is not None:
+                delivery = "failed"
+                try:
+                    sent = await asyncio.to_thread(
+                        billing.send_password_reset_email, user_id,
+                        str(profile["email"]), issued["token"])
+                    delivery = str(sent.get("delivery") or "failed")
+                except Exception as exc:  # pragma: no cover - delivery must not leak state
+                    logger.warning("Password reset email for %s was not queued: %s",
+                                   user_id, type(exc).__name__)
+                _audit(repository, "password_reset.requested", actor=user.username,
+                       target=user_id, address=address, detail=f"delivery={delivery}")
+    return PASSWORD_RESET_RESPONSE
+
+
+@router.post("/password/reset")
+async def reset_password(payload: ResetPasswordPayload, request: Request):
+    """Consume one reset token and revoke every existing session for the account."""
+    if request.headers.get("origin") and not _origin_is_allowed(request):
+        raise HTTPException(403, "Request origin was not accepted.")
+    repository: AuthenticationRepository = request.app.state.auth
+    address = request.client.host if request.client else "unknown"
+    try:
+        validate_password(payload.new_password)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        user_id = await asyncio.to_thread(
+            repository.reset_password_with_token, payload.token, payload.new_password)
+    except (LookupError, ValueError) as exc:
+        _audit(repository, "password_reset.failed", address=address)
+        raise HTTPException(400, "Password reset link is not valid or has expired.") from exc
+    user = await asyncio.to_thread(repository.active_user, user_id)
+    _audit(repository, "password_reset.completed",
+           actor=user.username if user is not None else None,
+           target=user_id, address=address)
+    return {"ok": True, "message": "Your password was reset. Sign in with your new password."}
 
 
 @router.get("/session")
@@ -394,18 +504,19 @@ async def change_password(payload: PasswordChangePayload, request: Request, resp
 
 @router.get("/users")
 async def list_users(request: Request):
-    require_admin(request)
+    require_permission(request, "admins:manage")
     users = await asyncio.to_thread(request.app.state.auth.list_users)
-    return {"items": [user.public() for user in users]}
+    return {"items": [user.admin_public() for user in users]}
 
 
 @router.post("/users", status_code=201)
 async def create_user(payload: UserCreatePayload, request: Request):
-    require_admin(request)
+    require_permission(request, "admins:manage")
     repository: AuthenticationRepository = request.app.state.auth
     try:
         user = await asyncio.to_thread(repository.create_user, payload.username,
-                                       payload.password, payload.role)
+                                       payload.password, payload.role,
+                                       admin_role=payload.admin_role)
     except ValueError as exc:
         raise HTTPException(409 if "already exists" in str(exc) else 422, str(exc)) from exc
     billing = getattr(request.app.state, "billing", None)
@@ -418,32 +529,33 @@ async def create_user(payload: UserCreatePayload, request: Request):
                            type(exc).__name__)
     _audit(repository, "user.create", actor=request.state.auth_user.username, target=user.user_id,
            address=request.client.host if request.client else None, detail=f"role={user.role}")
-    return user.public()
+    return user.admin_public()
 
 
 @router.patch("/users/{user_id}")
 async def update_user(user_id: str, payload: UserUpdatePayload, request: Request):
-    actor = require_admin(request)
+    actor = require_permission(request, "admins:manage")
     if user_id == actor.user_id:
         raise HTTPException(400, "Administrators cannot change their own role or active state here.")
     repository: AuthenticationRepository = request.app.state.auth
     try:
         user = await asyncio.to_thread(repository.update_user, user_id,
-                                       role=payload.role, active=payload.active)
+                                       role=payload.role, admin_role=payload.admin_role,
+                                       active=payload.active)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     if user is None:
         raise HTTPException(404, "User not found.")
     _audit(repository, "user.update", actor=actor.username, target=user.user_id,
            address=request.client.host if request.client else None,
-           detail=f"role={user.role} active={user.active}")
-    return user.public()
+           detail=f"role={user.role} admin_role={user.admin_role} active={user.active}")
+    return user.admin_public()
 
 
 @router.get("/audit")
 async def list_audit(request: Request, limit: int = 100):
     """Administrator-visible authentication and account event log."""
-    require_admin(request)
+    require_permission(request, "audit:read")
     items = await asyncio.to_thread(request.app.state.auth.list_audit,
                                     limit=min(max(limit, 1), 500))
     return {"items": items}

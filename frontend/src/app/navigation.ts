@@ -12,7 +12,6 @@ export const navigation = [
   { to: '/referral', label: 'Referrals', shortLabel: 'Referrals', icon: 'card' },
   { to: '/pricing', label: 'Pricing', shortLabel: 'Pricing', icon: 'card' },
   { to: '/billing', label: 'Billing', shortLabel: 'Billing', icon: 'card' },
-  { to: '/admin', label: 'Admin', shortLabel: 'Admin', icon: 'shield', adminOnly: true },
 ] as const;
 
 export type NavigationPath = (typeof navigation)[number]['to'];

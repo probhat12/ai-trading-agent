@@ -8,9 +8,10 @@ import re
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.auth_api import require_admin, user_from_request
+from app.auth_api import require_permission, user_from_request
 
-from .repository import COMMISSION_RATE_BPS, SUBSCRIPTION_DAYS, SUBSCRIPTION_PRICE_USD_CENTS, TRIAL_DAYS
+from .repository import (COMMISSION_RATE_BPS, SUBSCRIPTION_DAYS, SUBSCRIPTION_PRICE_USD_CENTS,
+                         TRIAL_DAYS, mask_payout_address)
 from .service import BillingService
 
 router = APIRouter(prefix="/billing", tags=["billing"])
@@ -19,11 +20,33 @@ logger = logging.getLogger(__name__)
 ADDRESS_RE = re.compile(r"^[A-Za-z0-9:_-]{10,200}$")
 
 
+def _masked_withdrawal(withdrawal: dict) -> dict:
+    return {**withdrawal, "address": mask_payout_address(withdrawal.get("address"))}
+
+
 def _service(request: Request) -> BillingService:
     service = getattr(request.app.state, "billing", None)
     if service is None:
         raise HTTPException(503, "Billing service is unavailable.")
     return service
+
+
+async def _reject_if_restricted(request: Request, user_id: str, action: str) -> None:
+    """Block new payouts and commission approvals while an account is restricted.
+
+    Existing financial records are never changed by a ban or suspension. The
+    records stay in place, and corrective actions (refund, reversal, rejection)
+    remain available to finance administrators.
+    """
+    repository = getattr(request.app.state, "auth", None)
+    if repository is None:
+        return
+    restriction = await asyncio.to_thread(repository.active_restriction, user_id)
+    if restriction is not None:
+        raise HTTPException(
+            409,
+            f"This account has an active {restriction['action']} restriction. "
+            f"{action} is blocked until the restriction is lifted. Financial records are preserved.")
 
 
 def _audit(request: Request, event: str, *, actor: str | None = None,
@@ -135,7 +158,8 @@ async def my_withdrawals(request: Request):
     service = _service(request)
     items = await asyncio.to_thread(service.repository.list_withdrawals, user_id=user.user_id)
     balance = await asyncio.to_thread(service.repository.balance, user.user_id)
-    return {"items": items, "commission_balance": balance}
+    return {"items": [_masked_withdrawal(item) for item in items],
+            "commission_balance": balance}
 
 
 @router.post("/checkout", status_code=201)
@@ -214,7 +238,7 @@ async def request_withdrawal(payload: WithdrawalCreatePayload, request: Request)
         raise HTTPException(409, str(exc)) from exc
     _audit(request, "billing.withdrawal.requested", actor=user.username,
            target=user.user_id, detail=f"amount={withdrawal['amount_usd_cents']} {withdrawal['currency']}")
-    return withdrawal
+    return _masked_withdrawal(withdrawal)
 
 
 # ------------------------------------------------------------------- admin
@@ -237,14 +261,14 @@ async def resend_verification(request: Request, payload: ResendVerificationPaylo
 
 @router.get("/admin/payments")
 async def admin_payments(request: Request, limit: int = 100):
-    require_admin(request)
+    require_permission(request, "billing:manage")
     service = _service(request)
     return {"items": await asyncio.to_thread(service.repository.list_payments, limit=limit)}
 
 
 @router.get("/admin/commissions")
 async def admin_commissions(request: Request, limit: int = 100, status: str | None = None):
-    require_admin(request)
+    require_permission(request, "billing:manage")
     service = _service(request)
     return {"items": await asyncio.to_thread(service.repository.list_commissions,
                                             limit=limit, status=status)}
@@ -252,7 +276,7 @@ async def admin_commissions(request: Request, limit: int = 100, status: str | No
 
 @router.get("/admin/referrals")
 async def admin_referrals(request: Request, limit: int = 100, status: str | None = None):
-    require_admin(request)
+    require_permission(request, "billing:manage")
     service = _service(request)
     return {"items": await asyncio.to_thread(service.repository.list_referrals_for_review,
                                             limit=limit, status=status)}
@@ -272,7 +296,7 @@ async def reject_referral(referral_id: str, payload: ReferralDecisionPayload,
 
 async def _decide_referral(referral_id: str, payload: ReferralDecisionPayload,
                            request: Request, *, approve: bool) -> dict:
-    admin = require_admin(request)
+    admin = require_permission(request, "billing:manage")
     service = _service(request)
     try:
         referral = await asyncio.to_thread(
@@ -301,8 +325,13 @@ async def reject_commission(commission_id: str, payload: CommissionDecisionPaylo
 
 async def _decide_commission(commission_id: str, payload: CommissionDecisionPayload,
                              request: Request, *, approve: bool) -> dict:
-    admin = require_admin(request)
+    admin = require_permission(request, "billing:manage")
     service = _service(request)
+    if approve:
+        existing = await asyncio.to_thread(service.repository.commission, commission_id)
+        if existing is not None:
+            await _reject_if_restricted(request, existing["referrer_user_id"],
+                                        "Commission approval")
     try:
         commission = await asyncio.to_thread(
             service.repository.decide_commission, commission_id,
@@ -319,7 +348,7 @@ async def _decide_commission(commission_id: str, payload: CommissionDecisionPayl
 @router.post("/admin/commissions/{commission_id}/reverse")
 async def reverse_commission(commission_id: str, payload: CommissionReversePayload,
                              request: Request):
-    admin = require_admin(request)
+    admin = require_permission(request, "billing:manage")
     service = _service(request)
     try:
         commission = await asyncio.to_thread(
@@ -337,7 +366,7 @@ async def reverse_commission(commission_id: str, payload: CommissionReversePaylo
 
 @router.post("/admin/payments/{payment_id}/refund")
 async def refund_payment(payment_id: str, payload: PaymentRefundPayload, request: Request):
-    admin = require_admin(request)
+    admin = require_permission(request, "billing:manage")
     service = _service(request)
     try:
         payment = await asyncio.to_thread(
@@ -357,10 +386,43 @@ async def refund_payment(payment_id: str, payload: PaymentRefundPayload, request
 
 
 @router.get("/admin/withdrawals")
-async def admin_withdrawals(request: Request, limit: int = 100):
-    require_admin(request)
+async def admin_withdrawals(request: Request, limit: int = 100,
+                           status: str | None = None):
+    require_permission(request, "billing:manage")
     service = _service(request)
-    return {"items": await asyncio.to_thread(service.repository.list_withdrawals, limit=limit)}
+    auth_repository = getattr(request.app.state, "auth", None)
+    items = await asyncio.to_thread(service.repository.list_withdrawals,
+                                    limit=limit, status=status)
+    total = await asyncio.to_thread(service.repository.count_withdrawals, status=status)
+    users = {}
+    profiles = {}
+    if auth_repository is not None:
+        try:
+            for user in await asyncio.to_thread(auth_repository.list_users):
+                users[user.user_id] = user
+        except Exception:  # pragma: no cover - defensive
+            users = {}
+    try:
+        for profile in await asyncio.to_thread(service.repository.admin_profiles):
+            profiles[profile["user_id"]] = profile
+    except Exception:  # pragma: no cover - defensive
+        profiles = {}
+    enriched = []
+    for item in items:
+        user = users.get(item["user_id"])
+        profile = profiles.get(item["user_id"])
+        balance = await asyncio.to_thread(service.repository.balance, item["user_id"])
+        enriched.append({
+            **_masked_withdrawal(item),
+            "username": getattr(user, "username", None),
+            "email": (profile or {}).get("email"),
+            "available_usd_cents": balance.get("available_usd_cents", 0),
+            "earned_usd_cents": balance.get("earned_usd_cents", 0),
+            "pending_usd_cents": balance.get("pending_usd_cents", 0),
+            "paid_usd_cents": balance.get("paid_usd_cents", 0),
+            "reserved_usd_cents": balance.get("reserved_usd_cents", 0),
+        })
+    return {"items": enriched, "total": total}
 
 
 @router.post("/admin/withdrawals/{withdrawal_id}/approve")
@@ -377,30 +439,44 @@ async def reject_withdrawal(withdrawal_id: str, payload: WithdrawalDecisionPaylo
 
 async def _decide_withdrawal(withdrawal_id: str, payload: WithdrawalDecisionPayload,
                              request: Request, *, approve: bool) -> dict:
-    admin = require_admin(request)
+    admin = require_permission(request, "billing:manage")
+    reason = (payload.note or "").strip()
+    if len(reason) < 3:
+        raise HTTPException(422, "A reason is required (at least 3 characters).")
     service = _service(request)
+    if approve:
+        existing = await asyncio.to_thread(service.repository.withdrawal, withdrawal_id)
+        if existing is not None:
+            await _reject_if_restricted(request, existing["user_id"],
+                                        "Withdrawal approval")
     try:
         withdrawal = await asyncio.to_thread(
             service.repository.decide_withdrawal, withdrawal_id,
-            approve=approve, admin=admin.username, note=payload.note)
+            approve=approve, admin=admin.username, note=reason)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     _audit(request, "billing.withdrawal.approved" if approve else "billing.withdrawal.rejected",
            actor=admin.username, target=withdrawal["user_id"], detail=withdrawal_id)
-    return withdrawal
+    return _masked_withdrawal(withdrawal)
 
 
 @router.post("/admin/withdrawals/{withdrawal_id}/pay")
 async def pay_withdrawal(withdrawal_id: str, payload: WithdrawalPayoutPayload,
                          request: Request):
-    admin = require_admin(request)
+    admin = require_permission(request, "billing:manage")
+    reference = payload.payout_reference.strip()
+    if len(reference) < 3:
+        raise HTTPException(422, "A payout reference is required (at least 3 characters).")
     service = _service(request)
+    existing = await asyncio.to_thread(service.repository.withdrawal, withdrawal_id)
+    if existing is not None:
+        await _reject_if_restricted(request, existing["user_id"], "Payout recording")
     try:
         withdrawal = await asyncio.to_thread(
             service.repository.pay_withdrawal, withdrawal_id, admin=admin.username,
-            payout_reference=payload.payout_reference, note=payload.note)
+            payout_reference=reference, note=payload.note)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
@@ -408,4 +484,18 @@ async def pay_withdrawal(withdrawal_id: str, payload: WithdrawalPayoutPayload,
     _audit(request, "billing.withdrawal.paid", actor=admin.username,
            target=withdrawal["user_id"],
            detail=f"{withdrawal_id} ref={withdrawal['payout_reference']}")
-    return withdrawal
+    return _masked_withdrawal(withdrawal)
+
+
+@router.get("/admin/withdrawals/{withdrawal_id}/payout-address")
+async def withdrawal_payout_address(withdrawal_id: str, request: Request):
+    """Return the full payout address for one withdrawal to owner or finance only."""
+    admin = require_permission(request, "billing:manage")
+    service = _service(request)
+    withdrawal = await asyncio.to_thread(service.repository.withdrawal, withdrawal_id)
+    if withdrawal is None:
+        raise HTTPException(404, "Withdrawal not found.")
+    _audit(request, "billing.withdrawal.address_revealed", actor=admin.username,
+           target=withdrawal["user_id"], detail=withdrawal_id)
+    return {"withdrawal_id": withdrawal_id, "address": withdrawal["address"]}
+

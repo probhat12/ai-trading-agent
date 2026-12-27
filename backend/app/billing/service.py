@@ -157,6 +157,25 @@ class BillingService:
         return {"verified": False, "delivery": delivery, "email": profile["email"],
                 "expires_at": issued["expires_at"]}
 
+    def _password_reset_url(self, token: str) -> str:
+        path = f"/reset-password?token={token}"
+        if self.public_url:
+            return f"{self.public_url}{path}"
+        return path
+
+    def send_password_reset_email(self, user_id: str, email: str, token: str, *,
+                                  now: datetime | None = None) -> dict:
+        """Queue and optionally send one password reset link. Never returns the token."""
+        url = self._password_reset_url(token)
+        body = ("Reset your BANKRUPT AI account password.\n"
+                f"Open this link within 1 hour: {url}\n"
+                "If you did not ask for this reset, ignore this email. Your password stays unchanged.")
+        message = self.repository.enqueue_email(
+            user_id, email, subject="Reset your BANKRUPT AI password",
+            body=body, verification_url=url, now=now)
+        delivery = self._deliver_email(message)
+        return {"delivery": delivery, "email": email}
+
     def verify_email(self, token: str, *, now: datetime | None = None) -> dict:
         if not token or not token.strip():
             raise ValueError("A verification token is required.")
@@ -187,6 +206,7 @@ class BillingService:
         period_end = parse_timestamp(subscription["current_period_end"]) if subscription else None
         active_subscription = (subscription is not None and subscription["status"] == "active"
                                and period_end is not None and period_end > current)
+        manual_grant = self.repository.manual_grant(user_id, now=current)
         trial_end = parse_timestamp(profile["trial_ends_at"]) if profile else None
         active_trial = trial_end is not None and trial_end > current
         email_verified = bool(profile and (profile["email_verified_at"]
@@ -197,6 +217,8 @@ class BillingService:
             premium, reason = True, "staff_account"
         elif active_subscription:
             premium, reason = True, "subscription"
+        elif manual_grant is not None:
+            premium, reason = True, "admin_grant"
         elif active_trial and email_verified:
             premium, reason = True, "trial"
         elif active_trial and not email_verified:
@@ -215,6 +237,7 @@ class BillingService:
             "referred_by_user_id": profile["referred_by_user_id"] if profile else None,
             "email": profile["email"] if profile else None,
             "email_verified": email_verified,
+            "admin_grant_until": manual_grant["expires_at"] if manual_grant else None,
         }
 
     # ---------------------------------------------------------------- status

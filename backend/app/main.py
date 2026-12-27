@@ -18,6 +18,7 @@ from app.auth_api import (AuthenticationMiddleware, auth_database_path, router a
                           validate_origin_configuration)
 from app.billing import BillingRepository, BillingService
 from app.billing.api import router as billing_router
+from app.admin.api import router as admin_router
 from app.data.instrument_registry import InstrumentRegistry
 from app.data.binance_snapshots import BinanceSpotSnapshots
 from app.data.candles import CandleService, DEFAULT_LIMIT, DEFAULT_TIMEFRAME, MAX_LIMIT
@@ -282,6 +283,7 @@ if CORS_ORIGINS:
 app.add_middleware(RateLimitMiddleware)
 app.include_router(auth_router)
 app.include_router(billing_router)
+app.include_router(admin_router)
 app.include_router(news_router)
 app.include_router(perpetuals_router)
 app.include_router(whales_router)
@@ -445,10 +447,12 @@ def operational_health():
                           "last_success_at": None, "last_attempt_at": None,
                           "result_age_seconds": None, "collected_count": 0,
                           "partial_count": 0, "stale_count": 0, "failed_count": 0,
-                          "unavailable_count": 0,
+                          "unavailable_count": 0, "historical_count": 0,
                           "universe_discovered": 0, "universe_supported": 0,
                           "stale_after_seconds": 900.0, "is_stale": True,
-                          "last_error_type": "StatusUnavailable"}
+                          "last_error_type": "StatusUnavailable",
+                          "last_error_message": None, "categories": {},
+                          "affected_categories": [], "status_detail": None}
     collection_job["enabled"] = signal_enabled
     collection_job["running"] = task_running(getattr(app.state, "scheduler_task", None))
     if not signal_enabled:

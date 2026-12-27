@@ -1201,6 +1201,13 @@ function validateVerificationDelivery(value: unknown): VerificationDelivery {
   return value as unknown as VerificationDelivery;
 }
 
+function validateOkMessage(value: unknown): { ok: boolean; message: string } {
+  if (!isObject(value) || value.ok !== true || !isString(value.message)) {
+    throw new Error('Invalid password recovery response');
+  }
+  return value as unknown as { ok: boolean; message: string };
+}
+
 export const api = {
   authSession: () => getJson<AuthSession>('/auth/session', validateAuthSession),
   authLogin: (username: string, password: string) => postJson('/auth/login', { username, password }, validateAuthLogin),
@@ -1211,6 +1218,10 @@ export const api = {
       if (!isObject(value) || value.verified !== true) throw new Error('Invalid verification response');
       return value as unknown as { verified: boolean; email: string | null; verified_at: string | null };
     }),
+  authForgotPassword: (email: string) =>
+    postJson('/auth/password/forgot', { email }, validateOkMessage),
+  authResetPassword: (token: string, newPassword: string) =>
+    postJson('/auth/password/reset', { token, new_password: newPassword }, validateOkMessage),
   authLogout: (csrfToken: string) => postJson('/auth/logout', {}, (value) => {
     if (!isObject(value) || value.ok !== true) throw new Error('Invalid logout response');
     return true;
@@ -1399,6 +1410,14 @@ export const api = {
     if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid withdrawals');
     return value.items.map(validateWithdrawal);
   }),
+  billingAdminRevealWithdrawalAddress: (withdrawalId: string) =>
+    getJson(`/billing/admin/withdrawals/${encodeURIComponent(withdrawalId)}/payout-address`,
+      (value) => {
+        if (!isObject(value) || !isString(value.withdrawal_id) || !isString(value.address)) {
+          throw new Error('Invalid payout address response');
+        }
+        return { withdrawal_id: value.withdrawal_id, address: value.address };
+      }),
   billingAdminDecideWithdrawal: (withdrawalId: string, decision: 'approve' | 'reject',
     note: string | undefined, csrfToken: string) =>
     postJson(`/billing/admin/withdrawals/${encodeURIComponent(withdrawalId)}/${decision}`,

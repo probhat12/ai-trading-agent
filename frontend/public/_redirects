@@ -1,3 +1,7 @@
+# The administrator control panel is a separate single-page app.
+/admin    /admin.html   200
+/admin/*  /admin.html   200
+
 # Cloudflare Pages SPA fallback. Pages Functions handle /api/* before this
 # catch-all rule, so API requests are never rewritten to index.html.
 /*    /index.html    200

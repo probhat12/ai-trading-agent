@@ -9,11 +9,12 @@ import { AnalyticsPage } from '../pages/AnalyticsPage';
 import { WhalesPage } from '../pages/WhalesPage';
 import { PerpetualsPage } from '../pages/PerpetualsPage';
 import { NewsPage } from '../pages/NewsPage';
-import { AdminPage } from '../pages/AdminPage';
 import { PublicHomePage } from '../pages/PublicHomePage';
 import { PricingPage } from '../pages/PricingPage';
 import { RegisterPage } from '../pages/RegisterPage';
 import { VerifyEmailPage } from '../pages/VerifyEmailPage';
+import { ForgotPasswordPage } from '../pages/ForgotPasswordPage';
+import { ResetPasswordPage } from '../pages/ResetPasswordPage';
 import { BillingPage } from '../pages/BillingPage';
 import { ReferralPage } from '../pages/ReferralPage';
 import { navigation } from './navigation';
@@ -45,8 +46,8 @@ function Glyph({ name }: { name: string }) {
 /**
  * One navigation list for every visitor. A guest sees the full product
  * structure; each protected page shows its own sign-in preview. Signing in or
- * out must never add or remove an item, so Admin is listed for everyone and
- * guarded by the Admin page itself.
+ * out must never add or remove an item. The administrator control panel is a
+ * separate frontend and is intentionally not linked from the main site.
  */
 function visibleNavigation() {
   return navigation;
@@ -170,10 +171,11 @@ function AuthenticatedApp() {
           <Route path="/billing" element={<BillingPage />} />
           <Route path="/referral" element={<ReferralPage />} />
           <Route path="/verify-email" element={<VerifyEmailPage />} />
+          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/pricing" element={<PricingPage />} />
           <Route path="/whales" element={<WhalesPage />} />
           <Route path="/perpetuals" element={<PerpetualsPage />} />
-          <Route path="/admin" element={<AdminPage />} />
           <Route path="/login" element={signedIn ? <Navigate to={returnTo} replace /> : <LoginPage />} />
           <Route path="/register" element={signedIn ? <Navigate to={returnTo} replace /> : <RegisterPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
