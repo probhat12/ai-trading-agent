@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
-import type { BillingCheckout, BillingPlans, BillingStatus, ReferralSummary, WithdrawalList } from '../api/contracts';
+import type { BillingCheckout, BillingPayment, BillingPlans, BillingStatus, ReferralSummary, WithdrawalList } from '../api/contracts';
 import { useAuth } from '../auth/AuthContext';
 import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
@@ -28,6 +28,7 @@ export function BillingPage() {
   const [status, setStatus] = useState<BillingStatus | null>(null);
   const [referrals, setReferrals] = useState<ReferralSummary | null>(null);
   const [withdrawals, setWithdrawals] = useState<WithdrawalList | null>(null);
+  const [payments, setPayments] = useState<BillingPayment[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -50,10 +51,10 @@ export function BillingPage() {
       return () => { active = false; };
     }
     setLoading(true); setError(null);
-    Promise.all([api.billingStatus(), api.billingReferrals(), api.billingWithdrawals()])
-      .then(([nextStatus, nextReferrals, nextWithdrawals]) => {
+    Promise.all([api.billingStatus(), api.billingReferrals(), api.billingWithdrawals(), api.billingPayments()])
+      .then(([nextStatus, nextReferrals, nextWithdrawals, nextPayments]) => {
         if (!active) return;
-        setStatus(nextStatus); setReferrals(nextReferrals); setWithdrawals(nextWithdrawals);
+        setStatus(nextStatus); setReferrals(nextReferrals); setWithdrawals(nextWithdrawals); setPayments(nextPayments);
       })
       .catch((reason: unknown) => {
         if (active) setError(reason instanceof Error ? reason.message : 'Billing data could not be loaded.');
@@ -179,13 +180,13 @@ export function BillingPage() {
         {status.entitlement.reason !== 'admin' && status.entitlement.reason !== 'staff_account' &&
           <div className="heading-actions">
             <button className="button" onClick={() => void startCheckout()} disabled={busy}>
-              {busy ? 'Creating invoice…' : 'Create sandbox invoice'}
+              {busy ? 'Creating invoice…' : 'Upgrade to Premium / Subscribe'}
             </button>
             <Link className="button button-subtle" to="/pricing">Compare plans</Link>
           </div>}
         {checkout && <div className="panel" style={{ marginTop: 12 }}>
-          <p className="page-note">Invoice <code>{checkout.invoice_id}</code> for {money(checkout.amount_usd_cents)}
-            {' '}via {checkout.provider} ({checkout.sandbox ? 'sandbox' : 'live'}).</p>
+          <p className="page-note">Payment reference <code>{checkout.payment.payment_id}</code> · invoice <code>{checkout.invoice_id}</code>
+            for {money(checkout.amount_usd_cents)} via {checkout.provider} ({checkout.sandbox ? 'sandbox' : 'live'}).</p>
           <p className="page-note">{checkout.note}</p>
           <button className="button" onClick={() => void confirmSandbox()} disabled={busy}>Confirm sandbox payment</button>
         </div>}
@@ -197,6 +198,12 @@ export function BillingPage() {
         {referralLink ? <>
           <p className="page-note">Your code: <strong>{referrals.referral_code}</strong></p>
           <p className="page-note">Share link: <code>{referralLink}</code></p>
+          <div className="heading-actions">
+            <button className="button button-subtle" type="button"
+              onClick={() => navigator.clipboard?.writeText(referrals.referral_code ?? '')}>Copy code</button>
+            <button className="button button-subtle" type="button"
+              onClick={() => navigator.clipboard?.writeText(referralLink)}>Copy link</button>
+          </div>
         </> : <p className="page-note">No referral code is available for this account.</p>}
         <p className="page-note">Earned {money(referrals.commission_balance.earned_usd_cents)} ·
           available {money(referrals.commission_balance.available_usd_cents)} ·
@@ -262,6 +269,21 @@ export function BillingPage() {
             </tr>)}</tbody>
           </table>
         </div>}
+      </section>
+      <section className="panel" aria-labelledby="payments-title">
+        <div className="panel-header"><h2 id="payments-title">Payment history</h2>
+          <span className="panel-meta">{payments.length} payments</span></div>
+        {payments.length === 0 ? <EmptyState title="No payments yet" detail="Sandbox payments appear here after checkout." /> :
+          <div className="table-scroll"><table className="admin-table">
+            <thead><tr><th scope="col">Reference</th><th scope="col">Created</th><th scope="col">Amount</th><th scope="col">Status</th><th scope="col">Verified</th></tr></thead>
+            <tbody>{payments.map((item) => <tr key={item.payment_id}>
+              <td><code>{item.payment_id}</code></td>
+              <td>{when(item.created_at)}</td>
+              <td>{money(item.amount_usd_cents)} {item.currency}</td>
+              <td><span className={`tag ${item.status === 'confirmed' ? 'tone-good' : item.status === 'failed' || item.status === 'rejected' ? 'tone-short' : 'tone-warn'}`}>{item.status}</span></td>
+              <td>{when(item.verified_at)}</td>
+            </tr>)}</tbody>
+          </table></div>}
       </section>
     </div>
     <p className="page-note">Provider: {status.provider.name} · mode {status.provider.mode}.

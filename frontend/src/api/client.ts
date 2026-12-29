@@ -15,7 +15,7 @@ export type ApiErrorKind = 'offline' | 'timeout' | 'http' | 'invalid_response' |
 
 export class ApiError extends Error {
   constructor(message: string, readonly kind: ApiErrorKind, readonly status?: number,
-    readonly retryAfterSeconds?: number) {
+    readonly retryAfterSeconds?: number, readonly code?: string) {
     super(message);
     this.name = 'ApiError';
   }
@@ -55,9 +55,23 @@ async function httpError(response: Response): Promise<ApiError> {
     const message = reason === 'email_verification_required'
       ? 'Verify your email address to activate your 30-day trial. Open Billing to resend the verification link.'
       : 'Premium access required. Start your 30-day trial or subscribe in Billing.';
-    return new ApiError(message, 'http', 402, retryAfter);
+    return new ApiError(message, 'http', 402, retryAfter,
+      reason === 'email_verification_required' ? 'email_verification_required' : 'subscription_required');
   }
-  return new ApiError(`The API returned HTTP ${response.status}.`, 'http', response.status, retryAfter);
+  let serverMessage: string | undefined;
+  let serverCode: string | undefined;
+  try {
+    const payload = await response.clone().json() as { detail?: unknown; code?: unknown } | null;
+    const detail = payload?.detail;
+    if (typeof detail === 'string' && detail.length <= 300) serverMessage = detail;
+    else if (isObject(detail)) {
+      if (typeof detail.message === 'string' && detail.message.length <= 300) serverMessage = detail.message;
+      if (typeof detail.code === 'string') serverCode = detail.code;
+    }
+    if (typeof payload?.code === 'string') serverCode = payload.code;
+  } catch { /* keep the default message when the body is not JSON */ }
+  return new ApiError(serverMessage ?? `The API returned HTTP ${response.status}.`, 'http',
+    response.status, retryAfter, serverCode);
 }
 
 async function getJson<T>(path: string, validate: (value: unknown) => T,
@@ -291,7 +305,16 @@ function validateScanDiagnostics(value: unknown): SignalScanDiagnostics {
       (value.stored_wait_evaluations as number) < 0 || !(value.scan === null || isObject(value.scan))) {
     throw new Error('Invalid signal diagnostics');
   }
-  if (value.scan === null) return { scan: null, stored_wait_evaluations: value.stored_wait_evaluations as number };
+  const rejectedRows = Number.isInteger(value.rejected_rows) && (value.rejected_rows as number) >= 0
+    ? value.rejected_rows as number : undefined;
+  const rejectionReasons = Array.isArray(value.rejection_reasons)
+    ? value.rejection_reasons.filter((entry): entry is { reason: string; count: number } =>
+        isObject(entry) && isString(entry.reason) && Number.isInteger(entry.count) && (entry.count as number) >= 0)
+    : undefined;
+  const base = { stored_wait_evaluations: value.stored_wait_evaluations as number,
+    ...(rejectedRows === undefined ? {} : { rejected_rows: rejectedRows }),
+    ...(rejectionReasons === undefined ? {} : { rejection_reasons: rejectionReasons }) };
+  if (value.scan === null) return { scan: null, ...base };
   const scan = value.scan as Record<string, unknown>;
   const counts = ['universe_size', 'attempted', 'successfully_scanned', 'generated', 'skipped', 'failed',
     'market_closed', 'budget_denied', 'cooldown', 'assets_scanned', 'actionable', 'rejected_candidates', 'unavailable_assets'] as const;
@@ -301,7 +324,7 @@ function validateScanDiagnostics(value: unknown): SignalScanDiagnostics {
         Object.values(scan.condition_stats).every((entry) => { validateConditionStat(entry); return true; })))) {
     throw new Error('Invalid signal scan diagnostics');
   }
-  return value as unknown as SignalScanDiagnostics;
+  return { ...base, scan: scan as unknown as SignalScanStatus };
 }
 
 const SCANNER_CLASSES = new Set(['crypto', 'forex', 'metals']);
@@ -894,6 +917,7 @@ export interface SignalQuery {
   from?: string;
   until?: string;
   view?: 'live' | 'history';
+  include_wait?: boolean;
 }
 
 export interface RequestOptions { signal?: AbortSignal; }
@@ -1020,7 +1044,7 @@ function validatePerpCandidate(value: unknown): PerpCandidateAssessment {
 
 const BILLING_REASONS = ['admin', 'staff_account', 'subscription', 'trial',
   'email_verification_required', 'free'];
-const PAYMENT_STATUSES = ['pending', 'verified', 'failed'];
+const PAYMENT_STATUSES = ['pending', 'verified', 'confirmed', 'expired', 'failed', 'rejected'];
 const WITHDRAWAL_STATUSES = ['requested', 'approved', 'paid', 'rejected'];
 const COMMISSION_STATUSES = ['pending', 'approved', 'rejected', 'paid', 'reversed'];
 const REFERRAL_STATUSES = ['pending', 'confirmed', 'rejected'];
@@ -1238,10 +1262,10 @@ export const api = {
     postJson('/auth/users', body, validateAuthUser, csrfToken),
   authUpdateUser: (userId: string, body: { role?: 'admin' | 'viewer'; active?: boolean }, csrfToken: string) =>
     patchJson(`/auth/users/${encodeURIComponent(userId)}`, body, validateAuthUser, csrfToken),
-  instruments: () => getJson('/instruments', (value) => {
+  instruments: (query?: string, options: RequestOptions = {}) => getJson('/instruments', (value) => {
     if (!Array.isArray(value)) throw new Error('Invalid instrument list');
     return value.map(validateInstrument);
-  }),
+  }, query ? { query } : undefined, options.signal),
   cryptoTop: (limit = 8) => getJson('/instruments/crypto/top', (value) => {
     if (!Array.isArray(value)) throw new Error('Invalid crypto list');
     return value.map(validateInstrument);
@@ -1260,7 +1284,8 @@ export const api = {
   latestSignals: (limit = 5) => getJson<Page<SignalRecord>>('/signals/latest',
     (value) => validatePage(value, validateSignal), { limit }),
   signals: (query: SignalQuery = {}, options: RequestOptions = {}) =>
-    getJson<Page<SignalRecord>>('/signals', (value) => validatePage(value, validateSignal), { ...query }, options.signal),
+    getJson<Page<SignalRecord>>('/signals', (value) => validatePage(value, validateSignal),
+      { ...query, include_wait: query.include_wait === undefined ? undefined : String(query.include_wait) }, options.signal),
   signalAnalytics: (options: RequestOptions = {}) =>
     getJson<SignalAnalyticsResponse>('/signals/analytics', validateSignalAnalytics, undefined, options.signal),
   signalDiagnostics: (options: RequestOptions = {}) =>
@@ -1334,6 +1359,13 @@ export const api = {
     if (!isObject(value) || !Array.isArray(value.items) || !isString(value.coverage)) throw new Error('Invalid whale positions');
     return { items: value.items.map(validateWhalePosition), coverage: value.coverage };
   }),
+  whaleLookup: (params: { exchange: WhaleExchange; address: string }) =>
+    getJson('/whales/lookup', (value) => {
+      if (!isObject(value) || !isString(value.exchange) || !isString(value.wallet) || !Array.isArray(value.positions)) throw new Error('Invalid whale lookup');
+      return { exchange: value.exchange as WhaleExchange, wallet: value.wallet,
+        positions: value.positions.map(validateWhalePosition),
+        coverage: isString(value.coverage) ? value.coverage : '' };
+    }, { exchange: params.exchange, address: params.address }),
   whaleWallets: () => getJson('/whales/wallets', (value) => {
     if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid tracked wallets');
     return value.items.map(validateWhaleWallet);
@@ -1371,6 +1403,10 @@ export const api = {
   billingStatus: () => getJson('/billing/status', validateBillingStatus),
   billingReferrals: () => getJson('/billing/referrals', validateReferralSummary),
   billingWithdrawals: () => getJson('/billing/withdrawals', validateWithdrawalList),
+  billingPayments: () => getJson('/billing/payments', (value) => {
+    if (!isObject(value) || !Array.isArray(value.items)) throw new Error('Invalid payments');
+    return value.items.map(validatePayment);
+  }),
   billingCheckout: (csrfToken: string) => postJson('/billing/checkout', {}, validateCheckout, csrfToken),
   billingSandboxConfirm: (paymentId: string, csrfToken: string) =>
     postJson('/billing/sandbox/confirm', { payment_id: paymentId }, validateWebhookResult, csrfToken),

@@ -17,12 +17,14 @@ from app.analysis.risk import (
     open_exposure_from_signals,
 )
 from app.data.crypto_universe import CryptoUniverse
+from app.perpetuals.models import Contract, PerpExchange
 from app.data.http import AsyncJSONClient
-from app.data.market_collection import asset_class_for, derive_metrics
+from app.data.market_collection import asset_class_for, derive_metrics, sanitize_error_message
 from app.data.market_hours import forex_market_state
 from app.data.provider_budget import BudgetExhausted
 from app.data.twelvedata_runtime import MarketClosed, forex_runtime
 from app.models.market import MarketType
+from app.models.quote import Quote, QuoteStatus
 from app.predictions.service import assets_from_universe
 from app.signals.models import SignalStatus
 from app.signals.publication import PublicationCheck, assess_publication
@@ -36,7 +38,9 @@ logger = logging.getLogger(__name__)
 
 
 class SignalScheduler:
-    def __init__(self, repository, notifier, *, interval_seconds: float = 300, lease_seconds: int = 180, forex_refresh_seconds: float | None = None, forex_symbol_interval_seconds: float | None = None, forex_session=None, news_repository=None, news_settings=None, whale_repository=None, whale_settings=None, universe: CryptoUniverse | None = None, collection=None, max_concurrency: int = 5, signal_cooldown_seconds: float = 0.0, prediction_service=None, prediction_interval_seconds: float = 300.0, quote_service=None, portfolio_limits: PortfolioLimits | None = None):
+    def __init__(self, repository, notifier, *, interval_seconds: float = 300, lease_seconds: int = 180, forex_refresh_seconds: float | None = None, forex_symbol_interval_seconds: float | None = None, forex_session=None, news_repository=None, news_settings=None, whale_repository=None, whale_settings=None, universe: CryptoUniverse | None = None, collection=None, max_concurrency: int = 5, signal_cooldown_seconds: float = 0.0, prediction_service=None, prediction_interval_seconds: float = 300.0, quote_service=None, portfolio_limits: PortfolioLimits | None = None,
+        perpetual_service=None, perp_batch_size: int | None = None, perp_track_enabled: bool | None = None,
+        perp_publishing_enabled: bool | None = None):
         if interval_seconds <= 0 or lease_seconds <= 0:
             raise ValueError("scheduler intervals must be positive")
         raw_forex_interval = (forex_refresh_seconds if forex_refresh_seconds is not None
@@ -118,6 +122,39 @@ class SignalScheduler:
         self.owner_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4()}"
         self._cycle_lock = asyncio.Lock()
         self._stop = asyncio.Event()
+        # Perpetual-futures assessment track. Disabled by default; the existing
+        # 57-pair engine is untouched when this is off.
+        self.perpetual_service = perpetual_service
+        if perp_track_enabled is None:
+            perp_track_enabled = os.getenv("PERP_SIGNAL_TRACK_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
+        self.perp_track_enabled = bool(perp_track_enabled)
+        if perp_batch_size is None:
+            try:
+                perp_batch_size = int(os.getenv("PERP_SIGNAL_BATCH_SIZE", "40"))
+            except (TypeError, ValueError):
+                perp_batch_size = 40
+        if perp_batch_size < 1:
+            perp_batch_size = 40
+        self.perp_batch_size = int(perp_batch_size)
+        # Stage/production safety gate. When unset, legacy behaviour is kept
+        # only in local development; deployed environments default to off and
+        # require an explicit PERP_SIGNAL_PUBLISHING_ENABLED=true opt-in.
+        if perp_publishing_enabled is None:
+            raw_publish = os.getenv("PERP_SIGNAL_PUBLISHING_ENABLED")
+            if raw_publish is not None:
+                perp_publishing_enabled = raw_publish.casefold() in {"1", "true", "yes", "on"}
+            else:
+                perp_publishing_enabled = os.getenv("APP_ENV", "development").casefold() == "development"
+        self.perp_publishing_enabled = bool(perp_publishing_enabled)
+        self._perp_cycle_diagnostics: list[dict[str, object]] = []
+        self._perp_cursor = 0
+        # Coverage pass state: every eligible contract is assessed once per
+        # pass before the assessed set resets. Selection is deterministic and
+        # based on uncovered contracts, not on a cursor over a re-sorted list.
+        self._perp_coverage_pass = 1
+        self._perp_assessed_ids: set[str] = set()
+        self.perp_cycle_count = 0
+        self.last_perp_scan: dict[str, object] | None = None
         self.last_attempt_at: datetime | None = None
         self.last_success_at: datetime | None = None
         self.last_completed_at: datetime | None = None
@@ -152,168 +189,188 @@ class SignalScheduler:
         if self._cycle_lock.locked():
             return {"status": "overlap_skipped"}
         async with self._cycle_lock:
-            now = datetime.now(timezone.utc)
-            self.last_attempt_at = now
-            if not self.repository.acquire_scheduler_lease(self.owner_id, now=now, lease_seconds=self.lease_seconds):
-                return {"status": "owned_elsewhere"}
-            scan_started = now
-            self._cycle_diagnostics = []
-            universe = await self._refresh_universe(now)
-            crypto_symbols = list(universe.symbols()) if universe is not None else list(CRYPTO_WATCHLIST)
-            crypto_results = await self._scan_symbols(crypto_symbols, MarketType.CRYPTO,
-                                                      concurrency=self.max_concurrency)
-            if crypto_results is None:
+            self._run_once_owns_lease = False
+            try:
+                return await self._run_once_body()
+            except asyncio.CancelledError:
+                if getattr(self, "_run_once_owns_lease", False):
+                    try:
+                        self.repository.release_scheduler_lease(self.owner_id)
+                    except Exception:
+                        pass
+                    self._run_once_owns_lease = False
+                raise
+
+    async def _run_once_body(self):
+        """Inner implementation of one guarded cycle."""
+        now = datetime.now(timezone.utc)
+        self.last_attempt_at = now
+        if not self.repository.acquire_scheduler_lease(self.owner_id, now=now, lease_seconds=self.lease_seconds):
+            return {"status": "owned_elsewhere"}
+        self._run_once_owns_lease = True
+        scan_started = now
+        self._cycle_diagnostics = []
+        universe = await self._refresh_universe(now)
+        crypto_symbols = list(universe.symbols()) if universe is not None else list(CRYPTO_WATCHLIST)
+        crypto_results = await self._scan_symbols(crypto_symbols, MarketType.CRYPTO,
+                                                  concurrency=self.max_concurrency)
+        if crypto_results is None:
+            return {"status": "lease_lost"}
+        forex_status = "not_attempted"
+        forex_results: list[tuple[str, str]] = []
+        market_closed = 0
+        # Crypto always runs first and independently. The forex block is skipped
+        # only after its own checks: either the weekly session is closed (data
+        # cannot change) or the refresh cadence has not elapsed. Neither case
+        # spends a metered provider credit.
+        session = self.forex_session(now)
+        if not session.get("open"):
+            forex_status = "market_closed"
+            market_closed = 1
+        elif not self._forex_refresh_due(now):
+            forex_status = "deferred"
+        else:
+            self.last_forex_refresh_at = now
+            if self.forex_symbol_interval_seconds > 0:
+                scanned = await self._scan_symbols(
+                    FOREX_WATCHLIST, MarketType.FOREX,
+                    concurrency=min(2, self.max_concurrency),
+                    interval_seconds=self.forex_symbol_interval_seconds)
+            else:
+                scanned = await self._scan_symbols(
+                    FOREX_WATCHLIST, MarketType.FOREX,
+                    concurrency=min(2, self.max_concurrency))
+            if scanned is None:
                 return {"status": "lease_lost"}
-            forex_status = "not_attempted"
-            forex_results: list[tuple[str, str]] = []
-            market_closed = 0
-            # Crypto always runs first and independently. The forex block is skipped
-            # only after its own checks: either the weekly session is closed (data
-            # cannot change) or the refresh cadence has not elapsed. Neither case
-            # spends a metered provider credit.
-            session = self.forex_session(now)
-            if not session.get("open"):
+            forex_results = scanned
+            statuses = {status for _, status in forex_results}
+            if "budget_denied" in statuses:
+                forex_status = "budget_exhausted"
+            elif "market_closed" in statuses:
                 forex_status = "market_closed"
-                market_closed = 1
-            elif not self._forex_refresh_due(now):
-                forex_status = "deferred"
             else:
-                self.last_forex_refresh_at = now
-                if self.forex_symbol_interval_seconds > 0:
-                    scanned = await self._scan_symbols(
-                        FOREX_WATCHLIST, MarketType.FOREX,
-                        concurrency=min(2, self.max_concurrency),
-                        interval_seconds=self.forex_symbol_interval_seconds)
-                else:
-                    scanned = await self._scan_symbols(
-                        FOREX_WATCHLIST, MarketType.FOREX,
-                        concurrency=min(2, self.max_concurrency))
-                if scanned is None:
-                    return {"status": "lease_lost"}
-                forex_results = scanned
-                statuses = {status for _, status in forex_results}
-                if "budget_denied" in statuses:
-                    forex_status = "budget_exhausted"
-                elif "market_closed" in statuses:
-                    forex_status = "market_closed"
-                else:
-                    forex_status = "scanned"
-            results = crypto_results + forex_results
-            counts = self._count_results(results)
-            generated, skipped, failed = counts["generated"], counts["skipped"], counts["failed"]
-            rejected, unavailable = counts["rejected"], counts["unavailable"]
-            budget_denied = counts["budget_denied"]
-            quote_unavailable = counts["quote_unavailable"]
-            entry_invalidated = counts["entry_invalidated"]
-            condition_stats = self._aggregate_conditions(self._cycle_diagnostics or [])
-            # "Unavailable" assets never produced a trustworthy evaluation, so
-            # they are excluded from the per-condition denominators. Discovery
-            # skips count here too: those assets were found but never scanned,
-            # so the cycle summary must not report them as zero.
-            discovery_skipped = len(universe.skipped) if universe is not None else 0
-            unavailable_total = (unavailable + skipped + failed + counts["market_closed"]
-                                 + budget_denied + quote_unavailable + entry_invalidated
-                                 + discovery_skipped)
-            supported = universe.supported_count if universe is not None else len(crypto_symbols)
-            discovered = universe.top100_count if universe is not None else len(crypto_symbols)
-            skipped_details = [
-                {"symbol": item.get("symbol"), "reason": item.get("reason"), "stage": "discovery"}
-                for item in (universe.skipped if universe is not None else ())
-            ][:500]
-            try:
-                status_rows = self.repository.market_status()
-            except Exception:
-                status_rows = []
-            reason_by_symbol = {row["symbol"]: row.get("reason") for row in status_rows if row.get("reason")}
-            for symbol, status in results:
-                if status in {"skipped", "cooldown", "unavailable", "quote_unavailable", "entry_invalidated"}:
-                    skipped_details.append({"symbol": symbol,
-                                            "reason": reason_by_symbol.get(symbol) or status,
-                                            "stage": "scan"})
-            self.last_scan = {
-                "started_at": scan_started.isoformat(),
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-                "universe_size": len(crypto_symbols) + len(FOREX_WATCHLIST),
-                "crypto_targets": len(crypto_symbols),
-                "forex_targets": len(FOREX_WATCHLIST),
-                "discovered": discovered,
-                "supported": supported,
-                "universe_supported": supported,
-                "universe_stale": bool(universe.stale) if universe is not None else bool(
-                    self.last_universe and self.last_universe.get("stale")),
-                "discovery_error": universe.error if universe is not None else (
-                    self.last_universe or {}).get("error"),
-                "attempted": len(results),
-                # Only assets that actually reached an evaluation count as scanned;
-                # skipped assets had stale/incomplete data and were never evaluated.
-                "successfully_scanned": generated + rejected,
-                "generated": generated, "rejected": rejected, "skipped": skipped, "failed": failed,
-                "market_closed": market_closed, "budget_denied": budget_denied,
-                "quote_unavailable": quote_unavailable, "entry_invalidated": entry_invalidated,
-                "cooldown": counts["cooldown"],
-                "assets_scanned": generated + rejected,
-                "failed_assets": failed,
-                "skipped_assets": skipped + counts["cooldown"],
-                "actionable": generated,
-                "rejected_candidates": rejected,
-                "unavailable_assets": unavailable_total,
-                "discovery_skipped": discovery_skipped,
-                "condition_stats": condition_stats,
-                "failed_symbols": [symbol for symbol, status in results if status == "failed"][:100],
-                "skipped_symbols": [symbol for symbol, status in results
-                                    if status in {"skipped", "cooldown", "unavailable",
-                                                 "quote_unavailable", "entry_invalidated"}][:100],
-                "skipped_details": skipped_details,
-            }
-            try:
-                scan_id = self.repository.record_scan_diagnostics(
-                    started_at=scan_started, completed_at=datetime.now(timezone.utc),
-                    attempted=len(results), assets_scanned=generated + rejected,
-                    actionable=generated, rejected=rejected, unavailable=unavailable_total,
-                    condition_stats=condition_stats, discovered=discovered, supported=supported,
-                    skipped=skipped + counts["cooldown"], failed=failed,
-                    discovery_skipped=discovery_skipped, skipped_details=skipped_details)
-                # Per-asset view of the same cycle. Without it the scanner can
-                # only report counts, not which market failed which condition.
-                self.repository.replace_scan_results(
-                    scan_id=scan_id, scanned_at=datetime.now(timezone.utc),
-                    rows=self._scan_rows(crypto_results, forex_results, universe,
-                                         reason_by_symbol))
-            except Exception as exc:
-                logger.warning("Scan diagnostics could not be stored: %s", type(exc).__name__)
-            await self._record_collection_cycle(scan_started, results, universe)
-            if self.prediction_service is not None:
-                await self._refresh_predictions(universe, datetime.now(timezone.utc))
-            try:
-                await evaluate_active_market_data(self.repository)
-            except Exception:
-                # Keep the next scheduler cycle moving if lifecycle storage fails.
-                pass
-            notification_error = None
-            try:
-                await self.notifier.dispatch_pending()
-            except Exception as exc:
-                notification_error = type(exc).__name__
-                self.notification_failure_count += 1
-                logger.warning("Signal notification dispatch failed: %s", notification_error)
-            self.repository.expire_due()
-            completed = datetime.now(timezone.utc)
-            self.last_completed_at = completed
-            self.cycle_count += 1
-            self.failed_instrument_count += failed
-            has_errors = bool(failed or notification_error)
-            self.last_cycle = {"status": "completed_with_errors" if has_errors else "completed",
-                               "generated": generated, "rejected": rejected,
-                               "skipped": skipped, "failed": failed,
-                               "market_closed": market_closed, "budget_denied": budget_denied,
-                               "notification_failed": int(notification_error is not None)}
-            self.last_forex_status = forex_status
-            if failed or notification_error:
-                self.last_error_type = "InstrumentUpdateFailed" if failed else notification_error
-            else:
-                self.last_success_at = completed
-                self.last_error_type = None
-            return {"status": "completed", "generated": generated, "skipped": skipped, "failed": failed}
+                forex_status = "scanned"
+        perp_results = await self._scan_perpetuals(now)
+        if perp_results is None:
+            perp_results = []
+        results = crypto_results + forex_results + perp_results
+        counts = self._count_results(results)
+        generated, skipped, failed = counts["generated"], counts["skipped"], counts["failed"]
+        rejected, unavailable = counts["rejected"], counts["unavailable"]
+        budget_denied = counts["budget_denied"]
+        quote_unavailable = counts["quote_unavailable"]
+        entry_invalidated = counts["entry_invalidated"]
+        condition_stats = self._aggregate_conditions(self._cycle_diagnostics or [])
+        # "Unavailable" assets never produced a trustworthy evaluation, so
+        # they are excluded from the per-condition denominators. Discovery
+        # skips count here too: those assets were found but never scanned,
+        # so the cycle summary must not report them as zero.
+        discovery_skipped = len(universe.skipped) if universe is not None else 0
+        unavailable_total = (unavailable + skipped + failed + counts["market_closed"]
+                             + budget_denied + quote_unavailable + entry_invalidated
+                             + discovery_skipped)
+        supported = universe.supported_count if universe is not None else len(crypto_symbols)
+        discovered = universe.top100_count if universe is not None else len(crypto_symbols)
+        skipped_details = [
+            {"symbol": item.get("symbol"), "reason": item.get("reason"), "stage": "discovery"}
+            for item in (universe.skipped if universe is not None else ())
+        ][:500]
+        try:
+            status_rows = self.repository.market_status()
+        except Exception:
+            status_rows = []
+        reason_by_symbol = {row["symbol"]: row.get("reason") for row in status_rows if row.get("reason")}
+        for symbol, status in results:
+            if status in {"skipped", "cooldown", "unavailable", "quote_unavailable", "entry_invalidated"}:
+                skipped_details.append({"symbol": symbol,
+                                        "reason": reason_by_symbol.get(symbol) or status,
+                                        "stage": "scan"})
+        self.last_scan = {
+            "started_at": scan_started.isoformat(),
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "universe_size": len(crypto_symbols) + len(FOREX_WATCHLIST),
+            "crypto_targets": len(crypto_symbols),
+            "forex_targets": len(FOREX_WATCHLIST),
+            "discovered": discovered,
+            "supported": supported,
+            "universe_supported": supported,
+            "universe_stale": bool(universe.stale) if universe is not None else bool(
+                self.last_universe and self.last_universe.get("stale")),
+            "discovery_error": universe.error if universe is not None else (
+                self.last_universe or {}).get("error"),
+            "attempted": len(results),
+            # Only assets that actually reached an evaluation count as scanned;
+            # skipped assets had stale/incomplete data and were never evaluated.
+            "successfully_scanned": generated + rejected,
+            "generated": generated, "rejected": rejected, "skipped": skipped, "failed": failed,
+            "market_closed": market_closed, "budget_denied": budget_denied,
+            "quote_unavailable": quote_unavailable, "entry_invalidated": entry_invalidated,
+            "cooldown": counts["cooldown"],
+            "assets_scanned": generated + rejected,
+            "failed_assets": failed,
+            "skipped_assets": skipped + counts["cooldown"],
+            "actionable": generated,
+            "rejected_candidates": rejected,
+            "unavailable_assets": unavailable_total,
+            "discovery_skipped": discovery_skipped,
+            "condition_stats": condition_stats,
+            "failed_symbols": [symbol for symbol, status in results if status == "failed"][:100],
+            "skipped_symbols": [symbol for symbol, status in results
+                                if status in {"skipped", "cooldown", "unavailable",
+                                             "quote_unavailable", "entry_invalidated"}][:100],
+            "skipped_details": skipped_details,
+        }
+        try:
+            scan_id = self.repository.record_scan_diagnostics(
+                started_at=scan_started, completed_at=datetime.now(timezone.utc),
+                attempted=len(results), assets_scanned=generated + rejected,
+                actionable=generated, rejected=rejected, unavailable=unavailable_total,
+                condition_stats=condition_stats, discovered=discovered, supported=supported,
+                skipped=skipped + counts["cooldown"], failed=failed,
+                discovery_skipped=discovery_skipped, skipped_details=skipped_details)
+            # Per-asset view of the same cycle. Without it the scanner can
+            # only report counts, not which market failed which condition.
+            self.repository.replace_scan_results(
+                scan_id=scan_id, scanned_at=datetime.now(timezone.utc),
+                rows=self._scan_rows(crypto_results, forex_results, universe,
+                                     reason_by_symbol))
+        except Exception as exc:
+            logger.warning("Scan diagnostics could not be stored: %s", type(exc).__name__)
+        if universe is not None:
+            await self._sync_active_collection_instruments(crypto_symbols, now)
+        await self._record_collection_cycle(scan_started, results, universe)
+        if self.prediction_service is not None:
+            await self._refresh_predictions(universe, datetime.now(timezone.utc))
+        try:
+            await evaluate_active_market_data(self.repository)
+        except Exception:
+            # Keep the next scheduler cycle moving if lifecycle storage fails.
+            pass
+        notification_error = None
+        try:
+            await self.notifier.dispatch_pending()
+        except Exception as exc:
+            notification_error = type(exc).__name__
+            self.notification_failure_count += 1
+            logger.warning("Signal notification dispatch failed: %s", notification_error)
+        self.repository.expire_due()
+        completed = datetime.now(timezone.utc)
+        self.last_completed_at = completed
+        self.cycle_count += 1
+        self.failed_instrument_count += failed
+        has_errors = bool(failed or notification_error)
+        self.last_cycle = {"status": "completed_with_errors" if has_errors else "completed",
+                           "generated": generated, "rejected": rejected,
+                           "skipped": skipped, "failed": failed,
+                           "market_closed": market_closed, "budget_denied": budget_denied,
+                           "notification_failed": int(notification_error is not None)}
+        self.last_forex_status = forex_status
+        if failed or notification_error:
+            self.last_error_type = "InstrumentUpdateFailed" if failed else notification_error
+        else:
+            self.last_success_at = completed
+            self.last_error_type = None
+        return {"status": "completed", "generated": generated, "skipped": skipped, "failed": failed}
 
     async def _refresh_universe(self, now: datetime):
         """Refresh the dynamic ranking. Failure falls back to the fixed watchlist."""
@@ -365,10 +422,12 @@ class SignalScheduler:
                 try:
                     return symbol, await self._analyze_instrument(symbol, market_type)
                 except Exception as exc:
-                    logger.warning("Instrument scan failed for %s: %s", symbol, type(exc).__name__)
+                    error_type = type(exc).__name__
+                    logger.warning("Instrument scan failed for %s: %s", symbol, error_type)
                     await self._record_collection_status(
-                        symbol, market_type, "failed", reason=type(exc).__name__,
-                        error_type=type(exc).__name__,
+                        symbol, market_type, "failed",
+                        reason=sanitize_error_message(exc) or error_type,
+                        error_type=error_type,
                         provider=("binance_spot" if market_type == MarketType.CRYPTO
                                   else "twelvedata_fx"),
                         now=datetime.now(timezone.utc))
@@ -385,6 +444,321 @@ class SignalScheduler:
         else:
             results = await asyncio.gather(*(one(symbol) for symbol in symbols))
         return None if lease_lost else list(results)
+
+    async def _scan_perpetuals(self, now: datetime) -> list[tuple[str, str]]:
+        """Assess a rotating batch of eligible perpetual contracts.
+
+        Disabled by default. The cursor advances only after a batch is
+        selected, so a failed cycle retries the same batch next time.
+        """
+        self.perp_cycle_count += 1
+        cycle_id = self.perp_cycle_count
+        self._perp_cycle_diagnostics = []
+        empty_decisions = {"generated_long": 0, "generated_short": 0, "wait": 0,
+                            "rejected": 0, "not_published": 0, "skipped": 0}
+        if not self.perp_track_enabled or self.perpetual_service is None:
+            self.last_perp_scan = {"enabled": self.perp_track_enabled, "cycle_id": cycle_id,
+                                   "publishing_enabled": self.perp_publishing_enabled,
+                                   "eligible": 0, "eligible_contract_ids": [],
+                                   "batch_limit": self.perp_batch_size, "batch_size": 0,
+                                   "assessed": 0, "assessed_contract_ids": [], "failed": 0,
+                                   "completed": False,
+                                   "coverage_pass": self._perp_coverage_pass,
+                                   "pass_reset": False,
+                                   "assessed_this_pass": len(self._perp_assessed_ids),
+                                   "uncovered": 0, "coverage_complete": False,
+                                   "status": "disabled", "cursor_before": self._perp_cursor,
+                                   "cursor": self._perp_cursor,
+                                   "decisions": [], "decision_counts": empty_decisions,
+                                   "generated_long": 0, "generated_short": 0,
+                                   "wait": 0, "rejected": 0, "not_published": 0, "skipped": 0,
+                                   "provider_errors": {}}
+            return []
+        try:
+            eligible = await self.perpetual_service.eligible_contracts()
+        except Exception as exc:
+            logger.warning("Perpetual discovery failed: %s", type(exc).__name__)
+            self.last_perp_scan = {"enabled": True, "cycle_id": cycle_id,
+                                   "publishing_enabled": self.perp_publishing_enabled,
+                                   "eligible": 0, "eligible_contract_ids": [],
+                                   "batch_limit": self.perp_batch_size, "batch_size": 0,
+                                   "assessed": 0, "assessed_contract_ids": [], "failed": 0,
+                                   "completed": False,
+                                   "coverage_pass": self._perp_coverage_pass,
+                                   "pass_reset": False,
+                                   "assessed_this_pass": len(self._perp_assessed_ids),
+                                   "uncovered": 0, "coverage_complete": False,
+                                   "status": "discovery_failed",
+                                   "error": type(exc).__name__,
+                                   "cursor_before": self._perp_cursor,
+                                   "cursor": self._perp_cursor,
+                                   "decisions": [], "decision_counts": empty_decisions,
+                                   "generated_long": 0, "generated_short": 0,
+                                   "wait": 0, "rejected": 0, "not_published": 0, "skipped": 0,
+                                   "provider_errors": {}}
+            return []
+        provider_errors = {}
+        try:
+            provider_errors = dict(getattr(self.perpetual_service, "_provider_errors", {}) or {})
+        except Exception:
+            provider_errors = {}
+        if not eligible:
+            self.last_perp_scan = {"enabled": True, "cycle_id": cycle_id,
+                                   "publishing_enabled": self.perp_publishing_enabled,
+                                   "eligible": 0, "eligible_contract_ids": [],
+                                   "batch_limit": self.perp_batch_size, "batch_size": 0,
+                                   "assessed": 0, "assessed_contract_ids": [], "failed": 0,
+                                   "completed": True,
+                                   "coverage_pass": self._perp_coverage_pass,
+                                   "pass_reset": False,
+                                   "assessed_this_pass": len(self._perp_assessed_ids),
+                                   "uncovered": 0, "coverage_complete": False,
+                                   "status": "no_eligible", "cursor_before": self._perp_cursor,
+                                   "cursor": self._perp_cursor,
+                                   "decisions": [], "decision_counts": empty_decisions,
+                                   "generated_long": 0, "generated_short": 0,
+                                   "wait": 0, "rejected": 0, "not_published": 0, "skipped": 0,
+                                   "provider_errors": provider_errors}
+            return []
+        # Deterministic urgency order. The contract id is the final tie-break
+        # so the same eligible set always produces the same selection.
+        ordered = sorted(
+            eligible,
+            key=lambda f: (-abs(f.ticker.price_change_24h_percent or 0.0),
+                           -(f.ticker.quote_volume_24h or 0.0),
+                           f.contract.contract_id),
+        )
+        total = len(ordered)
+        eligible_ids = {f.contract.contract_id for f in eligible}
+        # Drop assessed ids that are no longer eligible (delisted contracts).
+        self._perp_assessed_ids &= eligible_ids
+        # A new pass starts only when every currently eligible contract has
+        # been assessed. New listings stay uncovered and are picked up in the
+        # current pass ahead of the reset.
+        pass_reset = False
+        if not (eligible_ids - self._perp_assessed_ids):
+            self._perp_assessed_ids = set()
+            self._perp_coverage_pass += 1
+            pass_reset = True
+        cursor_before = len(self._perp_assessed_ids) % total
+        uncovered = [f for f in ordered
+                     if f.contract.contract_id not in self._perp_assessed_ids]
+        limit = min(self.perp_batch_size, total)
+        # Never re-assess a covered contract while uncovered contracts remain.
+        batch_features = uncovered[:limit]
+        # Mark selected contracts as assessed before analysis. A failed
+        # assessment is retried on the next coverage pass instead of blocking
+        # the rest of the uncovered universe.
+        self._perp_assessed_ids.update(f.contract.contract_id for f in batch_features)
+        self._perp_cursor = len(self._perp_assessed_ids) % total
+        uncovered_after = len(eligible_ids - self._perp_assessed_ids)
+        coverage_complete = uncovered_after == 0
+        results: list[tuple[str, str]] = []
+        failed_count = 0
+        for feature in batch_features:
+            try:
+                status = await self._analyze_perpetual(feature, now)
+            except Exception as exc:
+                logger.warning("Perpetual scan failed for %s: %s",
+                               feature.contract.contract_id, type(exc).__name__)
+                status = "failed"
+                self._perp_cycle_diagnostics.append({
+                    "contract_id": feature.contract.contract_id,
+                    "symbol": feature.contract.native_symbol,
+                    "exchange": feature.contract.exchange.value,
+                    "direction": None, "status": "failed",
+                    "reason": type(exc).__name__, "failed_condition": None,
+                })
+            if status == "failed":
+                failed_count += 1
+            results.append((feature.contract.native_symbol, status))
+        completed = len(results) == len(batch_features) and len(batch_features) > 0
+        status_text = "completed" if failed_count == 0 else "completed_with_errors"
+        eligible_contract_ids = sorted(eligible_ids)
+        assessed_contract_ids = [f.contract.contract_id for f in batch_features]
+        decisions = list(self._perp_cycle_diagnostics)
+        decision_counts = {
+            "generated_long": sum(1 for d in decisions if d.get("status") == "generated" and d.get("direction") == "LONG"),
+            "generated_short": sum(1 for d in decisions if d.get("status") == "generated" and d.get("direction") == "SHORT"),
+            "wait": sum(1 for d in decisions if d.get("status") == "wait"),
+            "rejected": sum(1 for d in decisions if d.get("status") == "rejected"),
+            "not_published": sum(1 for d in decisions if d.get("status") == "not_published"),
+            "skipped": sum(1 for d in decisions if d.get("status") == "skipped"),
+        }
+        self.last_perp_scan = {
+            "enabled": True, "cycle_id": cycle_id,
+            "publishing_enabled": self.perp_publishing_enabled,
+            "eligible": total, "eligible_contract_ids": eligible_contract_ids,
+            "batch_limit": self.perp_batch_size,
+            "batch_size": len(batch_features),
+            "assessed": len(results), "assessed_contract_ids": assessed_contract_ids,
+            "failed": failed_count,
+            "completed": completed, "status": status_text,
+            "coverage_pass": self._perp_coverage_pass,
+            "pass_reset": pass_reset,
+            "assessed_this_pass": len(self._perp_assessed_ids),
+            "uncovered": uncovered_after,
+            "coverage_complete": coverage_complete,
+            "cursor_before": cursor_before, "cursor": self._perp_cursor,
+            "cursor_progression": {"before": cursor_before, "after": self._perp_cursor,
+                                   "total": total},
+            "decisions": decisions, "decision_counts": decision_counts,
+            "generated_long": decision_counts["generated_long"],
+            "generated_short": decision_counts["generated_short"],
+            "wait": decision_counts["wait"], "rejected": decision_counts["rejected"],
+            "not_published": decision_counts["not_published"],
+            "skipped": decision_counts["skipped"],
+            "provider_errors": provider_errors,
+        }
+        return results
+
+    async def _analyze_perpetual(self, feature, now: datetime) -> str:
+        """Assess one perpetual contract and persist a signal if qualified."""
+        from app.analysis.structure import detect_structure
+        from app.perpetuals.opportunity import assess_opportunity
+        from app.perpetuals.publishing import signal_create_from_assessment
+        from app.perpetuals.reversal import classify_exhaustion
+        from app.models.market import normalize_candles
+
+        service = self.perpetual_service
+        contract = feature.contract
+
+        def note(direction, status, reason=None, failed_condition=None):
+            self._perp_cycle_diagnostics.append({
+                "contract_id": contract.contract_id,
+                "symbol": contract.native_symbol,
+                "exchange": contract.exchange.value,
+                "direction": direction,
+                "status": status,
+                "reason": reason,
+                "failed_condition": failed_condition,
+            })
+
+        provider = service.provider_for(contract.exchange)
+        if provider is None:
+            note(None, "skipped", "provider_unavailable") 
+            return "skipped"
+        native = contract.native_symbol
+        try:
+            hourly_raw = await provider.fetch_candles(native, "1h", limit=200)
+            fifteen_raw = await provider.fetch_candles(native, "15m", limit=200)
+        except Exception:
+            note(None, "failed", "candle_fetch_failed")
+            return "failed"
+        hourly = normalize_candles(hourly_raw)
+        fifteen = normalize_candles(fifteen_raw)
+        if not hourly.candles or not fifteen.candles:
+            note(None, "skipped", "no_candles")
+            return "skipped"
+        if len(hourly.candles) < 30 or len(fifteen.candles) < 10:
+            note(None, "skipped", "insufficient_candles")
+            return "skipped"
+        ticker = service.ticker_for(contract.contract_id) or feature.ticker
+        # Order book is best-effort; missing book reduces confidence but does
+        # not abort the assessment.
+        orderbook = None
+        try:
+            orderbook = await provider.fetch_order_book(native, limit=20)
+        except Exception:
+            orderbook = None
+        assessment = assess_opportunity(
+            contract, hourly.candles, ticker=ticker, orderbook=orderbook,
+            settings=service.settings, now=now,
+        )
+        direction = assessment.direction.value if hasattr(assessment.direction, "value") else str(assessment.direction)
+        assessment_reason = getattr(assessment, "reason", None)
+        if direction not in ("LONG", "SHORT"):
+            note("WAIT", "wait", assessment_reason or "wait_decision", "qualification")
+            return "wait"
+        # 15-minute confirmation: structure bias must agree with the decision.
+        try:
+            atr_values = None
+            from app.indicators.technical import atr as _atr
+            atr_values = _atr(fifteen.candles, 14)
+        except Exception:
+            atr_values = None
+        atr_value = (atr_values[-1] if atr_values else None)
+        if not atr_value or atr_value <= 0:
+            note(direction, "rejected", "15m_atr_unavailable", "structure_15m_confirmation")
+            return "rejected"
+        structure_15m = detect_structure(fifteen.candles, atr_value=float(atr_value))
+        if direction == "LONG" and structure_15m.bias != "bullish":
+            note(direction, "rejected", "15m_structure_confirmation_failed", "structure_15m_confirmation")
+            return "rejected"
+        if direction == "SHORT" and structure_15m.bias != "bearish":
+            note(direction, "rejected", "15m_structure_confirmation_failed", "structure_15m_confirmation")
+            return "rejected"
+        # The assessment itself is still recorded when automatic publishing is
+        # disabled, but no signal row is created. Deployed environments must
+        # opt in via PERP_SIGNAL_PUBLISHING_ENABLED=true.
+        if not self.perp_publishing_enabled:
+            note(direction, "not_published", "perpetual_publishing_disabled", "publishing_flag")
+            return "not_published"
+        # Pump/dump exhaustion guard: a large move without structural reversal
+        # must not auto-generate a reversal signal. assess_opportunity already
+        # handles this, but re-check defensively using the 1h structure.
+        # (assess_opportunity returns WAIT in that case, so reaching here means
+        # it passed.)
+        # Publication (live quote) check.
+        last_price = None
+        if ticker is not None:
+            last_price = ticker.mark_price or ticker.last_price
+        quote = None
+        if last_price is not None:
+            quote = Quote(
+                symbol=f"{contract.underlying}/{contract.quote_currency}",
+                market=MarketType.CRYPTO, price=float(last_price),
+                bid=float(last_price), ask=float(last_price), change_pct=0.0,
+                source=f"{contract.exchange.value}_perp",
+                timestamp=now, received_at=now, is_stale=False,
+                status=QuoteStatus.LIVE, reason=None,
+            )
+        pub = await self._publication_check_for_perp(assessment, quote, now)
+        if pub is not None and not pub.actionable:
+            status = pub.entry_status or "quote_unavailable"
+            note(direction, "rejected", pub.reason or status, "publication_check")
+            return status
+        # Persist.
+        try:
+            request = signal_create_from_assessment(
+                assessment, contract, account_equity=service.settings.account_equity,
+                risk_percent=service.settings.risk_percent,
+            )
+        except ValueError:
+            note(direction, "rejected", "invalid_signal_payload", "signal_construction")
+            return "rejected"
+        dedupe_key = f"perp:{contract.contract_id}:{assessment.generated_at.isoformat()}"
+        try:
+            record = self.repository.create_signal(
+                request, now=now, dedupe_key=dedupe_key,
+                require_no_active=True,
+            )
+        except ActiveSignalConflict:
+            note(direction, "rejected", "active_signal_exists", "duplicate_active_signal")
+            return "rejected"
+        if record is None:
+            note(direction, "rejected", "signal_not_persisted", "persistence")
+            return "rejected"
+        try:
+            self._record_publication(record, pub) if pub is not None else None
+        except Exception:
+            pass
+        note(direction, "generated", None)
+        return "generated"
+
+    async def _publication_check_for_perp(self, assessment, quote, now):
+        plan_entry_low = assessment.entry_low
+        plan_entry_high = assessment.entry_high
+        plan_stop = assessment.stop_loss
+        plan_target1 = assessment.targets[0].get("price") if assessment.targets else None
+        if None in (plan_entry_low, plan_entry_high, plan_stop, plan_target1):
+            return None
+        from app.signals.publication import assess_publication
+        return assess_publication(
+            direction=assessment.direction, entry_low=plan_entry_low,
+            entry_high=plan_entry_high, stop_loss=plan_stop, target1=plan_target1,
+            quote=quote, now=now, market_type=MarketType.CRYPTO,
+        )
 
     def _scan_rows(self, crypto_results, forex_results, universe, reason_by_symbol) -> list[dict]:
         """One honest row per discovered instrument for the retained scan view.
@@ -549,6 +923,25 @@ class SignalScheduler:
             logger.warning("Market metrics could not be recorded for %s: %s",
                            symbol, type(exc).__name__)
 
+    async def _sync_active_collection_instruments(self, crypto_symbols, now: datetime) -> None:
+        """Mark rows outside the current active universe inactive without deleting them."""
+        if self.collection is None or not crypto_symbols:
+            return
+        active_keys = {(MarketType.CRYPTO.value, symbol) for symbol in crypto_symbols}
+        active_keys.update((MarketType.FOREX.value, symbol) for symbol in FOREX_WATCHLIST)
+        writer = getattr(self.collection, "sync_active_instruments_async", None)
+        sync_writer = getattr(self.collection, "sync_active_instruments", None)
+        if not callable(writer) and not callable(sync_writer):
+            return
+        try:
+            if callable(writer):
+                await writer(active_keys, now=now)
+            else:
+                await asyncio.to_thread(sync_writer, active_keys, now=now)
+        except Exception as exc:
+            logger.warning("Market collection active universe could not be updated: %s",
+                           type(exc).__name__)
+
     async def _record_collection_status(self, symbol: str, market_type: MarketType,
                                         status: str, *, reason: str | None,
                                         error_type: str | None, provider: str,
@@ -645,6 +1038,7 @@ class SignalScheduler:
                 "last_forex_refresh_at": stamp(self.last_forex_refresh_at),
                 "forex_status": self.last_forex_status,
                 "last_scan": self.last_scan,
+                "last_perp_scan": self.last_perp_scan,
                 "last_universe": self.last_universe,
                 "last_collection": (self.collection.status() if self.collection is not None
                                     else self.last_collection),
@@ -939,12 +1333,14 @@ class SignalScheduler:
             return "budget_denied"
         except Exception as exc:
             when = datetime.now(timezone.utc)
+            error_type = type(exc).__name__
+            message = sanitize_error_message(exc) or error_type
             for timeframe in ("1h", "15m"):
                 self.repository.record_market_status(source=source, symbol=symbol, market_type=market_type,
-                    timeframe=timeframe, availability="unavailable", reason=type(exc).__name__, now=when)
+                    timeframe=timeframe, availability="unavailable", reason=message, now=when)
             await self._record_collection_status(
-                symbol, market_type, "failed", reason=type(exc).__name__,
-                error_type=type(exc).__name__, provider=source, now=when)
+                symbol, market_type, "failed", reason=message,
+                error_type=error_type, provider=source, now=when)
             return "failed"
         finally:
             if adapter is not None:

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { PerpCandidateAssessment, PerpCompareResponse, PerpContractDetail, PerpFeatureRow, PerpMoversResponse, PerpProviderHealth } from '../api/contracts';
+import type { OperationalHealth, PerpCandidateAssessment, PerpCompareResponse, PerpContractDetail, PerpFeatureRow, PerpMoversResponse, PerpProviderHealth, SignalAnalyticsResponse } from '../api/contracts';
 import { useOptionalAuth } from '../auth/AuthContext';
 import { GuestLock } from '../components/GuestPanel';
 import { GuestMarketOverview } from '../components/GuestMarketOverview';
@@ -36,6 +36,16 @@ const levels = (value: unknown): number[] =>
 
 const price = (value: number | null | undefined) =>
   value === null || value === undefined ? 'Not available' : value.toLocaleString(undefined, { maximumFractionDigits: 8 });
+
+/** Contract IDs shown in the coverage footnotes open the same detail panel as a row click. */
+function ContractIdList({ ids, onSelect }: { ids: string[]; onSelect: (id: string) => void }) {
+  const shown = ids.slice(0, 24);
+  return <>
+    {shown.map((id, index) => <span key={id}>{index > 0 ? ', ' : ''}
+      <button type="button" className="text-action" onClick={() => onSelect(id)}>{id}</button></span>)}
+    {ids.length > shown.length ? ` … +${ids.length - shown.length} more` : ''}
+  </>;
+}
 
 function LiquidityAnalysis({ assessment }: { assessment: PerpCandidateAssessment }) {
   const zones = assessment.liquidity_zones;
@@ -207,6 +217,8 @@ export function PerpetualsPage() {
   const [candidateError, setCandidateError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [health, setHealth] = useState<OperationalHealth | null>(null);
+  const [analytics, setAnalytics] = useState<SignalAnalyticsResponse | null>(null);
   const [refresh, setRefresh] = useState(0);
 
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
@@ -223,8 +235,32 @@ export function PerpetualsPage() {
         if (active) setError(reason instanceof Error ? reason.message : 'Perpetual discovery could not be loaded.');
       })
       .finally(() => { if (active) setLoading(false); });
+    if (typeof api.operationalHealth === 'function') {
+      void api.operationalHealth().then((value) => { if (active) setHealth(value); }).catch(() => { if (active) setHealth(null); });
+    }
+    if (typeof api.signalAnalytics === 'function') {
+      void api.signalAnalytics().then((value) => { if (active) setAnalytics(value); }).catch(() => { if (active) setAnalytics(null); });
+    }
     return () => { active = false; };
   }, [guest, refresh]);
+
+  useEffect(() => {
+    if (guest) return;
+    // Refresh scanner coverage and forward performance while the page is
+    // visible, without re-running discovery or provider ranking calls.
+    const refreshMonitor = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (typeof api.operationalHealth === 'function') {
+        void api.operationalHealth().then(setHealth).catch(() => undefined);
+      }
+      if (typeof api.signalAnalytics === 'function') {
+        void api.signalAnalytics().then(setAnalytics).catch(() => undefined);
+      }
+    };
+    const timer = window.setInterval(refreshMonitor, 60_000);
+    document.addEventListener('visibilitychange', refreshMonitor);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', refreshMonitor); };
+  }, [guest]);
 
   useEffect(() => {
     if (guest || !selected) {
@@ -285,6 +321,117 @@ export function PerpetualsPage() {
             {item.limitations.length > 0 && <p className="whale-subnote">{item.limitations[0]}</p>}
           </article>)}
         </div>
+      </div>
+      <div className="panel" aria-label="Perpetual market scanner">
+        <div className="panel-heading"><h2>Perpetual market scanner</h2>
+          <span>{health?.jobs?.signals?.running ? 'Scheduler running' : 'Scheduler unavailable'}</span></div>
+        {health ? (() => {
+          const signalJob = health.jobs.signals;
+          const scan = (signalJob.last_perp_scan ?? null) as Record<string, unknown> | null;
+          const eligible = typeof scan?.eligible === 'number' ? scan.eligible : 0;
+          const assessed = typeof scan?.assessed === 'number' ? scan.assessed : 0;
+          const batchSize = typeof scan?.batch_size === 'number' ? scan.batch_size : 0;
+          const batchLimit = typeof scan?.batch_limit === 'number' ? scan.batch_limit : batchSize;
+          const failed = typeof scan?.failed === 'number' ? scan.failed : 0;
+          const completed = scan?.completed === true;
+          const coveragePass = typeof scan?.coverage_pass === 'number' ? scan.coverage_pass : null;
+          const assessedThisPass = typeof scan?.assessed_this_pass === 'number' ? scan.assessed_this_pass : null;
+          const uncovered = typeof scan?.uncovered === 'number' ? scan.uncovered : null;
+          const coverageComplete = scan?.coverage_complete === true;
+          const providerErrors = scan?.provider_errors && typeof scan.provider_errors === 'object'
+            ? scan.provider_errors as Record<string, unknown> : {};
+          const progress = eligible > 0 && assessedThisPass !== null
+            ? Math.min(100, (assessedThisPass / eligible) * 100) : 0;
+          const providerErrorEntries = Object.entries(providerErrors);
+          const publishingEnabled = scan?.publishing_enabled === true;
+          const eligibleIds = Array.isArray(scan?.eligible_contract_ids)
+            ? scan.eligible_contract_ids.filter((item): item is string => typeof item === 'string') : [];
+          const assessedIds = Array.isArray(scan?.assessed_contract_ids)
+            ? scan.assessed_contract_ids.filter((item): item is string => typeof item === 'string') : [];
+          const decisionRows = Array.isArray(scan?.decisions)
+            ? scan.decisions.map(record) : [];
+          const scanSummary = numeric(scan?.decision_counts ? record(scan.decision_counts).generated_long : null)
+            ?? numeric(scan?.generated_long) ?? 0;
+          const scanShort = numeric(scan?.decision_counts ? record(scan.decision_counts).generated_short : null)
+            ?? numeric(scan?.generated_short) ?? 0;
+          const scanWait = numeric(scan?.decision_counts ? record(scan.decision_counts).wait : null)
+            ?? numeric(scan?.wait) ?? 0;
+          const scanRejected = numeric(scan?.decision_counts ? record(scan.decision_counts).rejected : null)
+            ?? numeric(scan?.rejected) ?? 0;
+          const scanNotPublished = numeric(scan?.decision_counts ? record(scan.decision_counts).not_published : null)
+            ?? numeric(scan?.not_published) ?? 0;
+          const scanSkipped = numeric(scan?.decision_counts ? record(scan.decision_counts).skipped : null)
+            ?? numeric(scan?.skipped) ?? 0;
+          const perpetual = analytics?.forward.by_market?.perpetual;
+          const rValue = (value: number | null | undefined) =>
+            value === null || value === undefined ? 'Not available yet' : `${value.toFixed(3)}R`;
+          return <>
+            <div className="scan-summary" aria-label="Perpetual scan coverage">
+              <div><small>SCHEDULER CYCLE</small><strong>{signalJob.cycle_count}</strong></div>
+              <div><small>ELIGIBLE CONTRACTS</small><strong>{eligible}</strong></div>
+              <div><small>ASSESSED THIS CYCLE</small><strong>{assessed}</strong></div>
+              <div><small>BATCH SIZE</small><strong>{batchSize}{batchLimit !== batchSize ? ` / ${batchLimit}` : ''}</strong></div>
+              <div><small>COVERAGE PASS</small><strong>{coveragePass ?? 'Unavailable'}</strong></div>
+              <div><small>ASSESSED THIS PASS</small><strong>{assessedThisPass ?? 'Unavailable'}</strong></div>
+              <div><small>UNCOVERED</small><strong>{uncovered ?? 'Unavailable'}</strong></div>
+              <div><small>FAILED</small><strong>{failed}</strong></div>
+              <div><small>STATUS</small><strong>{String(scan?.status ?? 'unavailable')}</strong></div>
+            </div>
+            <p className="panel-footnote" aria-label="Perpetual publishing status"><span className={`tag ${publishingEnabled ? 'tone-good' : 'tone-warn'}`}>{publishingEnabled ? 'Perpetual publishing enabled' : 'Perpetual publishing disabled'}</span> {publishingEnabled ? 'Qualified LONG/SHORT perpetual assessments may be stored as paper-only signals.' : 'Perpetual assessments are recorded for coverage only; no qualifying setup is stored while the publishing flag is off.'} Paper-only execution: no exchange orders are placed.</p>
+            <div className="scan-summary" aria-label="Perpetual scan decisions">
+              <div><small>GENERATED LONG</small><strong>{scanSummary}</strong></div>
+              <div><small>GENERATED SHORT</small><strong>{scanShort}</strong></div>
+              <div><small>WAIT DECISIONS</small><strong>{scanWait}</strong></div>
+              <div><small>REJECTED</small><strong>{scanRejected}</strong></div>
+              <div><small>NOT PUBLISHED</small><strong>{scanNotPublished}</strong></div>
+              <div><small>SKIPPED</small><strong>{scanSkipped}</strong></div>
+            </div>
+            <p className="panel-footnote"><strong>Eligible contracts:</strong> {
+              eligibleIds.length > 0 ? <ContractIdList ids={eligibleIds} onSelect={setSelected} /> : 'Unavailable in this snapshot.'}</p>
+            <p className="panel-footnote"><strong>Assessed this cycle:</strong> {
+              assessedIds.length > 0 ? <ContractIdList ids={assessedIds} onSelect={setSelected} /> : 'None.'}</p>
+            {decisionRows.length > 0 && <div className="table-scroll"><table className="admin-table" aria-label="Perpetual assessment decisions">
+              <thead><tr><th scope="col">Contract</th><th scope="col">Direction</th><th scope="col">Result</th><th scope="col">Reason</th></tr></thead>
+              <tbody>{decisionRows.map((row, index) => <tr key={`${text(row.contract_id) ?? 'contract'}-${index}`}>
+                <td><strong>{text(row.symbol) ?? '—'}</strong><small>{text(row.exchange) ?? ''}</small></td>
+                <td>{text(row.direction) ?? '—'}</td>
+                <td><span className={`tag ${text(row.status) === 'generated' ? 'tone-good' : text(row.status) === 'wait' ? 'tone-muted' : 'tone-warn'}`}>{text(row.status)?.replaceAll('_', ' ') ?? 'unknown'}</span></td>
+                <td>{text(row.reason)?.replaceAll('_', ' ') ?? '—'}</td>
+              </tr>)}</tbody>
+            </table></div>}
+            <div className="whale-health-meta"><span>Last successful scan: {signalJob.last_success_at ? new Date(signalJob.last_success_at).toLocaleString() : 'Never'}</span>
+              <span>Last completed cycle: {signalJob.last_completed_at ? new Date(signalJob.last_completed_at).toLocaleString() : 'Never'}</span>
+              <span>{completed ? 'Batch completed' : 'Batch incomplete'}</span>
+              <span>{assessed} of {eligible} eligible contracts assessed this cycle</span>
+              <span>{coverageComplete ? 'Universe coverage complete for this pass' : 'Pass in progress'}</span></div>
+            <div className="analytics-track" role="img" aria-label={`Coverage pass progress: ${assessedThisPass ?? 0} of ${eligible}`}>
+              <span className="tone-good" style={{ width: `${progress}%` }} /></div>
+            <p className="panel-footnote">Coverage is tracked by contract ID within each pass. Uncovered contracts are selected first by mover urgency, so the same contract is not re-assessed while uncovered contracts remain. A new pass starts only after every eligible contract is assessed.</p>
+            {signalJob.last_error_type && <p className="panel-footnote">Latest scheduler error: {signalJob.last_error_type}.</p>}
+            {providerErrorEntries.length > 0 ? <p className="panel-footnote">Provider errors: {providerErrorEntries.map(([key, value]) => `${key}: ${String(value)}`).join('; ')}.</p>
+              : <p className="panel-footnote">No provider errors reported in the latest cycle.</p>}
+            <h3>Generated perpetual signals</h3>
+            {!perpetual ? <p className="panel-footnote">Perpetual generation breakdown is not available from the analytics service yet. No counts are inferred.</p>
+              : <>
+                <div className="scan-summary" aria-label="Perpetual signal generation">
+                  <div><small>PERPETUAL LONG</small><strong>{perpetual.generated_long}</strong></div>
+                  <div><small>PERPETUAL SHORT</small><strong>{perpetual.generated_short}</strong></div>
+                  <div><small>ACTIVE</small><strong>{perpetual.active_unresolved}</strong></div>
+                  <div><small>STOPPED OUT</small><strong>{perpetual.stopped_out}</strong></div>
+                  <div><small>TP1 TOUCHED</small><strong>{perpetual.excursion.target1_touched}</strong></div>
+                  <div><small>TP2 TOUCHED</small><strong>{perpetual.excursion.target2_touched}</strong></div>
+                  <div><small>TP3 TOUCHED</small><strong>{perpetual.excursion.target3_touched}</strong></div>
+                </div>
+                <div className="scan-summary" aria-label="Perpetual forward performance">
+                  <div><small>AVG MFE</small><strong>{rValue(perpetual.excursion.average_mfe_r)}</strong></div>
+                  <div><small>AVG MAE</small><strong>{rValue(perpetual.excursion.average_mae_r)}</strong></div>
+                  <div><small>REALISED R (GROSS)</small><strong>{rValue(perpetual.excursion.gross_expectancy_r)}</strong></div>
+                  <div><small>NET R</small><strong>{rValue(perpetual.excursion.net_expectancy_r)}</strong></div>
+                </div>
+                <p className="panel-footnote">Forward figures use {perpetual.excursion.expectancy_sample_size} closed perpetual observation(s). Scanner assessments and WAIT decisions are never counted as generated signals. Values show "Not available yet" until a real observation exists.</p>
+              </>}
+          </>;
+        })() : <LoadingState label="Loading perpetual scanner status" />}
       </div>
       {movers && <div className="panel signal-filters" aria-label="Perpetual movers">
         <div className="panel-heading"><h2>Dynamic rankings</h2>

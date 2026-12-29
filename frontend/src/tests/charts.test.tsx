@@ -61,6 +61,7 @@ vi.mock('../api/client', () => {
       marketDataSources: vi.fn(),
       marketCandles: vi.fn(),
       marketQuotes: vi.fn(),
+      instruments: vi.fn(),
     },
   };
 });
@@ -152,6 +153,7 @@ beforeEach(() => {
   mocks.marketDataSources.mockResolvedValue(providerStatus as never);
   mocks.marketCandles.mockResolvedValue(candleResponse() as never);
   mocks.marketQuotes.mockResolvedValue(quoteResponse() as never);
+  mocks.instruments.mockResolvedValue([] as never);
 });
 
 afterEach(() => {

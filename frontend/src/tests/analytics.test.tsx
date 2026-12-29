@@ -138,7 +138,7 @@ describe('analytics page', () => {
     expect(screen.getByText('2 recorded signals')).toBeInTheDocument();
     expect(screen.getByText('TARGET REACHED').closest('article')).toHaveTextContent('1');
     expect(screen.getByText('STOPPED OUT').closest('article')).toHaveTextContent('1');
-    expect(screen.getByText('— · n=2')).toBeInTheDocument();
+    expect(screen.getAllByText('— · n=2').length).toBeGreaterThan(0);
     expect(mockApi.signals.mock.calls[0]?.[0]).toMatchObject({ limit: 100, offset: 0 });
   });
 

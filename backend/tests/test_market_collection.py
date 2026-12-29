@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.data.market_collection import (
     MarketCollectionRepository, MarketCollectionService, derive_metrics,
+    sanitize_error_message,
 )
 from app.models.market import CandleBatch, MarketType, OHLCVCandle
 from app.signals.repository import SignalRepository
@@ -293,3 +294,228 @@ def test_collection_endpoint_and_health_report_interface(monkeypatch, tmp_path):
         assert health["databases"]["market_collection"] == "available"
         assert health["jobs"]["market_collection"]["availability"] == "disabled"
         assert health["jobs"]["market_collection"]["status"] == "empty"
+
+
+def test_inactive_universe_rows_are_kept_and_excluded_from_scanner_counts(tmp_path):
+    repo = MarketCollectionRepository(tmp_path / "signals.sqlite")
+    service = MarketCollectionService(repo)
+    hourly = candle_batch("BTC/USDT", "1h", 48, timedelta(hours=1),
+                          NOW.replace(minute=0, second=0, microsecond=0))
+    fifteen = candle_batch("BTC/USDT", "15m", 4, timedelta(minutes=15),
+                           NOW.replace(second=0, microsecond=0))
+    metrics = derive_metrics("BTC/USDT", MarketType.CRYPTO, asset_class="crypto",
+                             instrument_id=None, hourly=hourly, fifteen=fifteen, now=NOW)
+    service.record_metrics(metrics)
+    service.record_status(market_type="crypto", symbol="ZRO/USDT", asset_class="crypto",
+                          provider="binance_spot", status="stale",
+                          reason="market data older than 900 seconds", now=NOW)
+    before = service.snapshot(now=NOW)
+    assert before["coverage"]["instruments"] == 2
+    assert before["coverage"]["historical_instruments"] == 0
+    assert before["coverage"]["classes"]["crypto"]["stale"] == 1
+
+    changed = repo.sync_active_instruments({("crypto", "BTC/USDT")}, now=NOW)
+    assert changed == 1
+    after = service.snapshot(now=NOW)
+    assert after["coverage"]["instruments"] == 1
+    assert after["coverage"]["historical_instruments"] == 1
+    assert after["coverage"]["classes"]["crypto"]["instruments"] == 1
+    assert after["coverage"]["classes"]["crypto"]["stale"] == 0
+    assert [item["symbol"] for item in after["items"]] == ["BTC/USDT"]
+    health = service.status(now=NOW)
+    assert health["stale_count"] == 0 and health["historical_count"] == 1
+    assert repo.count() == 1 and repo.count(include_inactive=True) == 2
+    historical = {row["symbol"]: row for row in repo.latest_metrics(include_inactive=True)}
+    assert historical["ZRO/USDT"]["active"] == 0
+    assert historical["ZRO/USDT"]["status"] == "stale"
+    assert historical["ZRO/USDT"]["inactive_at"] is not None
+
+    # New collection activity reactivates a returning instrument.
+    service.record_status(market_type="crypto", symbol="ZRO/USDT", asset_class="crypto",
+                          provider="binance_spot", status="failed", reason="provider timeout",
+                          now=NOW + timedelta(minutes=1))
+    assert repo.count() == 2
+
+
+def test_scheduler_run_marks_removed_universe_symbol_inactive(tmp_path):
+    repo = MarketCollectionRepository(tmp_path / "signals.sqlite")
+    service = MarketCollectionService(repo)
+    service.record_status(market_type="crypto", symbol="ZRO/USDT", asset_class="crypto",
+                          provider="binance_spot", status="stale",
+                          reason="market data older than 900 seconds", now=NOW)
+
+    class Notifier:
+        async def dispatch_pending(self):
+            pass
+
+    class Asset:
+        instrument_id = None
+
+        def __init__(self, symbol):
+            self.symbol, self.asset_class = symbol, "crypto"
+
+    class Snapshot:
+        source = "coinmarketcap+binance_spot"
+        as_of = NOW
+        top100_count = 2
+        supported_count = 1
+        stale = False
+        error = None
+        skipped = ()
+
+        def symbols(self):
+            return ("BTC/USDT",)
+
+        def scan_targets(self):
+            return (Asset("BTC/USDT"),)
+
+    class Universe:
+        async def refresh(self, now):
+            return Snapshot()
+
+    scheduler = SignalScheduler(
+        SignalRepository(tmp_path / "signals.sqlite"), Notifier(),
+        collection=service, universe=Universe(),
+        forex_session=lambda now: {"open": False})
+
+    async def scan(symbols, market_type, **kwargs):
+        if market_type == MarketType.CRYPTO:
+            return [("BTC/USDT", "rejected")]
+        return []
+
+    scheduler._scan_symbols = scan
+    assert asyncio.run(scheduler.run_once())["status"] == "completed"
+    rows = {row["symbol"]: row for row in repo.latest_metrics(include_inactive=True)}
+    assert rows["ZRO/USDT"]["active"] == 0
+    assert rows["ZRO/USDT"]["status"] == "stale"
+
+
+def test_sanitize_error_message_redacts_credentials(monkeypatch):
+    monkeypatch.setenv("TWELVEDATA_API_KEY", "sk-env-secret-123456")
+    raw = (
+        "Twelve Data requires TWELVEDATA_API_KEY; apikey=sk-query-999 "
+        "Authorization: Bearer tok-777 https://user:pass@api.example/v1?api_key=key-888 "
+        "raw sk-env-secret-123456"
+    )
+    cleaned = sanitize_error_message(RuntimeError(raw))
+    assert "Twelve Data requires TWELVEDATA_API_KEY" in cleaned
+    assert "[REDACTED]" in cleaned
+    for secret in ("sk-query-999", "tok-777", "user:pass", "key-888",
+                   "sk-env-secret-123456"):
+        assert secret not in cleaned
+    assert sanitize_error_message("plain provider message") == "plain provider message"
+    assert sanitize_error_message(RuntimeError("")) == "RuntimeError"
+
+
+def test_provider_error_message_is_sanitized_in_collection_and_market_status(
+        monkeypatch, tmp_path, caplog):
+    from app.data import binance
+
+    secret = "sk-live-TOPSECRET123456"
+    monkeypatch.setenv("TWELVEDATA_API_KEY", secret)
+
+    class FailingBinance:
+        async def fetch_klines(self, symbol, timeframe, **kwargs):
+            raise RuntimeError(
+                f"provider down at https://user:pass@api.example/v1?apikey={secret} "
+                "Authorization: Bearer tok-abc123")
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(binance, "BinanceMarketData", FailingBinance)
+    collection_repo = MarketCollectionRepository(tmp_path / "signals.sqlite")
+    collection = MarketCollectionService(collection_repo)
+    signal_repo = SignalRepository(tmp_path / "signals.sqlite")
+    scheduler = SignalScheduler(signal_repo, object(), collection=collection)
+    with caplog.at_level("WARNING"):
+        assert asyncio.run(scheduler._analyze_instrument("BTC/USDT", MarketType.CRYPTO)) == "failed"
+    row = collection_repo.latest_metrics()[0]
+    assert row["error_type"] == "RuntimeError"
+    assert "provider down" in row["reason"]
+    assert "[REDACTED]" in row["reason"]
+    for leaked in (secret, "tok-abc123", "user:pass"):
+        assert leaked not in row["reason"]
+    for status_row in signal_repo.market_status():
+        for leaked in (secret, "tok-abc123", "user:pass"):
+            assert leaked not in (status_row.get("reason") or "")
+    for leaked in (secret, "tok-abc123", "user:pass"):
+        assert leaked not in caplog.text
+
+    # The repository boundary also sanitizes a caller-supplied reason.
+    collection_repo.record_status(
+        market_type="crypto", symbol="ETH/USDT", asset_class="crypto",
+        provider="binance_spot", status="failed",
+        reason=f"OAuth failed Authorization: Bearer {secret}",
+        error_type="RuntimeError", now=NOW)
+    eth = next(item for item in collection_repo.latest_metrics()
+               if item["symbol"] == "ETH/USDT")
+    assert secret not in eth["reason"] and "[REDACTED]" in eth["reason"]
+
+
+def test_health_separates_crypto_from_optional_provider_failures(tmp_path):
+    repo = MarketCollectionRepository(tmp_path / "signals.sqlite")
+    service = MarketCollectionService(repo)
+    hourly = candle_batch("BTC/USDT", "1h", 48, timedelta(hours=1),
+                          NOW.replace(minute=0, second=0, microsecond=0))
+    fifteen = candle_batch("BTC/USDT", "15m", 4, timedelta(minutes=15),
+                           NOW.replace(second=0, microsecond=0))
+    metrics = derive_metrics("BTC/USDT", MarketType.CRYPTO, asset_class="crypto",
+                             instrument_id=None, hourly=hourly, fifteen=fifteen, now=NOW)
+    service.record_metrics(metrics)
+    message = "Twelve Data requires TWELVEDATA_API_KEY"
+    service.record_status(market_type="forex", symbol="EUR/USD", asset_class="forex",
+                          provider="twelvedata_fx", status="failed", reason=message,
+                          error_type="ValueError", now=NOW)
+    service.record_status(market_type="forex", symbol="XAU/USD", asset_class="metals",
+                          provider="twelvedata_fx", status="failed", reason=message,
+                          error_type="ValueError", now=NOW)
+    service.record_cycle(started_at=NOW, completed_at=NOW, attempted=3, collected=1,
+                         unavailable=0, failed=2, skipped=0,
+                         crypto_collected=1, forex_collected=0, metals_collected=0,
+                         universe_discovered=100, universe_supported=57)
+    health = service.status(now=NOW)
+    assert health["status"] == "degraded" and health["failed_count"] == 2
+    assert health["categories"]["crypto"]["status"] == "available"
+    assert health["categories"]["crypto"]["affected"] is False
+    assert health["categories"]["crypto"]["optional"] is False
+    assert health["categories"]["forex"]["status"] == "degraded"
+    assert health["categories"]["forex"]["affected"] is True
+    assert health["categories"]["forex"]["optional"] is True
+    assert health["categories"]["metals"]["status"] == "degraded"
+    assert health["categories"]["metals"]["affected"] is True
+    assert health["affected_categories"] == ["forex", "metals"]
+    assert "forex" in health["status_detail"] and "metals" in health["status_detail"]
+    assert health["last_error_message"] == message
+    snapshot = service.snapshot(now=NOW)
+    assert snapshot["status"] == "degraded"
+    assert snapshot["categories"]["crypto"]["status"] == "available"
+    assert snapshot["categories"]["forex"]["status"] == "degraded"
+    assert snapshot["affected_categories"] == ["forex", "metals"]
+
+
+def test_signal_scheduler_module_imports_market_collection_sanitizer():
+    from app.signals.scheduler import SignalScheduler, sanitize_error_message
+
+    assert SignalScheduler is not None
+    assert sanitize_error_message is not None
+
+
+def test_signal_scheduler_sanitization_behavior_matches_market_collection():
+    from app.signals.scheduler import sanitize_error_message
+
+    cleaned = sanitize_error_message("Authorization: Bearer secret-token api_key=abc123")
+    assert "[REDACTED]" in cleaned
+    assert "secret-token" not in cleaned
+    assert "abc123" not in cleaned
+
+
+def test_original_import_failure_regression_is_fixed():
+    """Regression test for staging ImportError on sanitize_error_message."""
+    import app.main  # noqa: F401 - imports scheduler and market_collection
+
+    from app.data.market_collection import sanitize_error_message
+    from app.signals.scheduler import SignalScheduler
+
+    assert callable(sanitize_error_message)
+    assert SignalScheduler is not None

@@ -27,6 +27,7 @@ def test_auth_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("WHALE_DB_PATH", str(tmp_path / "whales.sqlite3"))
     monkeypatch.setenv("BILLING_DB_PATH", str(tmp_path / "billing.sqlite3"))
     monkeypatch.setenv("BILLING_WEBHOOK_SECRET", "sandbox-webhook-secret-for-tests")
+    monkeypatch.setenv("BILLING_MIN_WITHDRAWAL_USD_CENTS", "1")
     monkeypatch.setenv("BILLING_PROVIDER_MODE", "sandbox")
     monkeypatch.setenv("AUTH_BOOTSTRAP_USERNAME", "workspace-admin")
     monkeypatch.setenv("AUTH_BOOTSTRAP_PASSWORD", "correct horse battery staple 42")

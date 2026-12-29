@@ -9,7 +9,7 @@ vi.mock('../api/client', () => ({
   api: {
     authSession: vi.fn(), authLogin: vi.fn(), authLogout: vi.fn(),
     instruments: vi.fn(), cryptoTop: vi.fn(), cryptoSearch: vi.fn(), cryptoResolution: vi.fn(), cryptoListings: vi.fn(),
-    latestSignals: vi.fn(), signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketStatus: vi.fn(), marketMovers: vi.fn(), marketCollection: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(), marketQuotes: vi.fn(),
+    latestSignals: vi.fn(), signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), signalAnalytics: vi.fn(), marketStatus: vi.fn(), marketMovers: vi.fn(), marketCollection: vi.fn(), newsStatus: vi.fn(), newsEvents: vi.fn(), operationalHealth: vi.fn(), marketSnapshots: vi.fn(), marketQuotes: vi.fn(),
     predictions: vi.fn(), horizonPredictions: vi.fn(),
   },
   ApiError: class ApiError extends Error { constructor(message: string) { super(message); } },
@@ -59,6 +59,7 @@ beforeEach(() => {
   mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
   mocks.newsEvents.mockResolvedValue({ items: [], limit: 25, offset: 0, total: 0 });
   mocks.signalDiagnostics.mockResolvedValue({ scan: null, stored_wait_evaluations: 0 });
+  mocks.signalAnalytics.mockRejectedValue(new Error('analytics unavailable in app test'));
   mocks.marketMovers.mockResolvedValue({ as_of: '2026-01-01T00:00:00Z', universe_size: 100, supported_count: 100, stale: false, error: null, note: 'Market movers are ranking context, not trade signals.', gainers: [], losers: [] });
   mocks.marketQuotes.mockResolvedValue({ checked_at: '2026-01-01T00:00:02Z', items: [
     { symbol: 'BTC/USDT', market: 'crypto', price: 65000, bid: 64999.5, ask: 65000.5, change_pct: 1.2, source: 'binance_spot', timestamp: '2026-01-01T00:00:00Z', received_at: '2026-01-01T00:00:02Z', is_stale: false, status: 'live', reason: null },
@@ -84,6 +85,7 @@ function setDashboardDefaults() {
   mocks.newsStatus.mockResolvedValue({ provider: 'gdelt_doc2', enabled: false, availability: 'disabled', last_attempt_at: null, last_success_at: null, cached_item_count: 0, result_age_seconds: null, last_error_type: null, next_request_at: null, is_stale: false, stale_after_seconds: 86400 });
   mocks.marketMovers.mockResolvedValue({ as_of: '2026-01-01T00:00:00Z', universe_size: 100, supported_count: 100, stale: false, error: null, note: 'Market movers are ranking context, not trade signals.', gainers: [], losers: [] });
   mocks.signalDiagnostics.mockResolvedValue({ scan: null, stored_wait_evaluations: 0 });
+  mocks.signalAnalytics.mockRejectedValue(new Error('analytics unavailable in app test'));
 }
 
 describe('dashboard foundation routes and states', () => {

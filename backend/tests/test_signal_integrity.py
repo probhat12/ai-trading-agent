@@ -222,6 +222,38 @@ def test_lifecycle_uses_post_publication_minutes_once_and_ignores_earlier_ones(m
     assert event.event_type == "created"
 
 
+def test_creation_bar_passes_minute_timestamps_to_paper_observation(monkeypatch, tmp_path):
+    created = BASE + timedelta(minutes=7)
+    now = BASE + timedelta(minutes=30)
+    minutes = [
+        _minute(BASE + timedelta(minutes=5), low=80),   # before publication: ignored
+        _minute(BASE + timedelta(minutes=8), low=99, high=102, close=101),
+        _minute(BASE + timedelta(minutes=9), low=98, high=101, close=99),
+        _minute(BASE + timedelta(minutes=10), low=89.5, high=101, close=90),
+    ]
+
+    class FakeBinance:
+        async def fetch_historical_klines(self, symbol, timeframe, start, end, **kwargs):
+            return CandleBatch(candles=tuple(minutes))
+        async def aclose(self): pass
+
+    monkeypatch.setattr(binance, "BinanceMarketData", FakeBinance)
+    repo = SignalRepository(tmp_path / "signals.sqlite")
+    signal = repo.create_signal(request(), now=created)
+    asyncio.run(evaluate_creation_bar(signal, repo, now=now))
+    paper_state = repo.paper_observation(signal.signal_id)
+    assert paper_state["entry_filled"] is True
+    assert paper_state["fill_at"] == (BASE + timedelta(minutes=8)).isoformat()
+    assert paper_state["fill_at_precision"] == "minute"
+    assert paper_state["fill_candle_close_at"] == (BASE + timedelta(minutes=15)).isoformat()
+    assert paper_state["status"] == "closed_stop"
+    assert paper_state["exit_at"] == (BASE + timedelta(minutes=10)).isoformat()
+    assert paper_state["exit_at_precision"] == "minute"
+    assert paper_state["exit_candle_close_at"] == (BASE + timedelta(minutes=15)).isoformat()
+    assert paper_state["gross_r"] == -1.0
+    assert repo.events(signal.signal_id)[-1].occurred_at == BASE + timedelta(minutes=15)
+
+
 def test_post_publication_breach_inside_creation_bar_is_detected(monkeypatch, tmp_path):
     created = BASE + timedelta(minutes=7)
     now = BASE + timedelta(minutes=30)

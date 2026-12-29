@@ -1,0 +1,14 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /billing
+Disallow: /referral
+Disallow: /signals
+Disallow: /scanner
+Disallow: /analytics
+Disallow: /verify-email
+Disallow: /forgot-password
+Disallow: /reset-password
+
+Sitemap: https://bankruptt.xyz/sitemap.xml

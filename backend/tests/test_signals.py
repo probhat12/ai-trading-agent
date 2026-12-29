@@ -57,8 +57,9 @@ def test_same_candle_stop_and_target_is_conservatively_stopped_and_deduplicated(
     again=repo.evaluate_candle(signal.signal_id,bar,now=now)
     events=repo.events(signal.signal_id)
     assert result.status==SignalStatus.STOPPED_OUT and again.status==SignalStatus.STOPPED_OUT
-    assert [e.event_type for e in events]==["created","stopped_out"]
-    assert events[-1].details["conservative_same_candle_rule"] is True
+    assert {e.event_type for e in events} == {"created", "stopped_out", "stop_loss_hit"}
+    stop_event = next(event for event in events if event.event_type == "stop_loss_hit")
+    assert stop_event.details["conservative_same_candle_rule"] is True
 
 def test_target_only_and_stop_only_lifecycle_transitions(tmp_path):
     repo=SignalRepository(tmp_path/"db.sqlite")

@@ -223,6 +223,32 @@ class PerpetualIntelligenceService:
             extra_warnings=warnings,
         )
 
+    async def eligible_contracts(self) -> list[ContractFeature]:
+        """Return all basic-eligible contracts without enrichment.
+
+        Used by the signal scheduler for broad coverage. Enrichment happens
+        per contract in the scheduler's assessment step.
+        """
+        await self._refresh_sources()
+        current = datetime.now(timezone.utc)
+        basic: list[ContractFeature] = []
+        for contract_id, contract in self._contracts.items():
+            ticker = self._tickers.get(contract_id)
+            if ticker is None:
+                continue
+            feature = make_feature(
+                contract, ticker, now=current, settings=self.settings, enriched=False,
+            )
+            if feature.eligibility.eligible:
+                basic.append(feature)
+        return basic
+
+    def provider_for(self, exchange: PerpExchange) -> PerpProvider | None:
+        return self.providers.get(exchange)
+
+    def ticker_for(self, contract_id: str) -> PerpTicker | None:
+        return self._tickers.get(contract_id)
+
     async def refresh(self, *, force: bool = False, now: datetime | None = None) -> dict[str, Any]:
         current = now or datetime.now(timezone.utc)
         if (not force and self._last_scan is not None and self._last_scan_at is not None
@@ -508,3 +534,53 @@ class PerpetualIntelligenceService:
                     "reason": str(exc), "existing_signal_id": exc.existing_signal_id,
                     "assessment": assessment}
         return {"published": True, "signal": record, "assessment": assessment}
+
+
+_PERP_PROVIDER_CACHE: dict = {}
+
+
+def perp_exchange_for_source(source: str):
+    from .models import PerpExchange
+
+    for exchange in PerpExchange:
+        if source == f"{exchange.value}_perp":
+            return exchange
+    return None
+
+
+def perp_provider_for_exchange(exchange):
+    from .models import PerpExchange
+    from .providers import (
+        BinancePerpProvider,
+        BybitPerpProvider,
+        HyperliquidPerpProvider,
+        OkxPerpProvider,
+    )
+
+    if exchange in _PERP_PROVIDER_CACHE:
+        return _PERP_PROVIDER_CACHE[exchange]
+    if exchange == PerpExchange.BINANCE:
+        provider = BinancePerpProvider(BinancePerpProvider.build_gateway())
+    elif exchange == PerpExchange.BYBIT:
+        provider = BybitPerpProvider(BybitPerpProvider.build_gateway())
+    elif exchange == PerpExchange.OKX:
+        provider = OkxPerpProvider(OkxPerpProvider.build_gateway())
+    elif exchange == PerpExchange.HYPERLIQUID:
+        provider = HyperliquidPerpProvider(HyperliquidPerpProvider.build_gateway())
+    else:
+        return None
+    _PERP_PROVIDER_CACHE[exchange] = provider
+    return provider
+
+
+def perp_provider_for_source(source: str):
+    exchange = perp_exchange_for_source(source)
+    if exchange is None:
+        return None
+    return perp_provider_for_exchange(exchange)
+
+
+def perp_sources() -> set[str]:
+    from .models import PerpExchange
+
+    return {f"{exchange.value}_perp" for exchange in PerpExchange}

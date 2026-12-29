@@ -6,7 +6,7 @@ import type { BillingStatus, ReferralSummary, WithdrawalList } from '../api/cont
 import { BillingPage } from '../pages/BillingPage';
 
 vi.mock('../api/client', () => ({ api: {
-  billingStatus: vi.fn(), billingReferrals: vi.fn(), billingWithdrawals: vi.fn(),
+  billingStatus: vi.fn(), billingReferrals: vi.fn(), billingWithdrawals: vi.fn(), billingPayments: vi.fn(),
   billingCheckout: vi.fn(), billingSandboxConfirm: vi.fn(), billingRequestWithdrawal: vi.fn(),
   billingPlans: vi.fn(), billingResendVerification: vi.fn(),
 } }));
@@ -48,6 +48,7 @@ beforeEach(() => {
   apiMock.billingStatus.mockResolvedValue(status);
   apiMock.billingReferrals.mockResolvedValue(referrals);
   apiMock.billingWithdrawals.mockResolvedValue(withdrawals);
+  apiMock.billingPayments.mockResolvedValue([]);
   apiMock.billingCheckout.mockResolvedValue({
     payment: { payment_id: 'pay-12345678', user_id: 'u-viewer', provider: 'sandbox_btcpay',
       provider_payment_id: 'sbx_inv', amount_usd_cents: 1000, currency: 'USD', status: 'pending',
@@ -79,7 +80,7 @@ describe('billing page', () => {
   it('creates a sandbox invoice and confirms it through the signed webhook path', async () => {
     renderPage();
     await screen.findByText(/Trial active until/);
-    fireEvent.click(screen.getByRole('button', { name: 'Create sandbox invoice' }));
+    fireEvent.click(screen.getByRole('button', { name: /Upgrade to Premium/ }));
     expect(await screen.findByText(/sbx_inv/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Confirm sandbox payment' }));
     await waitFor(() => expect(apiMock.billingSandboxConfirm).toHaveBeenCalledWith('pay-12345678', 'csrf-billing'));

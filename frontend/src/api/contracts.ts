@@ -224,6 +224,30 @@ export interface ForwardPaperAnalytics {
   ambiguous_observations: number;
 }
 
+export interface MarketGenerationBreakdown {
+  total_signals: number;
+  generated_long: number;
+  generated_short: number;
+  status_counts: Record<string, number>;
+  active_unresolved: number;
+  target_reached: number;
+  stopped_out: number;
+  expired: number;
+  invalidated: number;
+  excursion: {
+    signals_with_observations: number;
+    average_mfe_r: number | null;
+    average_mae_r: number | null;
+    target1_touched: number;
+    target2_touched: number;
+    target3_touched: number;
+    gross_expectancy_r: number | null;
+    net_expectancy_r: number | null;
+    expectancy_sample_size: number;
+  };
+  sample_quality: { minimum_reliable_sample: number; sample_size: number; reliable: boolean };
+}
+
 export interface ForwardAnalytics {
   source: string;
   total_observed_signals: number;
@@ -239,6 +263,7 @@ export interface ForwardAnalytics {
   strategy_commits: Record<string, number>;
   excursion: ForwardExcursionAnalytics;
   paper: ForwardPaperAnalytics;
+  by_market?: Record<'spot' | 'spot_crypto' | 'spot_forex' | 'perpetual', MarketGenerationBreakdown>;
   sample_quality: { minimum_reliable_sample: number; sample_size: number; reliable: boolean; note: string };
 }
 
@@ -446,6 +471,8 @@ export interface ScanConditionStat {
 export interface SignalScanDiagnostics {
   scan: SignalScanStatus | null;
   stored_wait_evaluations: number;
+  rejected_rows?: number;
+  rejection_reasons?: Array<{ reason: string; count: number }>;
 }
 
 export type ScannerAssetClass = 'crypto' | 'forex' | 'metals';
@@ -614,7 +641,7 @@ export interface OperationalHealth {
   backend: { status: string };
   databases: Record<string, string>;
   jobs: {
-    signals: { enabled: boolean; running: boolean; availability: string; last_attempt_at: string | null; last_success_at: string | null; last_completed_at: string | null; last_signal_generation_at: string | null; last_error_type: string | null; cycle_count: number; failed_instrument_count: number; notification_failure_count: number; last_cycle: Record<string, string | number> | null; last_scan?: SignalScanStatus | null; last_universe?: Record<string, unknown> | null };
+    signals: { enabled: boolean; running: boolean; availability: string; last_attempt_at: string | null; last_success_at: string | null; last_completed_at: string | null; last_signal_generation_at: string | null; last_error_type: string | null; cycle_count: number; failed_instrument_count: number; notification_failure_count: number; last_cycle: Record<string, string | number> | null; last_scan?: SignalScanStatus | null; last_perp_scan?: Record<string, unknown> | null; last_universe?: Record<string, unknown> | null };
     news: { enabled: boolean; running: boolean; scheduler_status: string; availability: string; last_success_at: string | null; result_age_seconds: number | null; is_stale: boolean; last_error_type: string | null };
     whales: { enabled: boolean; running: boolean; availability: string; last_error_type: string | null; exchanges: WhaleHealth[]; hyperliquid_stream_status?: string; hyperliquid_stream_last_connected_at?: string | null };
     market_snapshots: { mode: string; status: string; last_success_at: string | null; last_attempt_at: string | null; result_age_seconds: number | null; cached_symbol_count: number; symbols_with_last_error: number };
@@ -663,6 +690,7 @@ export interface WhalePosition {
   entry_price: number | null; mark_price: number | null; notional_usd: number | null;
   leverage: number | null; estimated_margin_usd: number | null; observed_at: string;
   source: string; verified: true;
+  size_tier?: string | null; tier?: string | null; significance_tier?: string | null;
 }
 export interface WhaleWallet {
   wallet_id: string; exchange: WhaleExchange; address: string; label: string | null; active: boolean;
@@ -1310,7 +1338,7 @@ export interface BillingPayment {
   provider_payment_id: string;
   amount_usd_cents: number;
   currency: string;
-  status: 'pending' | 'verified' | 'failed';
+  status: 'pending' | 'verified' | 'confirmed' | 'expired' | 'failed' | 'rejected';
   created_at: string;
   verified_at: string | null;
   refunded_at?: string | null;

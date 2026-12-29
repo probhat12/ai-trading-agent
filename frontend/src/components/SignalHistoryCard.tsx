@@ -32,7 +32,7 @@ export function SignalHistoryCard({ signal }: { signal: SignalRecord }) {
       <span className={`tag lifecycle-tag ${signal.status === 'active' || signal.status === 'target_reached' ? 'tone-good' : signal.status === 'stopped_out' ? 'tone-short' : 'tone-muted'}`}>{signal.status.replaceAll('_', ' ')}</span>
     </div>
     <div className="history-levels">
-      {signal.direction === 'WAIT' ? <span className="levels-empty">No entry or risk plan</span> : <>
+      {signal.direction === 'WAIT' ? <span className="levels-empty">{signal.reasons.length ? `No entry or risk plan. Rejection reason: ${signal.reasons[0]}` : 'No entry or risk plan recorded.'}</span> : <>
         <span><small>ENTRY ZONE</small>{signal.entry_low === null || signal.entry_high === null ? '—' : `${price(signal.entry_low)} – ${price(signal.entry_high)}`}</span>
         <span><small>STOP-LOSS</small>{price(signal.stop_loss)}</span>
         <span><small>TARGET 1</small>{price(signal.target1)}</span>
@@ -44,6 +44,6 @@ export function SignalHistoryCard({ signal }: { signal: SignalRecord }) {
       </>}
     </div>
     {signal.stop_explanation && <p className="history-stop-note"><strong>Stop {price(signal.stop_loss)}:</strong> {signal.stop_explanation}</p>}
-    <div className="history-card-bottom"><span>{signal.timeframe}</span><span title={formatTimestamp(signal.created_at)}>{formatTimestamp(signal.created_at)} · {ageSince(signal.created_at)}</span><span>{signal.provider}</span><Link className="detail-link" to={`/signals/${encodeURIComponent(signal.signal_id)}`}>View details <span aria-hidden="true">→</span></Link></div>
+    <div className="history-card-bottom"><span>{signal.timeframe}</span><span title={formatTimestamp(signal.created_at)}>{formatTimestamp(signal.created_at)} · {ageSince(signal.created_at)}</span><span>{signal.provider}{signal.strategy_version ? ` · ${signal.strategy_version}` : ''}</span><Link className="detail-link" to={`/signals/${encodeURIComponent(signal.signal_id)}`}>View details <span aria-hidden="true">→</span></Link></div>
   </article>;
 }

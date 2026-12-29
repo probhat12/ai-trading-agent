@@ -183,6 +183,35 @@ export function AnalyticsPage() {
   }, [guest, load, retry]);
 
   const summary = useMemo(() => records === null ? null : summarizeSignals(records), [records]);
+  const strategyBreakdown = useMemo(() => {
+    if (!records) return [];
+    const map = new Map<string, { strategy: string; total: number; targetReached: number; stoppedOut: number; active: number }>();
+    for (const record of records) {
+      const strategy = record.strategy_name?.trim() || 'Unknown strategy';
+      const bucket = map.get(strategy) ?? { strategy, total: 0, targetReached: 0, stoppedOut: 0, active: 0 };
+      bucket.total += 1;
+      if (record.status === 'target_reached') bucket.targetReached += 1;
+      else if (record.status === 'stopped_out') bucket.stoppedOut += 1;
+      else if (record.status === 'active') bucket.active += 1;
+      map.set(strategy, bucket);
+    }
+    return [...map.values()].sort((a, b) => b.total - a.total || a.strategy.localeCompare(b.strategy));
+  }, [records]);
+  const exchangeBreakdown = useMemo(() => {
+    if (!records) return [];
+    const map = new Map<string, { exchange: string; total: number; targetReached: number; stoppedOut: number; active: number }>();
+    for (const record of records) {
+      const instrument = record.instrument_id?.trim() || '';
+      const exchange = instrument.includes(':') ? instrument.split(':')[0] : (record.provider?.trim() || 'Unknown');
+      const bucket = map.get(exchange) ?? { exchange, total: 0, targetReached: 0, stoppedOut: 0, active: 0 };
+      bucket.total += 1;
+      if (record.status === 'target_reached') bucket.targetReached += 1;
+      else if (record.status === 'stopped_out') bucket.stoppedOut += 1;
+      else if (record.status === 'active') bucket.active += 1;
+      map.set(exchange, bucket);
+    }
+    return [...map.values()].sort((a, b) => b.total - a.total || a.exchange.localeCompare(b.exchange));
+  }, [records]);
   const offline = error instanceof ApiError && error.kind === 'offline';
 
   if (guest) return <section className="page-content analytics-page">
@@ -223,6 +252,14 @@ export function AnalyticsPage() {
         <section className="panel analytics-span"><div className="panel-heading"><div><span className="eyebrow">INSTRUMENT BREAKDOWN</span><h2>By symbol and market type</h2></div><span className="count-chip">{summary.breakdown.length} groups</span></div>
           <div className="analytics-table-wrap"><table className="analytics-table"><thead><tr><th>Market</th><th>Symbol</th><th>Signals</th><th>Targets</th><th>Stops</th><th>Target share</th><th>Active</th><th>Other closed</th><th>Unclassified</th></tr></thead><tbody>{summary.breakdown.map((row) => <tr key={`${row.marketType}:${row.symbol}`}><td>{row.marketType}</td><td>{row.symbol}</td><td>{row.total}</td><td>{row.targetReached}</td><td>{row.stoppedOut}</td><td>{groupTargetShare(row.targetReached, row.stoppedOut)}</td><td>{row.active}</td><td>{row.otherClosed}</td><td>{row.unclassified}</td></tr>)}</tbody></table></div>
           <p className="section-note">Target and stop columns count only explicit API lifecycle statuses. Target share is shown only for groups with at least {MIN_WIN_RATE_SAMPLE} recorded target/stop outcomes; otherwise its sample is shown. Expired and invalidated records are closed without price outcomes.</p>
+        </section>
+        <section className="panel analytics-span"><div className="panel-heading"><div><span className="eyebrow">STRATEGY BREAKDOWN</span><h2>By strategy</h2></div><span className="count-chip">{strategyBreakdown.length} strategies</span></div>
+          <div className="analytics-table-wrap"><table className="analytics-table"><thead><tr><th>Strategy</th><th>Signals</th><th>Targets</th><th>Stops</th><th>Target share</th><th>Active</th></tr></thead><tbody>{strategyBreakdown.map((row) => <tr key={row.strategy}><td>{row.strategy}</td><td>{row.total}</td><td>{row.targetReached}</td><td>{row.stoppedOut}</td><td>{row.targetReached + row.stoppedOut >= MIN_WIN_RATE_SAMPLE ? `${((row.targetReached / (row.targetReached + row.stoppedOut)) * 100).toFixed(1)}%` : `— · n=${row.targetReached + row.stoppedOut}`}</td><td>{row.active}</td></tr>)}</tbody></table></div>
+          <p className="section-note">Strategy counts and recorded lifecycle statuses only. Realized R and per-strategy expectancy are not provided by the backend; only aggregate forward paper expectancy is available.</p>
+        </section>
+        <section className="panel analytics-span"><div className="panel-heading"><div><span className="eyebrow">EXCHANGE BREAKDOWN</span><h2>By exchange or instrument prefix</h2></div><span className="count-chip">{exchangeBreakdown.length} groups</span></div>
+          <div className="analytics-table-wrap"><table className="analytics-table"><thead><tr><th>Exchange / prefix</th><th>Signals</th><th>Targets</th><th>Stops</th><th>Target share</th><th>Active</th></tr></thead><tbody>{exchangeBreakdown.map((row) => <tr key={row.exchange}><td>{row.exchange}</td><td>{row.total}</td><td>{row.targetReached}</td><td>{row.stoppedOut}</td><td>{row.targetReached + row.stoppedOut >= MIN_WIN_RATE_SAMPLE ? `${((row.targetReached / (row.targetReached + row.stoppedOut)) * 100).toFixed(1)}%` : `— · n=${row.targetReached + row.stoppedOut}`}</td><td>{row.active}</td></tr>)}</tbody></table></div>
+          <p className="section-note">Exchange is derived from the instrument identifier prefix (for example binance:BTCUSDT). The backend does not store a separate exchange performance aggregate or realized R by exchange.</p>
         </section>
       </div>
       <div className="dashboard-disclaimer"><span className="disclaimer-icon">ⓘ</span><p>Descriptive summaries use persisted signal lifecycle statuses, forward paper observations, and a separate labelled historical replay. Active signals are never counted as wins or losses. Small samples are shown descriptively only. Paper results are simulated and are not exchange execution.</p></div>

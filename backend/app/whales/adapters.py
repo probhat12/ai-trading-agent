@@ -262,6 +262,35 @@ class HyperliquidAdapter:
                     observed_at=now,source="Hyperliquid clearinghouseState API"))
         return events,positions,complete,next_cursors
 
+    async def lookup_positions(self, *, settings: WhaleSettings, address: str, now: datetime) -> list[WhalePosition]:
+        state = await self._info({"type": "clearinghouseState", "user": address})
+        if not isinstance(state, dict) or not isinstance(state.get("assetPositions"), list):
+            raise RuntimeError("IncompleteHyperliquidPositionSnapshot")
+        positions: list[WhalePosition] = []
+        for wrapped in state["assetPositions"]:
+            position = wrapped.get("position") if isinstance(wrapped, dict) else None
+            if not isinstance(position, dict):
+                raise RuntimeError("IncompleteHyperliquidPositionRecord")
+            signed = _number(position.get("szi")); coin = position.get("coin")
+            if signed is None or not isinstance(coin, str):
+                raise RuntimeError("IncompleteHyperliquidPositionRecord")
+            if signed == 0:
+                continue
+            notional = abs(_number(position.get("positionValue")) or 0)
+            leverage_raw = position.get("leverage")
+            leverage = _number(leverage_raw.get("value") if isinstance(leverage_raw, dict) else leverage_raw)
+            margin = _number(position.get("marginUsed"))
+            positions.append(WhalePosition(exchange=WhaleExchange.HYPERLIQUID, wallet=address.lower(),
+                instrument=coin, direction="long" if signed > 0 else "short", size=abs(signed),
+                entry_price=_number(position.get("entryPx")), mark_price=None,
+                notional_usd=notional if notional > 0 else None, leverage=leverage,
+                estimated_margin_usd=margin if margin is not None and margin > 0 else None,
+                observed_at=now, source="Hyperliquid clearinghouseState API (on-demand lookup)"))
+        return positions
+
+    fetch_positions = lookup_positions
+    get_positions = lookup_positions
+
     async def aclose(self):
         if self.owns_client: await self.client.aclose()
 
@@ -366,6 +395,40 @@ class LighterAdapter:
                     estimated_margin_usd=margin if margin is not None and margin > 0 else None,
                     observed_at=now,source="Lighter public account position API"))
         return events,positions,complete,next_cursors
+
+    async def lookup_positions(self, *, settings: WhaleSettings, address: str, now: datetime) -> list[WhalePosition]:
+        index = int(address)
+        account = await self._get("account", {"by": "index", "value": index, "active_only": True})
+        rows = account.get("accounts", []) if isinstance(account, dict) else []
+        row = next((r for r in rows if isinstance(r, dict) and int(r.get("index", r.get("account_index", -1))) == index), None) if isinstance(rows, list) else None
+        if row is None:
+            return []
+        if not isinstance(row.get("positions"), list):
+            raise RuntimeError("IncompleteLighterPositionSnapshot")
+        positions: list[WhalePosition] = []
+        for position in row["positions"]:
+            if not isinstance(position, dict):
+                raise RuntimeError("IncompleteLighterPositionRecord")
+            signed = _number(position.get("position")); sign = _number(position.get("sign")); symbol = position.get("symbol")
+            if signed is None or sign not in (-1, 1) or not isinstance(symbol, str):
+                raise RuntimeError("IncompleteLighterPositionRecord")
+            if signed == 0:
+                continue
+            signed = abs(signed) * (1 if sign >= 0 else -1)
+            notional = abs(_number(position.get("position_value")) or 0)
+            leverage_raw = position.get("leverage")
+            leverage = _number(leverage_raw.get("value") if isinstance(leverage_raw, dict) else leverage_raw)
+            margin = _number(position.get("initial_margin", position.get("margin")))
+            positions.append(WhalePosition(exchange=WhaleExchange.LIGHTER, wallet=address,
+                instrument=symbol, direction="long" if signed > 0 else "short", size=abs(signed),
+                entry_price=_number(position.get("avg_entry_price")), mark_price=None,
+                notional_usd=notional if notional > 0 else None, leverage=leverage,
+                estimated_margin_usd=margin if margin is not None and margin > 0 else None,
+                observed_at=now, source="Lighter public account position API (on-demand lookup)"))
+        return positions
+
+    fetch_positions = lookup_positions
+    get_positions = lookup_positions
 
     async def aclose(self):
         if self.owns_client: await self.client.aclose()

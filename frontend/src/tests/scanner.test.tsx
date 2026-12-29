@@ -152,6 +152,41 @@ describe('multi-market scanner', () => {
     expect(screen.getByText(/Last collection error: StaleMarketData/)).toBeInTheDocument();
   });
 
+  it('explains degraded collection by affected optional market categories', async () => {
+    apiMock.marketCollection.mockResolvedValue(collection({
+      status: 'degraded',
+      last_error_type: 'ValueError',
+      last_error_message: 'Twelve Data requires TWELVEDATA_API_KEY',
+      affected_categories: ['forex', 'metals'],
+      status_detail: 'Affected market categories: forex, metals (optional providers).',
+      categories: {
+        crypto: { instruments: 3, collected: 2, partial: 0, unavailable: 1, stale: 0,
+          failed: 0, status: 'available', optional: false, affected: false, last_error: null },
+        forex: { instruments: 1, collected: 0, partial: 0, unavailable: 0, stale: 0,
+          failed: 1, status: 'degraded', optional: true, affected: true,
+          last_error: 'Twelve Data requires TWELVEDATA_API_KEY' },
+        metals: { instruments: 1, collected: 1, partial: 0, unavailable: 0, stale: 0,
+          failed: 0, status: 'available', optional: true, affected: false, last_error: null },
+      },
+      coverage: {
+        instruments: 5, historical_instruments: 1, as_of: '2026-01-01T00:10:00Z',
+        classes: {
+          crypto: { instruments: 3, collected: 2, partial: 0, unavailable: 1, stale: 0, failed: 0 },
+          forex: { instruments: 1, collected: 0, partial: 0, unavailable: 0, stale: 0, failed: 1 },
+          metals: { instruments: 1, collected: 1, partial: 0, unavailable: 0, stale: 0, failed: 0 },
+        },
+      },
+    }));
+    render(<ScannerPage />);
+    expect(await screen.findByText(/Affected market categories: forex, metals/)).toBeInTheDocument();
+    expect(screen.getByText(/Historical inactive rows not counted: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Latest collection message: Twelve Data requires TWELVEDATA_API_KEY/)).toBeInTheDocument();
+    const crypto = screen.getByLabelText('Crypto collection coverage');
+    expect(within(crypto).getByText('available')).toBeInTheDocument();
+    const forex = screen.getByLabelText('Forex collection coverage');
+    expect(within(forex).getByText('degraded')).toBeInTheDocument();
+  });
+
   it('reports collection loading failure without hiding scanner results', async () => {
     apiMock.marketCollection.mockRejectedValue(new Error('HTTP 503'));
     render(<ScannerPage />);

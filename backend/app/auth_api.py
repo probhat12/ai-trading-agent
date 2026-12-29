@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import secrets
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,9 +15,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse
 
-from app.auth import (AuthenticationRepository, AuthUser, SESSION_HOURS, admin_permissions,
-                      normalize_username, validate_password)
+from app.auth import (AuthenticationRepository, AuthUser, FirebaseLinkConflict,
+                      SESSION_HOURS, admin_permissions, normalize_username,
+                      validate_password)
 from app.billing.access import is_premium_path, PREMIUM_README
+from app import firebase_auth
 
 
 def auth_bypass_enabled() -> bool:
@@ -102,6 +105,7 @@ def validate_origin_configuration() -> tuple[str, ...]:
     _validate_origin_list(app_origins, "APP_ALLOWED_ORIGINS", production=production)
     if production and (not os.getenv("APP_ALLOWED_ORIGINS") or not os.getenv("APP_TRUSTED_HOSTS")):
         raise RuntimeError("Production requires explicit APP_ALLOWED_ORIGINS and APP_TRUSTED_HOSTS.")
+    firebase_auth.auth_mode()  # Validate AUTH_MODE early; unknown values fail closed.
     return tuple(sorted(origins))
 
 
@@ -138,6 +142,30 @@ class PasswordChangePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=12, max_length=72)
+
+
+class FirebaseExchangePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id_token: str = Field(min_length=16, max_length=8192)
+    referral_code: str | None = Field(None, min_length=4, max_length=32)
+
+
+class FirebaseClaimPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=254)
+
+
+class FirebaseAdminLinkPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=8, max_length=64)
+    firebase_uid: str = Field(min_length=1, max_length=128)
+    email: str | None = Field(None, max_length=254)
+
+
+FIREBASE_CLAIM_RESPONSE = {
+    "ok": True,
+    "message": "If an account exists for that email, a password reset link has been sent.",
+}
 
 
 def user_from_request(request: Request) -> AuthUser:
@@ -211,8 +239,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if (path in {"/auth/login", "/auth/session", "/auth/register",
                      "/auth/verify-email", "/auth/password/forgot",
-                     "/auth/password/reset", "/admin/auth/login",
-                     "/admin/auth/session", "/livez"}
+                     "/auth/password/reset", "/auth/firebase/config",
+                     "/auth/firebase/exchange", "/auth/firebase/claim/start",
+                     "/admin/auth/login", "/admin/auth/session", "/livez"}
                 or path.startswith("/billing/webhooks/") or request.method == "OPTIONS"):
             return await call_next(request)
         if is_public_read(request):
@@ -270,6 +299,9 @@ def _set_session_cookie(response: Response, token: str, expires_at) -> None:
 async def login(payload: LoginPayload, request: Request, response: Response):
     if request.headers.get("origin") and not _origin_is_allowed(request):
         raise HTTPException(403, "Request origin was not accepted.")
+    if firebase_auth.auth_mode() == "firebase":
+        raise HTTPException(410, {"code": "use_firebase_signin",
+                                  "message": "Password sign-in is replaced by email sign-in."})
     address = request.client.host if request.client else "unknown"
     repository: AuthenticationRepository = request.app.state.auth
     user = await asyncio.to_thread(repository.authenticate, payload.username, payload.password, address)
@@ -293,6 +325,9 @@ async def register(payload: RegistrationPayload, request: Request, response: Res
     """Self-service registration. A referral code is optional."""
     if request.headers.get("origin") and not _origin_is_allowed(request):
         raise HTTPException(403, "Request origin was not accepted.")
+    if firebase_auth.auth_mode() == "firebase":
+        raise HTTPException(410, {"code": "use_firebase_signin",
+                                  "message": "Create accounts with email sign-in."})
     repository: AuthenticationRepository = request.app.state.auth
     billing = getattr(request.app.state, "billing", None)
     if billing is None:
@@ -483,6 +518,9 @@ async def logout(request: Request, response: Response):
 
 @router.post("/password")
 async def change_password(payload: PasswordChangePayload, request: Request, response: Response):
+    if firebase_auth.auth_mode() == "firebase":
+        raise HTTPException(410, {"code": "use_firebase_signin",
+                                  "message": "Password changes are managed by email sign-in."})
     user = user_from_request(request)
     try:
         validate_password(payload.new_password)
@@ -559,3 +597,243 @@ async def list_audit(request: Request, limit: int = 100):
     items = await asyncio.to_thread(request.app.state.auth.list_audit,
                                     limit=min(max(limit, 1), 500))
     return {"items": items}
+
+
+# ------------------------------------------------------- Firebase email sign-in
+@router.get("/firebase/config")
+async def firebase_config():
+    """Public web configuration for the browser Firebase client."""
+    return firebase_auth.firebase_public_config()
+
+
+async def _resolve_firebase_identity(identity: firebase_auth.VerifiedFirebaseIdentity,
+                                     request: Request, referral_code: str | None) -> tuple[AuthUser, bool, str]:
+    """Map one verified Firebase identity to exactly one BANKRUPT AI account."""
+    repository: AuthenticationRepository = request.app.state.auth
+    billing = getattr(request.app.state, "billing", None)
+    address = request.client.host if request.client else None
+
+    link = await asyncio.to_thread(repository.firebase_link_by_uid, identity.uid)
+    if link is not None:
+        user = await asyncio.to_thread(repository.get_user, str(link["user_id"]))
+        if user is None:
+            raise HTTPException(409, {"code": "firebase_link_broken",
+                                      "message": "Account link is incomplete. Contact support."})
+        if not user.active:
+            raise HTTPException(403, {"code": "account_disabled", "message": "This account is disabled."})
+        await asyncio.to_thread(repository.touch_firebase_link, identity.uid)
+        return user, False, str(link["link_method"])
+
+    if not identity.email:
+        raise HTTPException(403, {"code": "email_required",
+                                  "message": "This sign-in method does not include an email address."})
+    if not identity.email_verified:
+        raise HTTPException(403, {"code": "email_verification_required",
+                                  "message": "Verify your email address, then sign in again."})
+    email = identity.email
+    if await asyncio.to_thread(repository.firebase_link_by_email, email) is not None:
+        raise HTTPException(409, {"code": "firebase_link_conflict",
+                                  "message": "That email is already linked to a different sign-in."})
+    profile = None
+    if billing is not None:
+        profile = await asyncio.to_thread(billing.repository.profile_by_email, email)
+    if profile is not None and profile.get("user_id"):
+        user_id = str(profile["user_id"])
+        user = await asyncio.to_thread(repository.get_user, user_id)
+        if user is None:
+            raise HTTPException(409, {"code": "firebase_link_broken",
+                                      "message": "Account link is incomplete. Contact support."})
+        if await asyncio.to_thread(repository.firebase_link_by_user, user_id) is not None:
+            raise HTTPException(409, {"code": "firebase_link_conflict",
+                                      "message": "This account is already linked to a different sign-in."})
+        if user.role == "admin":
+            raise HTTPException(403, {"code": "admin_link_required",
+                                      "message": "Administrator accounts are linked by an operator."})
+        if not user.active:
+            raise HTTPException(403, {"code": "account_disabled", "message": "This account is disabled."})
+        try:
+            await asyncio.to_thread(repository.link_firebase_account, identity.uid, user_id,
+                                    email, method="verified_email_claim")
+        except FirebaseLinkConflict as exc:
+            _audit(repository, "firebase.link_conflict", actor=user.username,
+                   target=user_id, address=address)
+            raise HTTPException(409, {"code": "firebase_link_conflict",
+                                      "message": "That sign-in or email is already linked to another account."}) from exc
+        if billing is not None:
+            await asyncio.to_thread(billing.repository.mark_email_verified, user_id)
+        _audit(repository, "firebase.link", actor=user.username, target=user_id,
+               address=address, detail="method=verified_email_claim")
+        return user, True, "verified_email_claim"
+
+    # No existing app account: create a least-privilege viewer for a verified email.
+    if billing is None:
+        raise HTTPException(503, "Billing service unavailable.")
+    if referral_code:
+        try:
+            await asyncio.to_thread(billing.validate_referral_code, referral_code)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    try:
+        user = await asyncio.to_thread(repository.create_firebase_user, email)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    signup_ip = request.client.host if request.client else None
+    try:
+        await asyncio.to_thread(repository.link_firebase_account, identity.uid,
+                                user.user_id, email, method="firebase_signup")
+        await asyncio.to_thread(billing.create_profile, user.user_id, "self",
+                                referral_code, email, signup_ip, email_verified=True)
+    except Exception as exc:
+        await asyncio.to_thread(repository.delete_new_firebase_user, user.user_id)
+        if isinstance(exc, FirebaseLinkConflict):
+            raise HTTPException(409, {"code": "firebase_link_conflict",
+                                      "message": "That sign-in or email is already linked to another account."}) from exc
+        if isinstance(exc, ValueError):
+            raise HTTPException(422, str(exc)) from exc
+        logger.warning("Firebase account creation rollback: %s", type(exc).__name__)
+        raise HTTPException(503, "Account creation was not completed. Try again.") from exc
+    _audit(repository, "firebase.signup", actor=user.username, target=user.user_id,
+           address=address, detail="method=firebase_signup")
+    return user, True, "firebase_signup"
+
+
+@router.post("/firebase/exchange")
+async def firebase_exchange(payload: FirebaseExchangePayload, request: Request,
+                            response: Response):
+    """Verify a Firebase ID token and open the normal BANKRUPT AI session."""
+    if request.headers.get("origin") and not _origin_is_allowed(request):
+        raise HTTPException(403, "Request origin was not accepted.")
+    if firebase_auth.auth_mode() == "legacy":
+        raise HTTPException(404, {"code": "firebase_disabled",
+                                  "message": "Firebase sign-in is not enabled."})
+    repository: AuthenticationRepository = request.app.state.auth
+    address = request.client.host if request.client else "unknown"
+    retry_after = await asyncio.to_thread(
+        repository.reserve_rate_limit, "address", f"firebase-exchange:{address}",
+        limit=60, window=timedelta(minutes=15), lock=timedelta(minutes=15))
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(retry_after)
+        raise HTTPException(429, "Too many sign-in attempts. Try again later.",
+                            headers={"Retry-After": str(retry_after)})
+    try:
+        identity = await asyncio.to_thread(firebase_auth.verify_firebase_id_token,
+                                           payload.id_token)
+    except firebase_auth.InvalidFirebaseToken as exc:
+        _audit(repository, "firebase.exchange_failure", address=address,
+               detail=str(exc)[:80])
+        raise HTTPException(401, {"code": "invalid_token",
+                                  "message": "Sign-in token was not accepted."}) from exc
+    try:
+        user, linked_now, method = await _resolve_firebase_identity(
+            identity, request, payload.referral_code)
+    except HTTPException as exc:
+        if exc.status_code in {403, 409}:
+            _audit(repository, "firebase.exchange_refused", address=address,
+                   detail=str(exc.detail)[:120])
+        raise
+    token, csrf_token, expires_at = await asyncio.to_thread(
+        repository.create_session, user.user_id)
+    _audit(repository, "firebase.login", actor=user.username, target=user.user_id,
+           address=address, detail=f"method={method} linked_now={'yes' if linked_now else 'no'}")
+    _set_session_cookie(response, token, expires_at)
+    return {"user": user.public(), "csrf_token": csrf_token,
+            "expires_at": expires_at.isoformat(),
+            "firebase": {"linked_now": linked_now, "method": method}}
+
+
+@router.post("/firebase/claim/start")
+async def firebase_claim_start(payload: FirebaseClaimPayload, request: Request,
+                               response: Response):
+    """Send a Firebase password-reset email for an eligible existing account.
+
+    The response never shows whether the email exists or whether the account
+    is eligible. Administrator accounts are linked by an operator instead.
+    """
+    if request.headers.get("origin") and not _origin_is_allowed(request):
+        raise HTTPException(403, "Request origin was not accepted.")
+    if firebase_auth.auth_mode() == "legacy":
+        raise HTTPException(404, {"code": "firebase_disabled",
+                                  "message": "Firebase sign-in is not enabled."})
+    repository: AuthenticationRepository = request.app.state.auth
+    billing = getattr(request.app.state, "billing", None)
+    if billing is None:
+        raise HTTPException(503, "Billing service unavailable.")
+    address = request.client.host if request.client else "unknown"
+    retry_after = await asyncio.to_thread(
+        repository.reserve_rate_limit, "address", f"firebase-claim:{address}",
+        limit=5, window=timedelta(minutes=15), lock=timedelta(minutes=15))
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(retry_after)
+        raise HTTPException(429, "Too many requests. Try again later.",
+                            headers={"Retry-After": str(retry_after)})
+    clean_email = payload.email.strip().casefold()
+    email_subject = hashlib.sha256(clean_email.encode("utf-8")).hexdigest()
+    email_retry = await asyncio.to_thread(
+        repository.reserve_rate_limit, "address", f"firebase-claim-email:{email_subject}",
+        limit=5, window=timedelta(minutes=15), lock=timedelta(minutes=15))
+    if email_retry is None:
+        profile = None
+        try:
+            profile = await asyncio.to_thread(billing.repository.profile_by_email, clean_email)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Firebase claim lookup failed: %s", type(exc).__name__)
+        if profile and profile.get("user_id") and profile.get("email"):
+            user_id = str(profile["user_id"])
+            user = await asyncio.to_thread(repository.get_user, user_id)
+            linked = await asyncio.to_thread(repository.firebase_link_by_user, user_id)
+            email_linked = await asyncio.to_thread(repository.firebase_link_by_email, clean_email)
+            if (user is not None and user.active and user.role == "viewer"
+                    and linked is None and email_linked is None):
+                sent = await asyncio.to_thread(firebase_auth.send_firebase_password_reset,
+                                               clean_email)
+                _audit(repository, "firebase.claim.requested", actor=user.username,
+                       target=user_id, address=address,
+                       detail=f"sent={'yes' if sent else 'no'}")
+    return FIREBASE_CLAIM_RESPONSE
+
+
+@router.get("/firebase/me")
+async def firebase_me(request: Request):
+    """Signed-in account view of the Firebase link state."""
+    user = user_from_request(request)
+    repository = getattr(request.app.state, "auth", None)
+    link = (await asyncio.to_thread(repository.firebase_link_by_user, user.user_id)
+            if repository is not None else None)
+    return {"user": user.public(), "linked": link is not None,
+            "email": link["email_normalized"] if link else None,
+            "link_method": link["link_method"] if link else None}
+
+
+@router.get("/firebase/links")
+async def list_firebase_links(request: Request):
+    require_permission(request, "users:read")
+    items = await asyncio.to_thread(request.app.state.auth.list_firebase_links)
+    return {"items": items}
+
+
+@router.post("/firebase/links", status_code=201)
+async def create_firebase_link(payload: FirebaseAdminLinkPayload, request: Request):
+    """Operator link between an existing account and a known Firebase UID."""
+    actor = require_permission(request, "admins:manage")
+    repository: AuthenticationRepository = request.app.state.auth
+    billing = getattr(request.app.state, "billing", None)
+    user = await asyncio.to_thread(repository.get_user, payload.user_id)
+    if user is None:
+        raise HTTPException(404, "User not found.")
+    email = firebase_auth.normalize_email(payload.email)
+    if billing is not None:
+        profile = await asyncio.to_thread(billing.repository.profile, payload.user_id)
+        profile_email = firebase_auth.normalize_email(profile.get("email")) if profile else None
+        if email and profile_email and email != profile_email:
+            raise HTTPException(422, "The email does not match the account profile email.")
+        email = email or profile_email
+    try:
+        link = await asyncio.to_thread(repository.link_firebase_account,
+                                       payload.firebase_uid, payload.user_id, email,
+                                       method="admin")
+    except FirebaseLinkConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    _audit(repository, "firebase.link_admin", actor=actor.username, target=user.user_id,
+           address=request.client.host if request.client else None,
+           detail=f"method=admin uid_len={len(payload.firebase_uid)}")
+    return link

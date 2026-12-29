@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError, api } from '../api/client';
-import type { Decision, SignalRecord, SignalScanDiagnostics, SignalStatus } from '../api/contracts';
+import type { Decision, OperationalHealth, SignalAnalyticsResponse, SignalRecord, SignalScanDiagnostics, SignalStatus } from '../api/contracts';
 import { useOptionalAuth } from '../auth/AuthContext';
 import { GuestLock } from '../components/GuestPanel';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
@@ -20,6 +20,87 @@ function nextDate(date: string) {
   const value = new Date(`${date}T00:00:00Z`);
   value.setUTCDate(value.getUTCDate() + 1);
   return value.toISOString();
+}
+
+const stamp = (value: string | null | undefined) => {
+  if (!value) return 'Not recorded';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Not recorded' : date.toLocaleString();
+};
+const rValue = (value: number | null | undefined) =>
+  value === null || value === undefined ? 'Not available yet' : `${value.toFixed(3)}R`;
+
+function EngineOperationPanel({ health, healthError, diagnostics, analytics }: {
+  health: OperationalHealth | null; healthError: unknown;
+  diagnostics: SignalScanDiagnostics | null; analytics: SignalAnalyticsResponse | null;
+}) {
+  const job = health?.jobs.signals ?? null;
+  const scan = diagnostics?.scan ?? null;
+  const byMarket = analytics?.forward.by_market;
+  const schedulerLabel = healthError ? 'Scheduler status unavailable'
+    : !job ? 'Loading scheduler status' : job.running ? 'Scheduler running'
+      : job.enabled ? 'Scheduler not running' : 'Scheduler disabled';
+  const schedulerTone = schedulerLabel === 'Scheduler running' ? 'tag tone-good'
+    : schedulerLabel === 'Loading scheduler status' ? 'tag tone-muted' : 'tag tone-warn';
+  const spot = byMarket?.spot;
+  const perp = byMarket?.perpetual;
+  const coverage = scan ? {
+    discovered: scan.discovered ?? scan.universe_size,
+    evaluated: scan.assets_scanned ?? scan.successfully_scanned,
+    unavailable: scan.unavailable_assets ?? 0,
+  } : null;
+  return <div className="panel" aria-label="Signal engine status">
+    <div className="panel-heading"><div><span className="eyebrow">ENGINE STATUS</span>
+      <h2>Scanner, coverage and generated signals</h2></div>
+      <span className={schedulerTone}>{schedulerLabel}</span></div>
+    <h3>1. Scanner health</h3>
+    {healthError ? <p className="panel-footnote">Scheduler health is unavailable. {healthError instanceof Error ? healthError.message : ''}</p>
+      : !job ? <p className="panel-footnote">Loading scheduler health.</p> : <>
+        <div className="scan-summary" aria-label="Scanner health">
+          <div><small>RUNNING</small><strong>{job.running ? 'Yes' : 'No'}</strong></div>
+          <div><small>CYCLES RECORDED</small><strong>{job.cycle_count}</strong></div>
+          <div><small>LAST SUCCESS</small><strong>{stamp(job.last_success_at)}</strong></div>
+          <div><small>LAST COMPLETED CYCLE</small><strong>{stamp(job.last_completed_at)}</strong></div>
+          <div><small>LATEST ERROR</small><strong>{job.last_error_type ?? 'None'}</strong></div>
+        </div>
+        <p className="panel-footnote">Last signal generation: {stamp(job.last_signal_generation_at)}. Availability: {job.availability}.</p>
+      </>}
+    <h3>2. Market coverage (spot scanner)</h3>
+    {!scan ? <p className="panel-footnote">Coverage is unavailable because no completed scan has been recorded.</p>
+      : <>
+        <div className="scan-summary" aria-label="Spot market coverage">
+          <div><small>CRYPTO TARGETS</small><strong>{scan.crypto_targets}</strong></div>
+          <div><small>FOREX TARGETS</small><strong>{scan.forex_targets}</strong></div>
+          <div><small>DISCOVERED</small><strong>{coverage?.discovered ?? 'Unavailable'}</strong></div>
+          <div><small>EVALUATED</small><strong>{coverage?.evaluated ?? 'Unavailable'}</strong></div>
+          <div><small>UNAVAILABLE</small><strong>{coverage?.unavailable ?? 'Unavailable'}</strong></div>
+          <div><small>UNIVERSE STALE</small><strong>{scan.universe_stale ? 'Yes' : 'No'}</strong></div>
+        </div>
+        <p className="panel-footnote">Evaluated means the scanner reached a decision. It does not mean a signal was generated. Perpetual coverage is on the Perpetuals page.</p>
+      </>}
+    <h3>3. Signal generation (LONG and SHORT only)</h3>
+    {!byMarket ? <p className="panel-footnote">Generation breakdown is not available from the analytics service yet. No counts are inferred.</p>
+      : <div className="scan-summary" aria-label="Generated signals by market">
+        <div><small>SPOT LONG</small><strong>{spot?.generated_long ?? 'Unavailable'}</strong></div>
+        <div><small>SPOT SHORT</small><strong>{spot?.generated_short ?? 'Unavailable'}</strong></div>
+        <div><small>PERPETUAL LONG</small><strong>{perp?.generated_long ?? 'Unavailable'}</strong></div>
+        <div><small>PERPETUAL SHORT</small><strong>{perp?.generated_short ?? 'Unavailable'}</strong></div>
+      </div>}
+    <p className="panel-footnote">Counts include only stored LONG and SHORT signals. Scanner assessments and WAIT decisions are never counted as generated signals.</p>
+    <h3>4. WAIT and rejected evaluations</h3>
+    {!diagnostics ? <p className="panel-footnote">Diagnostics are unavailable.</p> : !scan
+      ? <p className="panel-footnote">No scan diagnostic is recorded. WAIT evaluations are never counted as actionable signals.</p>
+      : <>
+        <div className="scan-summary" aria-label="Rejected evaluations">
+          <div><small>REJECTED / WAIT EVALUATIONS</small><strong>{(scan.rejected_candidates ?? scan.rejected ?? 0).toLocaleString()}</strong></div>
+          <div><small>STORED LEGACY WAIT ROWS</small><strong>{diagnostics.stored_wait_evaluations.toLocaleString()}</strong></div>
+        </div>
+        {diagnostics.rejection_reasons?.length
+          ? <ul aria-label="Rejection reasons">{diagnostics.rejection_reasons.map((entry) =>
+            <li key={entry.reason}>{entry.reason.replaceAll('_', ' ')}: {entry.count}</li>)}</ul>
+          : <p className="panel-footnote">Per-reason rejection counts are not available yet. The condition table below shows which entry conditions failed.</p>}
+      </>}
+  </div>;
 }
 
 function ScanDiagnostics({ diagnostics, error }: { diagnostics: SignalScanDiagnostics | null; error: unknown }) {
@@ -68,7 +149,8 @@ export function SignalsPage() {
   const auth = useOptionalAuth();
   const guest = auth !== null && !auth.user;
   const [view, setView] = useState<'live' | 'history'>('live');
-  const [direction, setDirection] = useState<Exclude<Decision, 'WAIT'> | ''>('');
+  const [direction, setDirection] = useState<Decision | ''>('');
+  const [includeWait, setIncludeWait] = useState(false);
   const [status, setStatus] = useState<SignalStatus | ''>('');
   const [symbol, setSymbol] = useState('');
   const [marketType, setMarketType] = useState<'crypto' | 'forex' | ''>('');
@@ -82,6 +164,9 @@ export function SignalsPage() {
   const [error, setError] = useState<unknown>(null);
   const [diagnostics, setDiagnostics] = useState<SignalScanDiagnostics | null>(null);
   const [diagnosticsError, setDiagnosticsError] = useState<unknown>(null);
+  const [analytics, setAnalytics] = useState<SignalAnalyticsResponse | null>(null);
+  const [health, setHealth] = useState<OperationalHealth | null>(null);
+  const [healthError, setHealthError] = useState<unknown>(null);
 
   const invalidDates = Boolean(fromDate && untilDate && fromDate > untilDate);
   const hasFilters = Boolean(direction || status || symbol.trim() || marketType || fromDate || untilDate);
@@ -90,6 +175,7 @@ export function SignalsPage() {
     offset: pageIndex * PAGE_SIZE,
     view,
     direction: direction || undefined,
+    include_wait: includeWait || undefined,
     status: status || undefined,
     symbol: symbol.trim() || undefined,
     market_type: marketType || undefined,
@@ -129,6 +215,41 @@ export function SignalsPage() {
     return () => controller.abort();
   }, [guest, refreshKey]);
 
+  useEffect(() => {
+    if (guest) { setAnalytics(null); return; }
+    const controller = new AbortController();
+    void api.signalAnalytics({ signal: controller.signal }).then((value) => {
+      if (!controller.signal.aborted) setAnalytics(value);
+    }).catch(() => { if (!controller.signal.aborted) setAnalytics(null); });
+    return () => controller.abort();
+  }, [guest, refreshKey]);
+
+  useEffect(() => {
+    if (guest || typeof api.operationalHealth !== 'function') { setHealth(null); setHealthError(null); return; }
+    const controller = new AbortController();
+    setHealthError(null);
+    void api.operationalHealth().then((value) => {
+      if (!controller.signal.aborted) setHealth(value);
+    }).catch((reason: unknown) => {
+      if (!controller.signal.aborted) { setHealth(null); setHealthError(reason); }
+    });
+    return () => controller.abort();
+  }, [guest, refreshKey]);
+
+  useEffect(() => {
+    if (guest) return;
+    // Newly generated signals appear without a manual page reload. Refresh
+    // only while the tab is visible so background tabs do not poll the API.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setRefreshKey((n) => n + 1);
+    }, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') setRefreshKey((n) => n + 1);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisibility); };
+  }, [guest]);
+
   const updateFilter = (apply: () => void) => {
     apply();
     setPageIndex(0);
@@ -137,7 +258,7 @@ export function SignalsPage() {
     setLoading(true);
   };
   const clearFilters = () => {
-    setDirection(''); setStatus(''); setSymbol(''); setMarketType(''); setFromDate(''); setUntilDate(''); setPageIndex(0); setRecords(null); setTotal(0); setLoading(true);
+    setDirection(''); setStatus(''); setSymbol(''); setMarketType(''); setFromDate(''); setUntilDate(''); setIncludeWait(false); setPageIndex(0); setRecords(null); setTotal(0); setLoading(true);
   };
   const changeView = (next: 'live' | 'history') => {
     if (next === view) return;
@@ -168,14 +289,39 @@ export function SignalsPage() {
     <p className="panel-footnote">{view === 'live'
       ? 'Live Signals: active setups that have not expired. These are current suggested plans, not fill guarantees.'
       : 'Historical Signals: closed, expired or invalidated setups kept for review. They are not current trading instructions.'}</p>
+    <EngineOperationPanel health={health} healthError={healthError}
+      diagnostics={diagnostics} analytics={analytics} />
     <ScanDiagnostics diagnostics={diagnostics} error={diagnosticsError} />
+    {analytics && <div className="panel signal-lifecycle" aria-label="Signal lifecycle summary">
+      <div className="panel-heading"><div><span className="eyebrow">SIGNAL LIFECYCLE</span><h2>Recorded outcomes</h2></div>
+        <span className="count-chip">{analytics.forward.total_observed_signals} observed</span></div>
+      <div className="scan-summary" aria-label="Lifecycle counts">
+        <div><small>ACTIVE / UNRESOLVED</small><strong>{analytics.forward.active_unresolved}</strong></div>
+        <div><small>TARGET REACHED</small><strong>{analytics.forward.target_reached}</strong></div>
+        <div><small>STOPPED OUT</small><strong>{analytics.forward.stopped_out}</strong></div>
+        <div><small>EXPIRED</small><strong>{analytics.forward.expired}</strong></div>
+        <div><small>INVALIDATED</small><strong>{analytics.forward.invalidated}</strong></div>
+      </div>
+      <div className="scan-summary" aria-label="Target touches">
+        <div><small>TP1 TOUCHED</small><strong>{analytics.forward.excursion.target1_touched}</strong></div>
+        <div><small>TP2 TOUCHED</small><strong>{analytics.forward.excursion.target2_touched}</strong></div>
+        <div><small>TP3 TOUCHED</small><strong>{analytics.forward.excursion.target3_touched}</strong></div>
+        <div><small>AVG MFE</small><strong>{rValue(analytics.forward.excursion.average_mfe_r)}</strong></div>
+        <div><small>AVG MAE</small><strong>{rValue(analytics.forward.excursion.average_mae_r)}</strong></div>
+        <div><small>REALISED R (GROSS)</small><strong>{rValue(analytics.forward.excursion.gross_expectancy_r)}</strong></div>
+        <div><small>NET R</small><strong>{rValue(analytics.forward.excursion.net_expectancy_r)}</strong></div>
+      </div>
+      <p className="panel-footnote">Forward performance comes from {analytics.forward.excursion.expectancy_sample_size ?? 0} closed observation(s). Sample quality: {analytics.forward.sample_quality.note} Values show "Not available yet" until a real observation exists; they are never shown as zero.</p>
+      <p className="panel-footnote">Lifecycle counts come from recorded backend observations. TP touches can overlap: one signal may touch TP1, TP2 and TP3. Active signals are never counted as wins or losses. Small samples are descriptive only.</p>
+    </div>}
     <div className="panel signal-filters" aria-label="Signal filters">
-      <label>Direction<select aria-label="Direction filter" value={direction} onChange={(e) => updateFilter(() => setDirection(e.target.value as Exclude<Decision, 'WAIT'> | ''))}><option value="">All actionable</option><option value="LONG">BUY / LONG</option><option value="SHORT">SELL / SHORT</option></select></label>
+      <label>Direction<select aria-label="Direction filter" value={direction} onChange={(e) => updateFilter(() => setDirection(e.target.value as Exclude<Decision, 'WAIT'> | ''))}><option value="">All actionable</option><option value="LONG">BUY / LONG</option><option value="SHORT">SELL / SHORT</option><option value="WAIT">WAIT decisions</option></select></label>
       <label>Lifecycle<select aria-label="Lifecycle status filter" value={status} onChange={(e) => updateFilter(() => setStatus(e.target.value as SignalStatus | ''))}><option value="">All statuses</option>{statuses.map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}</select></label>
       <label>Symbol<input aria-label="Symbol filter" value={symbol} placeholder="e.g. BTC/USDT" onChange={(e) => updateFilter(() => setSymbol(e.target.value))} /></label>
       <label>Market type<select aria-label="Market type filter" value={marketType} onChange={(e) => updateFilter(() => setMarketType(e.target.value as 'crypto' | 'forex' | ''))}><option value="">All markets</option><option value="crypto">Crypto</option><option value="forex">Forex</option></select></label>
       <label>Created from<input aria-label="Created from" type="date" value={fromDate} onChange={(e) => updateFilter(() => setFromDate(e.target.value))} /></label>
       <label>Created through<input aria-label="Created through" type="date" value={untilDate} onChange={(e) => updateFilter(() => setUntilDate(e.target.value))} /></label>
+      <label className="signal-wait-toggle"><input type="checkbox" checked={includeWait} onChange={(event) => updateFilter(() => setIncludeWait(event.target.checked))} /> Include WAIT decisions</label>
       <button className="button clear-filters" onClick={clearFilters}>Clear filters</button>
     </div>
     {invalidDates && <p className="filter-validation" role="alert">Start date must be on or before end date.</p>}

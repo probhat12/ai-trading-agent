@@ -51,7 +51,9 @@ class WhaleService:
             now = datetime.now(timezone.utc)
             self.repository.save_batch(WhaleExchange.HYPERLIQUID, events=batch, positions=[],
                                        attempted_at=now, succeeded_at=now,
-                                       min_trade_usd=self.settings.min_trade_usd)
+                                       min_trade_usd=self.settings.min_trade_usd,
+                                       min_summary_trade_usd=self.settings.min_summary_trade_usd,
+                                       min_position_usd=self.settings.min_position_usd)
 
     async def _run_public_stream(self):
         lease_name = "hyperliquid_public_trade_stream"
@@ -129,7 +131,9 @@ class WhaleService:
                                 settings=self.settings, wallets=selected, cursors=cursors, now=now)
                         self.repository.save_batch(exchange, events=events, positions=positions, attempted_at=now,
                             complete_wallets=complete, large_position_usd=self.settings.large_position_usd,
+                            min_position_usd=self.settings.min_position_usd,
                             min_trade_usd=self.settings.min_trade_usd,
+                            min_summary_trade_usd=self.settings.min_summary_trade_usd,
                             succeeded_at=datetime.now(timezone.utc))
                         for address, cursor in next_cursors.items():
                             self.repository.set_cursor(exchange, address, cursor, now)

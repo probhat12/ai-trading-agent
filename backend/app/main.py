@@ -49,6 +49,8 @@ from app.perpetuals.service import PerpetualIntelligenceService
 from app.news.models import NewsSettings
 from app.news.repository import NewsRepository
 from app.news.scheduler import NewsScheduler
+from app.scheduler_shutdown import *  # noqa: F401,F403
+from app.scheduler_shutdown import shutdown_scheduler_task
 from app.whales.api import router as whales_router
 from app.whales.models import WhaleSettings
 from app.whales.repository import WhaleRepository
@@ -112,8 +114,16 @@ async def lifespan(app: FastAPI):
         webhook_secret=os.getenv("BILLING_WEBHOOK_SECRET", ""),
         provider_mode=os.getenv("BILLING_PROVIDER_MODE", "sandbox"))
     # Existing workspace accounts predate billing; keep their access as staff.
-    app.state.billing.backfill_provisioned(
-        [user.user_id for user in app.state.auth.list_users() if user.role != "admin"])
+    # Every account also needs a billing profile so it has a persistent referral
+    # code. Admin accounts are provisioned staff; other accounts are self-service.
+    for user in app.state.auth.list_users():
+        if app.state.billing.repository.profile(user.user_id) is None:
+            account_kind = "provisioned" if user.role == "admin" else "self"
+            try:
+                app.state.billing.create_profile(user.user_id, account_kind, now=None)
+            except Exception as exc:  # pragma: no cover - startup must stay alive
+                logger.warning("Billing profile for %s was not created: %s", user.user_id,
+                               type(exc).__name__)
     app.state.registry = InstrumentRegistry()
     app.state.crypto_universe = CryptoUniverse(app.state.registry)
     app.state.signals = SignalRepository()
@@ -193,7 +203,10 @@ async def lifespan(app: FastAPI):
             prediction_service=(app.state.prediction_service
                                 if app.state.prediction_scheduler_enabled else None),
             prediction_interval_seconds=app.state.prediction_refresh_interval_seconds,
-            quote_service=app.state.quote_service)
+            quote_service=app.state.quote_service,
+            perpetual_service=app.state.perpetuals,
+            perp_track_enabled=os.getenv("PERP_SIGNAL_TRACK_ENABLED", "false").casefold() == "true",
+            perp_batch_size=int(os.getenv("PERP_SIGNAL_BATCH_SIZE", "40")))
         logger.info("Signal scheduler enabled: interval=%ss concurrency=%s", interval,
                     os.getenv("SIGNAL_SCAN_CONCURRENCY", "5"))
         app.state.scheduler_task = asyncio.create_task(app.state.scheduler.start(), name="signal-scheduler")
@@ -225,20 +238,20 @@ async def lifespan(app: FastAPI):
             except Exception:
                 pass
         if app.state.news_scheduler is not None:
-            await app.state.news_scheduler.stop()
-            try:
-                await app.state.news_scheduler_task
-            except Exception:
-                pass
+            await shutdown_scheduler_task(
+                app.state.news_scheduler_task, app.state.news_scheduler,
+                graceful_timeout=float(os.getenv("NEWS_SCHEDULER_SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS", "4")),
+                cancel_timeout=float(os.getenv("NEWS_SCHEDULER_SHUTDOWN_CANCEL_TIMEOUT_SECONDS", "2")))
         if app.state.prediction_scheduler is not None:
-            await app.state.prediction_scheduler.stop()
-            try:
-                await app.state.prediction_scheduler_task
-            except Exception:
-                pass
+            await shutdown_scheduler_task(
+                app.state.prediction_scheduler_task, app.state.prediction_scheduler,
+                graceful_timeout=float(os.getenv("PREDICTION_SCHEDULER_SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS", "4")),
+                cancel_timeout=float(os.getenv("PREDICTION_SCHEDULER_SHUTDOWN_CANCEL_TIMEOUT_SECONDS", "2")))
         if app.state.scheduler is not None:
-            await app.state.scheduler.stop()
-            await app.state.scheduler_task
+            await shutdown_scheduler_task(
+                app.state.scheduler_task, app.state.scheduler,
+                graceful_timeout=float(os.getenv("SIGNAL_SCHEDULER_SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS", "8")),
+                cancel_timeout=float(os.getenv("SIGNAL_SCHEDULER_SHUTDOWN_CANCEL_TIMEOUT_SECONDS", "3")))
         await app.state.telegram.aclose()
         await app.state.perpetuals.aclose()
         await app.state.prediction_service.aclose()
@@ -338,7 +351,7 @@ def operational_health():
                      {"last_attempt_at": None, "last_success_at": None, "last_completed_at": None,
                       "last_error_type": None, "cycle_count": 0, "failed_instrument_count": 0,
                       "notification_failure_count": 0, "last_cycle": None,
-                      "last_scan": None, "last_universe": None})}
+                      "last_scan": None, "last_perp_scan": None, "last_universe": None})}
     try:
         latest_signals, _ = app.state.signals.list_signals(limit=1)
         last_signal_generation = latest_signals[0].generated_at.isoformat() if latest_signals else None
@@ -573,7 +586,26 @@ async def signal_diagnostics():
     elif stored is not None:
         scan = {**stored, **scan}
     wait_evaluations = app.state.signals.list_signals(direction=Decision.WAIT, limit=1)[1]
-    return {"scan": scan, "stored_wait_evaluations": wait_evaluations}
+    # Rejection breakdown from the retained per-asset rows. WAIT/rejected rows
+    # are evaluations only and are never counted as generated signals.
+    reasons: dict[str, int] = {}
+    rejected_total = 0
+    try:
+        retained = app.state.signals.latest_scan_results()
+        for item in (retained or {}).get("items", []):
+            if item.get("status") != "rejected":
+                continue
+            rejected_total += 1
+            key = item.get("failed_condition") or item.get("reason") or "unspecified"
+            reasons[str(key)] = reasons.get(str(key), 0) + 1
+    except Exception:
+        reasons = {}
+    rejection_reasons = [
+        {"reason": key, "count": count}
+        for key, count in sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))
+    ]
+    return {"scan": scan, "stored_wait_evaluations": wait_evaluations,
+            "rejected_rows": rejected_total, "rejection_reasons": rejection_reasons}
 
 SCANNER_MARKETS = {"crypto", "forex", "metals"}
 SCANNER_ACTIONABLE = "generated"

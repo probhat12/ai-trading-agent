@@ -41,7 +41,8 @@ class BillingService:
                  public_url: str | None = None,
                  smtp_host: str | None = None, smtp_port: int | None = None,
                  smtp_username: str | None = None,
-                 smtp_password: str | None = None):
+                 smtp_password: str | None = None,
+                 min_withdrawal_usd_cents: int | None = None):
         if provider_mode.strip().casefold() != SUPPORTED_PROVIDER_MODE:
             raise RuntimeError(
                 "Only the sandbox payment provider is supported. "
@@ -61,6 +62,13 @@ class BillingService:
         self.repository = repository
         self.webhook_secret = webhook_secret.strip()
         self.provider_mode = SUPPORTED_PROVIDER_MODE
+        if min_withdrawal_usd_cents is None:
+            min_withdrawal_usd_cents = int(os.getenv("BILLING_MIN_WITHDRAWAL_USD_CENTS", "2000"))
+        self.min_withdrawal_usd_cents = max(1, int(min_withdrawal_usd_cents))
+
+    def set_min_withdrawal_usd_cents(self, value: int) -> int:
+        self.min_withdrawal_usd_cents = max(1, int(value))
+        return self.min_withdrawal_usd_cents
 
     # -------------------------------------------------------------- profiles
     def validate_referral_code(self, code: str | None) -> str | None:
@@ -92,13 +100,15 @@ class BillingService:
                        referral_code: str | None = None,
                        email: str | None = None,
                        signup_ip: str | None = None,
-                       now: datetime | None = None) -> dict:
+                       now: datetime | None = None,
+                       email_verified: bool = False) -> dict:
         code = self.validate_referral_code(referral_code)
         clean_email = self._normalize_email(email)
         clean_ip = signup_ip.strip()[:64] if signup_ip and signup_ip.strip() else None
         return self.repository.create_profile(user_id, account_kind=account_kind,
                                               referrer_code=code, email=clean_email,
-                                              signup_ip=clean_ip, now=now)
+                                              signup_ip=clean_ip, now=now,
+                                              email_verified=email_verified)
 
     # ------------------------------------------------------ email verification
     @staticmethod
@@ -256,6 +266,7 @@ class BillingService:
             },
             "subscription": self.repository.subscription(user_id),
             "commission_balance": self.repository.balance(user_id),
+            "min_withdrawal_usd_cents": self.min_withdrawal_usd_cents,
             "email": self.repository.email_verification_status(user_id, now=now),
             "provider": {"name": PROVIDER_NAME, "mode": self.provider_mode,
                          "sandbox": True, "configured": bool(self.webhook_secret)},
@@ -352,4 +363,5 @@ class BillingService:
                            now: datetime | None = None) -> dict:
         return self.repository.create_withdrawal(
             user_id, amount_usd_cents=amount_usd_cents, currency=currency,
-            address=address, now=now)
+            address=address, now=now,
+            min_amount_usd_cents=self.min_withdrawal_usd_cents)

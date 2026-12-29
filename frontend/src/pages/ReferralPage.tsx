@@ -81,11 +81,28 @@ export function ReferralPage() {
     } finally { setBusy(false); }
   }
 
+  function copyCode(code: string) {
+    if (!navigator.clipboard) { setNotice('Copy the referral code from the box above.'); return; }
+    void navigator.clipboard.writeText(code)
+      .then(() => setNotice('Referral code copied.'))
+      .catch(() => setNotice('Copy the referral code from the box above.'));
+  }
+
   function copyLink(link: string) {
     if (!navigator.clipboard) { setNotice('Copy the referral link from the box above.'); return; }
     void navigator.clipboard.writeText(link)
       .then(() => setNotice('Referral link copied.'))
       .catch(() => setNotice('Copy the referral link from the box above.'));
+  }
+
+  function shareReferral(code: string, link: string) {
+    if (navigator.share) {
+      void navigator.share({ title: 'BANKRUPT AI referral', text: `Use referral code ${code}`, url: link })
+        .then(() => setNotice('Referral shared.'))
+        .catch(() => setNotice('Copy the referral link from the box above.'));
+      return;
+    }
+    copyLink(link);
   }
 
   const rate = (plans?.plan.commission_rate_bps ?? 1000) / 100;
@@ -156,7 +173,11 @@ export function ReferralPage() {
           {referralLink ? <>
             <p className="page-note">Your code: <strong>{referrals.referral_code}</strong></p>
             <p className="page-note">Share link: <code>{referralLink}</code></p>
-            <button className="button button-subtle" type="button" onClick={() => copyLink(referralLink)}>Copy link</button>
+            <div className="heading-actions">
+              <button className="button button-subtle" type="button" onClick={() => copyCode(referrals.referral_code!)}>Copy code</button>
+              <button className="button button-subtle" type="button" onClick={() => copyLink(referralLink)}>Copy link</button>
+              <button className="button" type="button" onClick={() => shareReferral(referrals.referral_code!, referralLink)}>Share</button>
+            </div>
           </> : <p className="page-note">No referral code is available for this account.</p>}
           <p className="page-note">Earned {money(referrals.commission_balance.earned_usd_cents)} ·
             available {money(referrals.commission_balance.available_usd_cents)} ·
@@ -221,14 +242,14 @@ export function ReferralPage() {
           </button>
         </form>
         {withdrawals.items.length > 0 && <div className="table-scroll" style={{ marginTop: 12 }}>
-          <table className="admin-table">
+          <table className="admin-table withdrawal-table">
             <thead><tr><th scope="col">Requested</th><th scope="col">Amount</th>
               <th scope="col">Status</th><th scope="col">Payout reference</th></tr></thead>
             <tbody>{withdrawals.items.map((item) => <tr key={item.withdrawal_id}>
-              <td>{when(item.requested_at)}</td>
-              <td>{money(item.amount_usd_cents)} {item.currency}</td>
-              <td><span className={`tag ${item.status === 'paid' ? 'tone-good' : item.status === 'rejected' ? 'tone-short' : 'tone-warn'}`}>{item.status}</span></td>
-              <td>{item.payout_reference ?? '—'}</td>
+              <td data-label="Requested">{when(item.requested_at)}</td>
+              <td data-label="Amount">{money(item.amount_usd_cents)} {item.currency}</td>
+              <td data-label="Status"><span className={`tag ${item.status === 'paid' ? 'tone-good' : item.status === 'rejected' ? 'tone-short' : 'tone-warn'}`}>{item.status}</span></td>
+              <td data-label="Payout reference">{item.payout_reference ?? '—'}</td>
             </tr>)}</tbody>
           </table>
         </div>}

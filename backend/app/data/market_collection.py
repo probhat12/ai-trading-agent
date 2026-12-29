@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -67,6 +68,64 @@ def _parse(value: str | None) -> datetime | None:
 
 def _finite(value: float | None) -> float | None:
     return float(value) if value is not None and math.isfinite(float(value)) else None
+
+
+_SECRET_ENV_NAMES = (
+    "TWELVEDATA_API_KEY", "COINGECKO_DEMO_API_KEY", "BINANCE_API_KEY",
+    "BINANCE_API_SECRET", "BILLING_WEBHOOK_SECRET", "AUTH_BOOTSTRAP_PASSWORD",
+    "TELEGRAM_BOT_TOKEN",
+)
+_AUTH_HEADER_RE = re.compile(r"(?i)\b(authorization)\b\s*[:=]\s*(?:[A-Za-z]+\s+)?[A-Za-z0-9._~+/=-]+")
+_SECRET_FIELD_RE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|apikey|access[_-]?token|token|secret|password|passwd|pwd)\b\s*[:=]\s*[\"']?)([^\"',;&\s]+)"
+)
+_APIKEY_HEADER_RE = re.compile(r"(?i)\b(apikey)\s+[A-Za-z0-9._~+/=-]+")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]+")
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
+
+
+def sanitize_error_message(error: BaseException | str | None, *, max_length: int = 300) -> str | None:
+    """Return a bounded provider error message with credentials removed.
+
+    Provider exceptions can echo a request URL, header or API key. The stored
+    diagnostic keeps the useful text but always removes credential values.
+    """
+    if isinstance(error, BaseException):
+        fallback = type(error).__name__
+        raw = str(error).strip()
+    else:
+        fallback = ""
+        raw = str(error or "").strip()
+    if not raw:
+        return fallback or None
+    text = " ".join(raw.split())
+    for name in _SECRET_ENV_NAMES:
+        secret = os.getenv(name)
+        if secret and len(secret) >= 6:
+            text = text.replace(secret, "[REDACTED]")
+    text = _AUTH_HEADER_RE.sub(r"\1: [REDACTED]", text)
+    text = _SECRET_FIELD_RE.sub(r"\1[REDACTED]", text)
+    text = _APIKEY_HEADER_RE.sub(r"\1 [REDACTED]", text)
+    text = _BEARER_RE.sub(r"\1 [REDACTED]", text)
+    text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    if not text:
+        return fallback or None
+    return text[:max_length]
+
+
+def _category_status(bucket: dict[str, int]) -> str:
+    """Health of one active market category without hiding provider failures."""
+    if bucket["instruments"] == 0:
+        return "empty"
+    if bucket["failed"] > 0:
+        return "degraded"
+    if bucket["collected"] == 0 and bucket["partial"] == 0 and bucket["stale"] == 0:
+        return "unavailable" if bucket["unavailable"] > 0 else "empty"
+    if bucket["stale"] > 0:
+        return "stale"
+    if bucket["collected"] + bucket["partial"] >= bucket["instruments"]:
+        return "available"
+    return "degraded"
 
 
 @dataclass(frozen=True)
@@ -208,7 +267,8 @@ class MarketCollectionRepository:
               volume_24h REAL, volatility_percent REAL, liquidity_usd REAL,
               candles_as_of TEXT, data_age_seconds REAL,
               status TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL,
-              error_type TEXT,
+              error_type TEXT, active INTEGER NOT NULL DEFAULT 1,
+              inactive_at TEXT,
               PRIMARY KEY(market_type, symbol)
             );
             CREATE INDEX IF NOT EXISTS idx_market_collection_class
@@ -227,11 +287,15 @@ class MarketCollectionRepository:
             CREATE INDEX IF NOT EXISTS idx_collection_cycles_completed
               ON market_collection_cycles(completed_at DESC);
             """)
-            # Additive migration for databases created before error_type existed.
+            # Additive migrations for databases created before newer columns existed.
             columns = {row["name"] for row in db.execute(
                 "PRAGMA table_info(market_collection)").fetchall()}
             if "error_type" not in columns:
                 db.execute("ALTER TABLE market_collection ADD COLUMN error_type TEXT")
+            if "active" not in columns:
+                db.execute("ALTER TABLE market_collection ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+            if "inactive_at" not in columns:
+                db.execute("ALTER TABLE market_collection ADD COLUMN inactive_at TEXT")
 
     def upsert_metrics(self, metrics: MarketMetrics) -> None:
         values = (
@@ -241,15 +305,16 @@ class MarketCollectionRepository:
             metrics.volatility_percent, metrics.liquidity_usd,
             _iso(metrics.candles_as_of), metrics.data_age_seconds,
             metrics.status, metrics.reason, _iso(metrics.updated_at),
-            metrics.error_type,
+            metrics.error_type, 1, None,
         )
         with self._db() as db:
             db.execute(
                 "INSERT INTO market_collection("
                 "market_type, symbol, asset_class, instrument_id, provider, price, "
                 "change_24h_percent, volume_24h, volatility_percent, liquidity_usd, "
-                "candles_as_of, data_age_seconds, status, reason, updated_at, error_type"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "candles_as_of, data_age_seconds, status, reason, updated_at, error_type, "
+                "active, inactive_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(market_type, symbol) DO UPDATE SET "
                 "asset_class=excluded.asset_class, instrument_id=excluded.instrument_id, "
                 "provider=excluded.provider, price=excluded.price, "
@@ -258,7 +323,8 @@ class MarketCollectionRepository:
                 "liquidity_usd=excluded.liquidity_usd, candles_as_of=excluded.candles_as_of, "
                 "data_age_seconds=excluded.data_age_seconds, status=excluded.status, "
                 "reason=excluded.reason, updated_at=excluded.updated_at, "
-                "error_type=excluded.error_type",
+                "error_type=excluded.error_type, active=excluded.active, "
+                "inactive_at=excluded.inactive_at",
                 values,
             )
 
@@ -275,36 +341,70 @@ class MarketCollectionRepository:
         latest attempt did not produce fresh usable data.
         """
         written = now or datetime.now(UTC)
+        safe_reason = sanitize_error_message(reason) if reason is not None else None
         with self._db() as db:
             db.execute(
                 "INSERT INTO market_collection("
                 "market_type, symbol, asset_class, instrument_id, provider, price, "
                 "change_24h_percent, volume_24h, volatility_percent, liquidity_usd, "
-                "candles_as_of, data_age_seconds, status, reason, updated_at, error_type"
-                ") VALUES(?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL,?,?,?,?) "
+                "candles_as_of, data_age_seconds, status, reason, updated_at, error_type, "
+                "active, inactive_at"
+                ") VALUES(?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL,?,?,?,?,1,NULL) "
                 "ON CONFLICT(market_type, symbol) DO UPDATE SET "
                 "asset_class=excluded.asset_class, "
                 "instrument_id=COALESCE(excluded.instrument_id, market_collection.instrument_id), "
                 "provider=market_collection.provider, status=excluded.status, "
                 "reason=excluded.reason, error_type=excluded.error_type, "
-                "updated_at=excluded.updated_at",
+                "updated_at=excluded.updated_at, active=1, inactive_at=NULL",
                 (market_type, symbol, asset_class, instrument_id, provider,
-                 status, reason, _iso(written), error_type),
+                 status, safe_reason, _iso(written), error_type),
             )
 
     def mark_stale(self, *, now: datetime | None = None,
                    stale_after_seconds: float = 900.0) -> int:
-        """Downgrade collected rows whose candle timestamp is too old."""
+        """Downgrade active collected rows whose candle timestamp is too old."""
         current = (now or datetime.now(UTC)).astimezone(UTC)
         cutoff = _iso(current - timedelta(seconds=float(stale_after_seconds)))
         reason = f"market data older than {int(stale_after_seconds)} seconds"
         with self._db() as db:
             cursor = db.execute(
                 "UPDATE market_collection SET status=?, reason=? "
-                "WHERE status IN (?, ?) AND (candles_as_of IS NULL OR candles_as_of < ?)",
+                "WHERE active=1 AND status IN (?, ?) AND (candles_as_of IS NULL OR candles_as_of < ?)",
                 (STALE, reason, COLLECTED, PARTIAL, cutoff),
             )
             return int(cursor.rowcount or 0)
+
+    def sync_active_instruments(self, active_keys, *, now: datetime | None = None) -> int:
+        """Mark rows outside the active universe inactive without deleting them.
+
+        Historical observations stay in the table for inspection. They are
+        excluded from current coverage, health and snapshot counts once inactive.
+        """
+        keys = {(str(market), str(symbol)) for market, symbol in (active_keys or ())}
+        if not keys:
+            return 0
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        stamp = _iso(current)
+        changed = 0
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT market_type, symbol, active FROM market_collection"
+            ).fetchall()
+            for row in rows:
+                key = (row["market_type"], row["symbol"])
+                should_be_active = key in keys
+                if should_be_active and not row["active"]:
+                    db.execute(
+                        "UPDATE market_collection SET active=1, inactive_at=NULL "
+                        "WHERE market_type=? AND symbol=?", key,
+                    )
+                elif not should_be_active and row["active"]:
+                    db.execute(
+                        "UPDATE market_collection SET active=0, inactive_at=? "
+                        "WHERE market_type=? AND symbol=?", (stamp, *key),
+                    )
+                    changed += 1
+        return changed
 
     def record_cycle(
         self, *, started_at: datetime, completed_at: datetime, attempted: int,
@@ -354,8 +454,9 @@ class MarketCollectionRepository:
         with self._db() as db:
             return int(db.execute("SELECT COUNT(*) FROM market_collection_cycles").fetchone()[0])
 
-    def latest_metrics(self, *, limit: int = 300, market: str | None = None) -> list[dict]:
-        clauses: list[str] = []
+    def latest_metrics(self, *, limit: int = 300, market: str | None = None,
+                       include_inactive: bool = False) -> list[dict]:
+        clauses: list[str] = [] if include_inactive else ["active=1"]
         args: list[object] = []
         if market:
             clauses.append("asset_class=?")
@@ -375,9 +476,14 @@ class MarketCollectionRepository:
         with self._db() as db:
             rows = db.execute(
                 "SELECT asset_class, status, COUNT(*) AS count "
-                "FROM market_collection GROUP BY asset_class, status"
+                "FROM market_collection WHERE active=1 GROUP BY asset_class, status"
             ).fetchall()
-            total = db.execute("SELECT COUNT(*) FROM market_collection").fetchone()[0]
+            total = db.execute(
+                "SELECT COUNT(*) FROM market_collection WHERE active=1"
+            ).fetchone()[0]
+            historical = db.execute(
+                "SELECT COUNT(*) FROM market_collection WHERE active=0"
+            ).fetchone()[0]
         classes: dict[str, dict[str, int]] = {}
         for row in rows:
             bucket = classes.setdefault(row["asset_class"], {
@@ -391,7 +497,9 @@ class MarketCollectionRepository:
                 bucket[status] += count
             else:
                 bucket[UNAVAILABLE] += count
-        return {"instruments": int(total), "as_of": _iso(current), "classes": classes}
+        return {"instruments": int(total),
+                "historical_instruments": int(historical),
+                "as_of": _iso(current), "classes": classes}
 
     def health_summary(self, *, now: datetime | None = None,
                        stale_after_seconds: float = 900.0) -> dict:
@@ -411,19 +519,35 @@ class MarketCollectionRepository:
                     "MAX(CASE WHEN status IN (?, ?, ?) THEN candles_as_of END) AS newest_data_at, "
                     "MAX(updated_at) AS newest_write_at, "
                     "MAX(error_type) AS row_error "
-                    "FROM market_collection",
+                    "FROM market_collection WHERE active=1",
                     (COLLECTED, PARTIAL, PARTIAL, STALE, FAILED, UNAVAILABLE,
                      COLLECTED, PARTIAL, STALE),
                 ).fetchone()
+                class_rows = db.execute(
+                    "SELECT asset_class, status, COUNT(*) AS count "
+                    "FROM market_collection WHERE active=1 "
+                    "GROUP BY asset_class, status"
+                ).fetchall()
+                historical_count = db.execute(
+                    "SELECT COUNT(*) FROM market_collection WHERE active=0"
+                ).fetchone()[0]
+                message_rows = db.execute(
+                    "SELECT asset_class, reason FROM market_collection "
+                    "WHERE active=1 AND status IN (?, ?, ?) "
+                    "AND reason IS NOT NULL AND reason != '' "
+                    "ORDER BY updated_at DESC", (FAILED, STALE, UNAVAILABLE),
+                ).fetchall()
         except Exception:
             return {"mode": "scheduler", "status": "unavailable",
                     "last_success_at": None, "last_attempt_at": None,
                     "result_age_seconds": None, "collected_count": 0,
                     "partial_count": 0, "stale_count": 0, "failed_count": 0,
-                    "unavailable_count": 0,
+                    "unavailable_count": 0, "historical_count": 0,
                     "universe_discovered": 0, "universe_supported": 0,
                     "stale_after_seconds": stale_after_seconds, "is_stale": True,
-                    "last_error_type": "StatusUnavailable"}
+                    "last_error_type": "StatusUnavailable",
+                    "last_error_message": None, "categories": {},
+                    "affected_categories": [], "status_detail": None}
         usable = int(row["usable"] or 0)
         partial_count = int(row["partial_count"] or 0)
         stale_count = int(row["stale_count"] or 0)
@@ -438,6 +562,38 @@ class MarketCollectionRepository:
         last_attempt = _parse(cycle["completed_at"]) if cycle else newest_write
         cycle_error = cycle.get("error_type") if cycle else None
         last_error = cycle_error or row["row_error"]
+        last_error_message = message_rows[0]["reason"] if message_rows else None
+        classes: dict[str, dict[str, int]] = {}
+        for class_row in class_rows:
+            bucket = classes.setdefault(class_row["asset_class"], {
+                "instruments": 0, "collected": 0, "partial": 0, "stale": 0,
+                "failed": 0, "unavailable": 0,
+            })
+            count = int(class_row["count"])
+            bucket["instruments"] += count
+            class_status = class_row["status"]
+            if class_status in (COLLECTED, PARTIAL, STALE, FAILED, UNAVAILABLE):
+                bucket[class_status] += count
+            else:
+                bucket[UNAVAILABLE] += count
+        class_error: dict[str, str] = {}
+        for message_row in message_rows:
+            class_error.setdefault(message_row["asset_class"], message_row["reason"])
+        order = ("crypto", "forex", "metals", "commodities")
+        category_names = sorted(
+            classes, key=lambda name: (order.index(name) if name in order else len(order), name))
+        categories: dict[str, dict[str, object]] = {}
+        for name in category_names:
+            bucket = classes[name]
+            category_state = _category_status(bucket)
+            categories[name] = {
+                **bucket,
+                "status": category_state,
+                "optional": name in ("forex", "metals"),
+                "affected": category_state != "available",
+                "last_error": class_error.get(name),
+            }
+        affected_categories = [name for name in category_names if categories[name]["affected"]]
         if cycle is None and total_rows == 0:
             status = "empty"
         elif cycle_error or failed_count > 0:
@@ -448,6 +604,20 @@ class MarketCollectionRepository:
             status = "stale"
         else:
             status = "available"
+        status_detail = None
+        if status == "degraded":
+            if affected_categories:
+                optional = [name for name in affected_categories if categories[name]["optional"]]
+                suffix = " (optional providers)" if optional and len(optional) == len(affected_categories) else ""
+                status_detail = "Affected market categories: " + ", ".join(affected_categories) + suffix + "."
+            elif cycle_error:
+                status_detail = f"Collection cycle error: {cycle_error}."
+            elif last_error:
+                status_detail = f"Collection error: {last_error}."
+        elif status == "stale":
+            status_detail = "Active market data is stale."
+        elif status == "unavailable":
+            status_detail = "No active market data is usable."
         return {
             "mode": "scheduler", "status": status,
             # Freshness uses the actual completed-candle timestamp, not the
@@ -456,15 +626,22 @@ class MarketCollectionRepository:
             "result_age_seconds": _finite(data_age), "collected_count": usable,
             "partial_count": partial_count, "stale_count": stale_count,
             "failed_count": failed_count, "unavailable_count": unavailable_count,
+            "historical_count": int(historical_count),
             "universe_discovered": int(cycle["universe_discovered"]) if cycle else 0,
             "universe_supported": int(cycle["universe_supported"]) if cycle else 0,
             "stale_after_seconds": stale_after_seconds, "is_stale": is_stale,
-            "last_error_type": last_error,
+            "last_error_type": last_error, "last_error_message": last_error_message,
+            "categories": categories, "affected_categories": affected_categories,
+            "status_detail": status_detail,
         }
 
-    def count(self) -> int:
+    def count(self, *, include_inactive: bool = False) -> int:
         with self._db() as db:
-            return int(db.execute("SELECT COUNT(*) FROM market_collection").fetchone()[0])
+            if include_inactive:
+                return int(db.execute("SELECT COUNT(*) FROM market_collection").fetchone()[0])
+            return int(db.execute(
+                "SELECT COUNT(*) FROM market_collection WHERE active=1"
+            ).fetchone()[0])
 
 
 class MarketCollectionService:
@@ -513,6 +690,17 @@ class MarketCollectionService:
     async def record_cycle_async(self, **kwargs) -> str | None:
         return await asyncio.to_thread(self.record_cycle, **kwargs)
 
+    def sync_active_instruments(self, active_keys, *, now: datetime | None = None) -> int:
+        try:
+            return self.repository.sync_active_instruments(active_keys, now=now)
+        except Exception as exc:
+            self.last_error_type = type(exc).__name__
+            raise
+
+    async def sync_active_instruments_async(self, active_keys, *,
+                                            now: datetime | None = None) -> int:
+        return await asyncio.to_thread(self.sync_active_instruments, active_keys, now=now)
+
     def snapshot(self, *, market: str | None = None, limit: int = 300,
                  now: datetime | None = None) -> dict:
         current = (now or datetime.now(UTC)).astimezone(UTC)
@@ -533,6 +721,10 @@ class MarketCollectionService:
             "is_stale": health["is_stale"],
             "data_age_seconds": health["result_age_seconds"],
             "last_error_type": health["last_error_type"],
+            "last_error_message": health.get("last_error_message"),
+            "categories": health.get("categories", {}),
+            "affected_categories": health.get("affected_categories", []),
+            "status_detail": health.get("status_detail"),
             "coverage": coverage,
             "latest_cycle": cycle,
             "items": items,
@@ -547,11 +739,13 @@ class MarketCollectionService:
         health["last_error_type"] = health.get("last_error_type") or self.last_error_type
         if self.last_error_type and health.get("status") == "available":
             health["status"] = "degraded"
+            if not health.get("status_detail"):
+                health["status_detail"] = f"Collection service error: {self.last_error_type}."
         return health
 
 
 __all__ = [
     "COLLECTED", "PARTIAL", "STALE", "FAILED", "UNAVAILABLE",
     "MarketCollectionRepository", "MarketCollectionService", "MarketMetrics",
-    "asset_class_for", "derive_metrics",
+    "asset_class_for", "derive_metrics", "sanitize_error_message",
 ]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiError, api } from '../api/client';
-import type { CandleResponse, MarketDataSources, MarketTimeframes, Quote } from '../api/contracts';
+import type { CandleResponse, Instrument, MarketDataSources, MarketTimeframes, Quote } from '../api/contracts';
 import { MarketChart } from '../components/MarketChart';
 import { EmptyState, ErrorState, LoadingState } from '../components/States';
 
@@ -114,6 +114,7 @@ function ProviderStatus({ sources, error }: { sources: MarketDataSources | null;
 export function ChartsPage() {
   const [symbolInput, setSymbolInput] = useState('BTC/USDT');
   const [symbol, setSymbol] = useState('BTC/USDT');
+  const [searchResults, setSearchResults] = useState<Instrument[]>([]);
   const [timeframe, setTimeframe] = useState(DEFAULT_TIMEFRAME);
   const [catalogue, setCatalogue] = useState<MarketTimeframes | null>(null);
   const [sources, setSources] = useState<MarketDataSources | null>(null);
@@ -128,6 +129,34 @@ export function ChartsPage() {
     if (!next) return;
     if (next === symbol) reload(); else setSymbol(next);
   }, [symbolInput, symbol, reload]);
+
+  useEffect(() => {
+    const query = symbolInput.trim();
+    if (query.length < 2) {
+      setSearchResults([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api.instruments(query, { signal: controller.signal })
+        .then((items) => {
+          if (!controller.signal.aborted) setSearchResults(items.slice(0, 12));
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setSearchResults([]);
+        });
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [symbolInput]);
+
+  const chooseSymbol = useCallback((next: string) => {
+    setSymbolInput(next);
+    setSymbol(next);
+    setSearchResults([]);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -192,6 +221,12 @@ export function ChartsPage() {
         <input list="chart-symbol-suggestions" value={symbolInput} onChange={(event) => setSymbolInput(event.target.value)}
           placeholder="BTC/USDT or EUR/USD" autoComplete="off" spellCheck={false} />
         <datalist id="chart-symbol-suggestions">{SYMBOL_SUGGESTIONS.map((option) => <option value={option} key={option} />)}</datalist>
+        {searchResults.length > 0 && <div className="chart-symbol-results" role="listbox">
+          {searchResults.map((item) => <button type="button" className="chart-symbol-result" key={item.instrument_id}
+            onClick={() => chooseSymbol(item.symbol)}>
+            <strong>{item.symbol}</strong> <span>{item.name}</span> <small>{item.provider}</small>
+          </button>)}
+        </div>}
       </label>
       <div className="charts-timeframes" role="group" aria-label="Timeframe">
         <span>Timeframe</span>

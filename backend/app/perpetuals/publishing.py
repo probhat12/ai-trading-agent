@@ -135,7 +135,7 @@ def signal_create_from_assessment(
         "strategy_name": STRATEGY_NAME,
         "generated_at": generated_at,
         "expires_at": generated_at + timedelta(days=7),
-        "data_sources": {"1h": f"{contract.exchange.value}_perp"},
+        "data_sources": {"1h": f"{contract.exchange.value}_perp", "15m": f"{contract.exchange.value}_perp"},
         "data_as_of": {"1h": generated_at, "15m": generated_at},
         "data_age_seconds": {"1h": 0.0, "15m": 0.0},
         "indicators": {

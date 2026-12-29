@@ -369,6 +369,21 @@ class BillingRepository:
                 "SELECT * FROM billing_profiles WHERE LOWER(email)=?",
                 (email.strip().casefold(),)).fetchone())
 
+    def mark_email_verified(self, user_id: str, *, now: datetime | None = None) -> dict | None:
+        """Record that the account email ownership was proven (e.g. Firebase verified)."""
+        current = timestamp(now or utc_now())
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM billing_profiles WHERE user_id=?",
+                             (user_id,)).fetchone()
+            if row is not None and row["email"] and row["email_verified_at"] is None:
+                db.execute("UPDATE billing_profiles SET email_verified_at=?,updated_at=? "
+                           "WHERE user_id=?", (current, current, user_id))
+                row = db.execute("SELECT * FROM billing_profiles WHERE user_id=?",
+                                 (user_id,)).fetchone()
+            db.execute("COMMIT")
+        return self._profile(row)
+
     # ------------------------------------------------------ email verification
     @staticmethod
     def _token_hash(token: str) -> str:
@@ -475,7 +490,8 @@ class BillingRepository:
                        email: str | None = None,
                        signup_ip: str | None = None,
                        now: datetime | None = None,
-                       trial_days: int = TRIAL_DAYS) -> dict:
+                       trial_days: int = TRIAL_DAYS,
+                       email_verified: bool = False) -> dict:
         if account_kind not in {"self", "provisioned"}:
             raise ValueError("Account kind must be self or provisioned.")
         current = (now or utc_now()).astimezone(timezone.utc)
@@ -537,7 +553,8 @@ class BillingRepository:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (user_id, code, referrer["user_id"] if referrer else None,
                  account_kind, trial_start, trial_end, timestamp(current), timestamp(current),
-                 normalized_email, None,
+                 normalized_email,
+                 timestamp(current) if (email_verified and normalized_email) else None,
                  1 if (account_kind == "self" and normalized_email is None) else 0,
                  signup_ip, risk_status, risk_reason))
             if referrer is not None:
@@ -766,11 +783,17 @@ class BillingRepository:
             db.execute("COMMIT")
         return {"outcome": "failed" if payment is not None else "unknown_payment"}
 
-    def list_payments(self, *, limit: int = 100) -> list[dict]:
+    def list_payments(self, *, user_id: str | None = None, limit: int = 100) -> list[dict]:
         limit = max(1, min(int(limit), 500))
+        query = "SELECT * FROM billing_payments"
+        params: list = []
+        if user_id is not None:
+            query += " WHERE user_id=?"
+            params.append(user_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
         with self._db() as db:
-            rows = db.execute("SELECT * FROM billing_payments ORDER BY created_at DESC LIMIT ?",
-                              (limit,)).fetchall()
+            rows = db.execute(query, tuple(params)).fetchall()
         return [dict(row) for row in rows]
 
     # ------------------------------------------------------------- commissions
@@ -973,12 +996,22 @@ class BillingRepository:
 
     # ------------------------------------------------------------- withdrawals
     def create_withdrawal(self, user_id: str, *, amount_usd_cents: int, currency: str,
-                          address: str, now: datetime | None = None) -> dict:
+                          address: str, now: datetime | None = None,
+                          min_amount_usd_cents: int = 2000) -> dict:
         if amount_usd_cents <= 0:
             raise ValueError("Withdrawal amount must be positive.")
+        if amount_usd_cents < min_amount_usd_cents:
+            raise ValueError(
+                f"Withdrawal amount is below the minimum of {min_amount_usd_cents} cents.")
         current = (now or utc_now()).astimezone(timezone.utc)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
+            active = db.execute(
+                "SELECT 1 FROM billing_withdrawals "
+                "WHERE user_id=? AND status IN ('requested','approved')", (user_id,)).fetchone()
+            if active is not None:
+                db.execute("ROLLBACK")
+                raise ValueError("An active withdrawal request already exists.")
             earned = db.execute(
                 "SELECT COALESCE(SUM(MAX(0,amount_usd_cents-withdrawn_usd_cents-"
                 "reversed_usd_cents)),0) FROM billing_commissions "

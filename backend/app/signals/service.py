@@ -8,6 +8,17 @@ from app.data.twelvedata_runtime import MarketClosed, forex_runtime
 from app.models.market import MarketType, timeframe_delta
 from app.signals.models import SignalCreate, SignalStatus
 from app.signals.repository import SignalRepository
+
+def _perp_sources():
+    from app.perpetuals.service import perp_sources
+    return perp_sources()
+
+class _PerpBatch:
+    """Minimal batch wrapper for perpetual provider candle lists."""
+
+    def __init__(self, candles):
+        self.candles = candles
+        self.missing_intervals = []
 from app.signals.strategy_identity import strategy_identity
 
 
@@ -73,6 +84,7 @@ class PartialWindow:
     high: Decimal
     close: Decimal
     minute_count: int
+    minutes: tuple = ()
 
 
 def aggregate_post_publication_minutes(*, minutes, start: datetime, close_time: datetime) -> PartialWindow | None:
@@ -86,7 +98,7 @@ def aggregate_post_publication_minutes(*, minutes, start: datetime, close_time: 
     if not usable: return None
     return PartialWindow(observed_from=start, low=min(bar.low for bar in usable),
                          high=max(bar.high for bar in usable), close=usable[-1].close,
-                         minute_count=len(usable))
+                         minute_count=len(usable), minutes=tuple(usable))
 
 
 async def evaluate_creation_bar(signal, repository: SignalRepository, *, now: datetime | None=None) -> None:
@@ -139,7 +151,8 @@ async def evaluate_creation_bar(signal, repository: SignalRepository, *, now: da
             repository.mark_creation_candle_checked(signal.signal_id,now=current,method="no_post_publication_minutes")
             return
         repository.evaluate_partial_window(signal.signal_id,low=window.low,high=window.high,close=window.close,
-            observed_from=window.observed_from,close_time=bar_close,source=signal.data_sources.get("15m"),now=current)
+            observed_from=window.observed_from,close_time=bar_close,source=signal.data_sources.get("15m"),
+            minutes=window.minutes,now=current)
         repository.mark_creation_candle_checked(signal.signal_id,now=current,method="minute_replay",
             detail=f"Evaluated {window.minute_count} post-publication minutes.")
     except (MarketClosed, BudgetExhausted):
@@ -158,7 +171,7 @@ async def evaluate_latest_market_data(signal_id: str, repository: SignalReposito
     if signal is None: return None
     current=now or datetime.now(timezone.utc)
     source=signal.data_sources.get("15m")
-    batch=None; adapter=None
+    batch=None; adapter=None; funding_provider=None
     try:
         if batch_override is not None:
             batch=batch_override
@@ -171,8 +184,23 @@ async def evaluate_latest_market_data(signal_id: str, repository: SignalReposito
             # the centralized Twelve Data budget apply to lifecycle replay too.
             adapter=forex_runtime()
             batch=await adapter.fetch_candles(signal.symbol,"15m",outputsize=1000,completed_only=True,now=current)
+        elif source in _perp_sources() and signal.market_type==MarketType.CRYPTO:
+            from app.perpetuals.service import perp_provider_for_source
+            provider=perp_provider_for_source(source)
+            if provider is None:
+                batch=None
+            else:
+                native=signal.indicators.get("native_symbol") or signal.symbol.replace("/", "")
+                rows=await provider.fetch_candles(native, "15m", limit=1000)
+                mapped=[c.model_copy(update={"symbol": signal.symbol}) for c in rows]
+                batch=_PerpBatch(mapped)
+                adapter=None
+                funding_provider=provider
         else:
             repository.record_market_status(source=source or "unknown",symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",reason="No matching supported data adapter for the signal's original provider.",now=current)
+            return signal
+        if batch is None:
+            repository.record_market_status(source=source or "unknown",symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",reason="Perpetual provider is unavailable for the signal's source.",now=current)
             return signal
         if not batch.candles:
             repository.record_market_status(source=source,symbol=signal.symbol,market_type=signal.market_type,timeframe="15m",availability="unavailable",reason="Provider returned no completed candles.",now=current)
@@ -202,6 +230,11 @@ async def evaluate_latest_market_data(signal_id: str, repository: SignalReposito
         await evaluate_creation_bar(signal,repository,now=current)
         for candle in replay_candles:
             repository.evaluate_candle(signal_id,candle,now=current,replay_verified=True)
+        if funding_provider is not None:
+            try:
+                await record_perpetual_funding(repository, signal_id, funding_provider, now=current)
+            except Exception:
+                pass
         repository.expire_due(now=current)
         return repository.get_signal(signal_id)
     except (MarketClosed, BudgetExhausted):
@@ -246,6 +279,17 @@ async def evaluate_active_market_data(repository: SignalRepository, *, now: date
             elif source=="twelvedata_fx" and market_type==MarketType.FOREX:
                 adapter=forex_runtime()
                 batch=await adapter.fetch_candles(symbol,"15m",outputsize=1000,completed_only=True,now=current)
+            elif source in _perp_sources() and market_type==MarketType.CRYPTO:
+                from app.perpetuals.service import perp_provider_for_source
+                provider=perp_provider_for_source(source)
+                if provider is None:
+                    batch=None
+                else:
+                    native=signals[0].indicators.get("native_symbol") or symbol.replace("/", "")
+                    rows=await provider.fetch_candles(native, "15m", limit=1000)
+                    mapped=[c.model_copy(update={"symbol": symbol}) for c in rows]
+                    batch=_PerpBatch(mapped)
+                adapter=None
             else:
                 batch=None
             for signal in signals:
@@ -262,3 +306,51 @@ async def evaluate_active_market_data(repository: SignalRepository, *, now: date
         finally:
             if adapter is not None:
                 await adapter.aclose()
+
+
+async def record_perpetual_funding(repository, signal_id, provider, *, now=None, limit=100):
+    """Fetch exchange funding history and record actual payments for a signal."""
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    signal = repository.get_signal(signal_id)
+    if signal is None:
+        return []
+    native = signal.indicators.get("native_symbol") or signal.symbol.replace("/", "")
+    fetch = getattr(provider, "fetch_funding_history", None)
+    if not callable(fetch):
+        return []
+    try:
+        rows = await fetch(native, limit=limit)
+    except Exception:
+        return []
+    exchange = getattr(provider, "exchange", None)
+    exchange_value = exchange.value if hasattr(exchange, "value") else exchange
+    source = signal.data_sources.get("15m")
+    recorded = []
+    for row in rows or []:
+        occurred = row.get("timestamp")
+        if not isinstance(occurred, datetime):
+            continue
+        occurred = occurred.astimezone(timezone.utc)
+        if occurred < signal.created_at or occurred > signal.expires_at:
+            continue
+        rate = row.get("rate")
+        payment_r = None
+        paper = repository.paper_observation(signal_id)
+        if paper is not None and rate is not None:
+            entry = paper.get("entry_price")
+            risk = paper.get("initial_risk_distance")
+            if entry is not None and risk:
+                payment_r = float(rate) * float(entry) / float(risk)
+        repository.record_funding_payment(
+            signal_id,
+            occurred_at=occurred,
+            rate=rate,
+            mark_price=row.get("mark_price"),
+            payment_r=payment_r,
+            exchange=exchange_value,
+            source=source,
+            actual=True,
+            now=current,
+        )
+        recorded.append(occurred)
+    return recorded

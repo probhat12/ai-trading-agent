@@ -95,9 +95,13 @@ def initial_state(*, signal_id: str, strategy_name: str,
         "entry_filled": False,
         "fill_price": None,
         "fill_at": None,
+        "fill_at_precision": None,
+        "fill_candle_close_at": None,
         "fill_candle_key": None,
         "exit_price": None,
         "exit_at": None,
+        "exit_at_precision": None,
+        "exit_candle_close_at": None,
         "exit_reason": None,
         "gross_r": None,
         "net_r": None,
@@ -133,12 +137,63 @@ def _entry_hit(side: str, entry_low: float, entry_high: float,
     return low <= entry_high if side == "LONG" else high >= entry_low
 
 
+def _bar_value(bar: Any, key: str) -> Any:
+    if isinstance(bar, Mapping):
+        return bar.get(key)
+    return getattr(bar, key, None)
+
+
+def _bar_time(bar: Any, key: str) -> datetime | None:
+    value = _bar_value(bar, key)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    return _utc(value)
+
+
+def _first_touch_time(minutes: Any, side: str, *, kind: str,
+                      threshold: float,
+                      not_before: datetime | None = None) -> datetime | None:
+    """First 1m bar open time that touches a level, when minute data exists.
+
+    The returned time is the opening time of the first matching minute bar.
+    It is minute-resolution evidence, not a claimed exact second. Returns None
+    when no supplied minute bar establishes a touch.
+    """
+    for bar in minutes or ():
+        opened = _bar_time(bar, "open_time")
+        if opened is None:
+            continue
+        if not_before is not None and opened < not_before:
+            continue
+        low = _bar_value(bar, "low")
+        high = _bar_value(bar, "high")
+        if low is None or high is None:
+            continue
+        low = float(low)
+        high = float(high)
+        if kind == "entry":
+            hit = low <= threshold if side == "LONG" else high >= threshold
+        elif kind == "stop":
+            hit = low <= threshold if side == "LONG" else high >= threshold
+        elif kind == "target":
+            hit = high >= threshold if side == "LONG" else low <= threshold
+        else:
+            hit = False
+        if hit:
+            return opened
+    return None
+
+
 def _target_r(entry: float, risk: float, target: float, side: str) -> float:
     return ((target - entry) if side == "LONG" else (entry - target)) / risk
 
 
 def _close(state: Mapping[str, Any], *, exit_price: float, reason: str,
-           when: datetime, status: str) -> dict[str, Any]:
+           when: datetime, status: str,
+           exit_at: datetime | None = None,
+           exit_at_precision: str | None = None) -> dict[str, Any]:
     result = dict(state)
     side = result["direction"]
     entry = float(result["entry_price"])
@@ -151,15 +206,18 @@ def _close(state: Mapping[str, Any], *, exit_price: float, reason: str,
         result["exit_price"] = float(result["stop_loss"])
     result["status"] = status
     result["exit_reason"] = reason
-    result["exit_at"] = _iso(when)
+    result["exit_at"] = _iso(exit_at or when)
+    result["exit_at_precision"] = exit_at_precision or "candle_close"
+    result["exit_candle_close_at"] = _iso(when)
     result["gross_r"] = gross
-    result["net_r"] = gross - float(result["cost_r"])
+    result["net_r"] = gross - float(result["cost_r"]) - float(result.get("funding_r") or 0.0)
     return result
 
 
 def apply_candle(state: Mapping[str, Any], *, low: float, high: float,
                  observed_at: datetime, candle_key: str | None = None,
-                 close: float | None = None) -> dict[str, Any]:
+                 close: float | None = None,
+                 minutes: Any = None) -> dict[str, Any]:
     """Apply one completed candle to the paper observation.
 
     Callers apply duplicate/ordering protection. Closed observations are not
@@ -189,6 +247,7 @@ def apply_candle(state: Mapping[str, Any], *, low: float, high: float,
     expiry = (datetime.fromisoformat(expires).astimezone(timezone.utc)
               if expires is not None else None)
 
+    entry_touch: datetime | None = None
     if not was_filled:
         if not _entry_hit(side, entry_low, entry_high, values[0], values[1]):
             if expiry is not None and when > expiry:
@@ -202,10 +261,14 @@ def apply_candle(state: Mapping[str, Any], *, low: float, high: float,
             result["updated_at"] = when.isoformat()
             return result
         # Fill at the adverse edge of the entry zone, never better than the plan.
+        entry_touch = _first_touch_time(
+            minutes, side, kind="entry", threshold=float(result["entry_price"]))
         result["entry_filled"] = True
         result["entry_status"] = "filled"
         result["fill_price"] = float(result["entry_price"])
-        result["fill_at"] = when.isoformat()
+        result["fill_at"] = (entry_touch or when).isoformat()
+        result["fill_at_precision"] = "minute" if entry_touch is not None else "candle_close"
+        result["fill_candle_close_at"] = when.isoformat()
         result["fill_candle_key"] = candle_key
         result["status"] = "open"
 
@@ -219,8 +282,10 @@ def apply_candle(state: Mapping[str, Any], *, low: float, high: float,
         result["exit_reason"] = "expired_open"
         result["exit_price"] = float(close)
         result["exit_at"] = when.isoformat()
+        result["exit_at_precision"] = "candle_close"
+        result["exit_candle_close_at"] = when.isoformat()
         result["gross_r"] = gross
-        result["net_r"] = gross - float(result["cost_r"])
+        result["net_r"] = gross - float(result["cost_r"]) - float(result.get("funding_r") or 0.0)
         result["updated_at"] = when.isoformat()
         return result
     stop_touched = _stop_hit(side, stop, values[0], values[1])
@@ -235,8 +300,11 @@ def apply_candle(state: Mapping[str, Any], *, low: float, high: float,
             "note": "stop and target1 touched in one candle; sequence unknown, stop-first conservative",
         })
     if stop_touched:
+        exit_touch = _first_touch_time(
+            minutes, side, kind="stop", threshold=stop, not_before=entry_touch)
         result = _close(result, exit_price=stop, reason="stopped_out",
-                        when=when, status="closed_stop")
+                        when=when, status="closed_stop", exit_at=exit_touch,
+                        exit_at_precision=("minute" if exit_touch is not None else "candle_close"))
     elif target_touched:
         if not was_filled:
             # Entry and target touched in the same candle: the intra-candle
@@ -251,8 +319,11 @@ def apply_candle(state: Mapping[str, Any], *, low: float, high: float,
                 "note": "entry and target1 touched in one candle; order unknown, target not assumed",
             })
         else:
+            exit_touch = _first_touch_time(
+                minutes, side, kind="target", threshold=target, not_before=None)
             result = _close(result, exit_price=target, reason="target_reached",
-                            when=when, status="closed_target")
+                            when=when, status="closed_target", exit_at=exit_touch,
+                            exit_at_precision=("minute" if exit_touch is not None else "candle_close"))
     result["updated_at"] = when.isoformat()
     return result
 
@@ -268,6 +339,8 @@ def close_unfilled(state: Mapping[str, Any], *, reason: str,
     result["entry_status"] = "unfilled_expired" if reason == "expired" else "unfilled_invalidated"
     result["exit_reason"] = reason
     result["exit_at"] = _iso(when)
+    result["exit_at_precision"] = "decision_time"
+    result["exit_candle_close_at"] = None
     result["updated_at"] = _iso(when)
     return result
 
@@ -290,7 +363,9 @@ def close_expired(state: Mapping[str, Any], *, when: datetime) -> dict[str, Any]
     result["exit_reason"] = "expired_open"
     result["exit_price"] = close
     result["exit_at"] = _iso(when)
+    result["exit_at_precision"] = "lifecycle_time"
+    result["exit_candle_close_at"] = None
     result["gross_r"] = gross
-    result["net_r"] = gross - float(result["cost_r"])
+    result["net_r"] = gross - float(result["cost_r"]) - float(result.get("funding_r") or 0.0)
     result["updated_at"] = _iso(when)
     return result

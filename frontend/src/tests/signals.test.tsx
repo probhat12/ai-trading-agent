@@ -7,7 +7,7 @@ import { SignalsPage } from '../pages/SignalsPage';
 import { SignalDetailPage } from '../pages/SignalDetailPage';
 
 vi.mock('../api/client', () => ({
-  api: { signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketQuotes: vi.fn() },
+  api: { signals: vi.fn(), signalDiagnostics: vi.fn(), signalDetail: vi.fn(), marketQuotes: vi.fn(), signalAnalytics: vi.fn() },
   ApiError: class ApiError extends Error { constructor(message: string, readonly kind: string, readonly status?: number) { super(message); } },
 }));
 const mockApi = vi.mocked(api);
@@ -29,6 +29,7 @@ function detail() { return render(<MemoryRouter initialEntries={['/signals/sig-1
 
 beforeEach(() => {
   mockApi.signalDiagnostics.mockResolvedValue({ scan: null, stored_wait_evaluations: 0 });
+  mockApi.signalAnalytics.mockResolvedValue({ forward: { total_observed_signals: 0, active_unresolved: 0, target_reached: 0, stopped_out: 0, expired: 0, invalidated: 0, excursion: { target1_touched: 0, target2_touched: 0, target3_touched: 0, average_mfe_r: null, average_mae_r: null }, sample_quality: { reliable: false, note: '' } }, legacy_unversioned: { total_observed_signals: 0, signals: [] }, historical_backtest: { closed_trades: 0, target_reached: 0, stopped_out: 0, gross_expectancy_r: 0, net_expectancy_r: 0, mfe_mean_r: 0, mae_mean_r: 0, label: '', note: '', period: { first_signal: '', last_signal: '' }, symbols: 0, signals: 0, stop_out_rate: 0, win_rate: 0, cost_r: 0, cost_model: '', execution_model: '' } } as any);
   mockApi.marketQuotes.mockResolvedValue({ checked_at: '2026-11-24T10:00:05Z', items: [
     { symbol: 'BTC/USDT', market: 'crypto', price: 65000, bid: 64999, ask: 65001, change_pct: 0.8, source: 'binance_spot', timestamp: '2026-11-24T10:00:00Z', received_at: '2026-11-24T10:00:05Z', is_stale: false, status: 'live', reason: null },
   ] });
@@ -106,6 +107,17 @@ describe('signal history workspace', () => {
     expect(await screen.findByText('TOTAL SCANNED')).toBeInTheDocument();
     expect(screen.getByText('1H trend')).toBeInTheDocument();
     expect(screen.getByText('54 legacy WAIT evaluations')).toBeInTheDocument();
+  });
+
+  it('requests WAIT decisions only when the user asks for them', async () => {
+    mockApi.signals.mockResolvedValue(page());
+    history();
+    await screen.findByText('BTC/USDT');
+    expect(mockApi.signals.mock.calls[0]?.[0]?.include_wait).toBeUndefined();
+    fireEvent.change(screen.getByLabelText('Direction filter'), { target: { value: 'WAIT' } });
+    await waitFor(() => expect(mockApi.signals).toHaveBeenLastCalledWith(
+      expect.objectContaining({ direction: 'WAIT', offset: 0 }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })));
   });
 
   it('ignores late results from an obsolete filter request', async () => {

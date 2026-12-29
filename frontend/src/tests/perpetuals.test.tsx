@@ -6,6 +6,7 @@ import { PerpetualsPage } from '../pages/PerpetualsPage';
 
 vi.mock('../api/client', () => ({ api: {
   perpMovers: vi.fn(), perpExchanges: vi.fn(), perpCompare: vi.fn(), perpContractDetail: vi.fn(), perpCandidate: vi.fn(),
+  operationalHealth: vi.fn(),
 } }));
 const apiMock = vi.mocked(api);
 
@@ -111,6 +112,30 @@ function setup() {
   apiMock.perpExchanges.mockResolvedValue({ checked_at: '2026-12-20T10:00:01Z', items: [health],
     note: 'Public market-data endpoints only. No exchange credentials.' });
   apiMock.perpCompare.mockResolvedValue(compare);
+  apiMock.operationalHealth.mockResolvedValue({
+    checked_at: '2026-12-20T10:00:01Z', backend: { status: 'healthy' },
+    databases: {},
+    jobs: {
+      signals: {
+        enabled: true, running: true, availability: 'running', last_attempt_at: '2026-12-20T10:00:00Z',
+        last_success_at: '2026-12-20T10:00:00Z', last_completed_at: '2026-12-20T10:00:00Z',
+        last_signal_generation_at: null, last_error_type: null, cycle_count: 7,
+        failed_instrument_count: 0, notification_failure_count: 0, last_cycle: null,
+        last_scan: null, last_perp_scan: {
+          enabled: true, cycle_id: 7, eligible: 10, eligible_contract_ids: [],
+          batch_size: 4, assessed: 4, assessed_contract_ids: ['binance:BTCUSDT'],
+          failed: 0, completed: true, status: 'completed', cursor_before: 0, cursor: 4,
+          provider_errors: {},
+        }, last_universe: null,
+      },
+      news: { enabled: true, running: true, scheduler_status: 'running', availability: 'available', last_success_at: null, result_age_seconds: null, is_stale: false, last_error_type: null },
+      whales: { enabled: true, running: true, availability: 'available', last_error_type: null, exchanges: [] },
+      market_snapshots: { mode: 'on_demand', status: 'available', last_success_at: null, last_attempt_at: null, result_age_seconds: null, cached_symbol_count: 0, symbols_with_last_error: 0 },
+      predictions: { enabled: false, availability: 'disabled', mode: 'on_demand', refresh_interval_seconds: null, scheduler: null, stored: 0, horizon_stored: 0, last_refresh: null, last_horizon_refresh: null, last_horizon_evaluation: null, calibration_available: false, calibration_generated_at: null },
+      market_collection: { mode: 'scheduler', status: 'available', last_success_at: null, last_attempt_at: null, result_age_seconds: null, collected_count: 0, partial_count: 0, stale_count: 0, failed_count: 0, unavailable_count: 0, universe_discovered: 0, universe_supported: 0, stale_after_seconds: 900, is_stale: false, last_error_type: null, enabled: true, running: true, availability: 'available' },
+    },
+    market_data: { source_status_counts: {} },
+  } as any);
   return render(<PerpetualsPage />);
 }
 
@@ -187,10 +212,22 @@ describe('perpetual discovery page', () => {
     expect(screen.getByText('No liquidity analysis was supplied for this assessment.')).toBeInTheDocument();
   });
 
+  it('shows the perpetual scanner cycle, eligible universe and assessed count separately', async () => {
+    setup();
+    expect(await screen.findByText('Perpetual market scanner')).toBeInTheDocument();
+    const summary = await screen.findByLabelText('Perpetual scan coverage');
+    expect(summary).toHaveTextContent('ELIGIBLE CONTRACTS10');
+    expect(summary).toHaveTextContent('ASSESSED THIS CYCLE4');
+    expect(screen.getByText('4 of 10 eligible contracts assessed this cycle')).toBeInTheDocument();
+    expect(screen.getByText('No provider errors reported in the latest cycle.')).toBeInTheDocument();
+    expect(screen.getByText(/Coverage is tracked by contract ID within each pass/)).toBeInTheDocument();
+  });
+
   it('shows an explicit error state when discovery fails', async () => {
     apiMock.perpMovers.mockRejectedValue(new Error('Perpetual discovery unavailable'));
     apiMock.perpExchanges.mockResolvedValue({ checked_at: '2026-12-20T10:00:01Z', items: [], note: '' });
     apiMock.perpCompare.mockResolvedValue({ checked_at: '2026-12-20T10:00:01Z', groups: [], note: '' });
+    apiMock.operationalHealth.mockResolvedValue({ checked_at: '2026-12-20T10:00:01Z', backend: { status: 'healthy' }, databases: {}, jobs: { signals: { enabled: true, running: true, availability: 'running', last_attempt_at: null, last_success_at: null, last_completed_at: null, last_signal_generation_at: null, last_error_type: null, cycle_count: 0, failed_instrument_count: 0, notification_failure_count: 0, last_cycle: null, last_scan: null, last_perp_scan: null, last_universe: null }, news: { enabled: false, running: false, scheduler_status: 'disabled', availability: 'disabled', last_success_at: null, result_age_seconds: null, is_stale: false, last_error_type: null }, whales: { enabled: false, running: false, availability: 'disabled', last_error_type: null, exchanges: [] }, market_snapshots: { mode: 'on_demand', status: 'available', last_success_at: null, last_attempt_at: null, result_age_seconds: null, cached_symbol_count: 0, symbols_with_last_error: 0 }, predictions: { enabled: false, availability: 'disabled', mode: 'on_demand', refresh_interval_seconds: null, scheduler: null, stored: 0, horizon_stored: 0, last_refresh: null, last_horizon_refresh: null, last_horizon_evaluation: null, calibration_available: false, calibration_generated_at: null }, market_collection: { mode: 'scheduler', status: 'available', last_success_at: null, last_attempt_at: null, result_age_seconds: null, collected_count: 0, partial_count: 0, stale_count: 0, failed_count: 0, unavailable_count: 0, universe_discovered: 0, universe_supported: 0, stale_after_seconds: 900, is_stale: false, last_error_type: null, enabled: true, running: true, availability: 'available' } }, market_data: { source_status_counts: {} } } as any);
     render(<PerpetualsPage />);
     expect((await screen.findAllByText('Perpetual discovery unavailable')).length).toBeGreaterThan(0);
     expect(screen.getByRole('alert')).toBeInTheDocument();

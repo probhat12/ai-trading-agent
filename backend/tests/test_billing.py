@@ -1027,7 +1027,8 @@ def test_partial_and_repeated_withdrawals_keep_the_ledger_exact(tmp_path):
     def do_withdrawal(amount):
         request = repository.create_withdrawal(
             "wd-referrer", amount_usd_cents=amount, currency="USDT",
-            address="TXyz1234567890abcdef", now=base + timedelta(minutes=2))
+            address="TXyz1234567890abcdef", now=base + timedelta(minutes=2),
+            min_amount_usd_cents=1)
         repository.decide_withdrawal(request["withdrawal_id"], approve=True,
                                      admin="root", now=base + timedelta(minutes=3))
         return repository.pay_withdrawal(
@@ -1054,7 +1055,8 @@ def test_partial_and_repeated_withdrawals_keep_the_ledger_exact(tmp_path):
     # A rejected request does not reserve or alter the ledger.
     rejected = repository.create_withdrawal(
         "wd-referrer", amount_usd_cents=30, currency="USDT",
-        address="TXyz1234567890abcdef", now=base + timedelta(minutes=5))
+        address="TXyz1234567890abcdef", now=base + timedelta(minutes=5),
+        min_amount_usd_cents=1)
     repository.decide_withdrawal(rejected["withdrawal_id"], approve=False,
                                  admin="root", now=base + timedelta(minutes=6))
     assert repository.balance("wd-referrer")["reserved_usd_cents"] == 0
@@ -1075,7 +1077,8 @@ def test_partial_and_repeated_withdrawals_keep_the_ledger_exact(tmp_path):
     assert [row["amount_usd_cents"] for row in allocations] == [40, 30, 30]
     with pytest.raises(ValueError, match="exceeds the available"):
         repository.create_withdrawal("wd-referrer", amount_usd_cents=1,
-                                     currency="USDT", address="TXyz1234567890abcdef")
+                                     currency="USDT", address="TXyz1234567890abcdef",
+                                     min_amount_usd_cents=1)
 
 
 def test_full_refund_cancels_subscription_and_partial_recalculates_commission(tmp_path):
@@ -1147,7 +1150,8 @@ def test_refund_does_not_claw_back_paid_commission_and_api_records_audit(tmp_pat
     paid = _pay(service, "ap-buyer", moment=base + timedelta(minutes=1))
     request = repository.create_withdrawal(
         "ap-referrer", amount_usd_cents=100, currency="USDT",
-        address="TXyz1234567890abcdef", now=base + timedelta(minutes=2))
+        address="TXyz1234567890abcdef", now=base + timedelta(minutes=2),
+        min_amount_usd_cents=1)
     repository.decide_withdrawal(request["withdrawal_id"], approve=True,
                                  admin="root", now=base + timedelta(minutes=3))
     repository.pay_withdrawal(request["withdrawal_id"], admin="root",
@@ -1322,3 +1326,37 @@ def test_ban_blocks_payout_and_commission_approvals_until_restriction_is_lifted(
                           json={"payout_reference": "tx-after-unban"})
         assert paid.status_code == 200, paid.text
         assert paid.json()["status"] == "paid"
+
+
+def test_withdrawal_minimum_threshold_enforced(tmp_path):
+    service = _service(tmp_path)
+    repository = service.repository
+    base = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    referrer = repository.create_profile("thr-referrer", account_kind="self", now=base)
+    repository.create_profile("thr-buyer", account_kind="self",
+                              referrer_code=referrer["referral_code"],
+                              signup_ip="198.51.100.3", now=base)
+    _pay(service, "thr-buyer", moment=base + timedelta(minutes=1))
+    # Available balance is 100 cents (10% of $10).
+    assert repository.balance("thr-referrer")["available_usd_cents"] == 100
+
+    # Insufficient: below the configured minimum.
+    with pytest.raises(ValueError, match="below the minimum"):
+        repository.create_withdrawal(
+            "thr-referrer", amount_usd_cents=50, currency="USDT",
+            address="TXyz1234567890abcdef", now=base + timedelta(minutes=2),
+            min_amount_usd_cents=2000)
+
+    # Sufficient: at/above the minimum succeeds.
+    request = repository.create_withdrawal(
+        "thr-referrer", amount_usd_cents=100, currency="USDT",
+        address="TXyz1234567890abcdef", now=base + timedelta(minutes=2),
+        min_amount_usd_cents=100)
+    assert request["amount_usd_cents"] == 100
+
+    # Pending/reversed: a second request while one is active is blocked.
+    with pytest.raises(ValueError, match="active withdrawal"):
+        repository.create_withdrawal(
+            "thr-referrer", amount_usd_cents=10, currency="USDT",
+            address="TXyz1234567890abcdef", now=base + timedelta(minutes=3),
+            min_amount_usd_cents=1)

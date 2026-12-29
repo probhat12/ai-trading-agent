@@ -1,0 +1,15 @@
+# BANKRUPT AI - independent production app Pages project.
+# Static frontend + same-origin /api proxy function. No secrets belong here.
+# Runtime secrets live only on the backend host in /etc/bankrupt-ai/backend.env.
+
+name = "bankrupt-ai-app-prod"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Stable named Cloudflare Tunnel hostname. It is already listed in production
+# APP_TRUSTED_HOSTS. DNS for this hostname must be created at cutover approval.
+# For a temporary Quick Tunnel fallback, replace with its exact
+# https://<name>.trycloudflare.com origin and get approval for the matching
+# APP_TRUSTED_HOSTS change and restart.
+BACKEND_ORIGIN = "https://api.bankruptt.xyz"

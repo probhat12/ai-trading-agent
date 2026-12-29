@@ -1,4 +1,5 @@
 """Authenticated read-only whale intelligence endpoints."""
+import time
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -84,10 +85,49 @@ async def events(request: Request, exchange: WhaleExchange | None = None, event_
 
 @router.get("/positions")
 async def positions(request: Request, exchange: WhaleExchange | None = None,
-                    wallet: str | None = Query(None, max_length=160), limit: int = Query(100, ge=1, le=250)):
+                    wallet: str | None = Query(None, max_length=160), limit: int = Query(100, ge=1, le=250),
+                    min_notional: float = Query(100_000, ge=0)):
     return {"items": [x.model_dump(mode="json") for x in _repository(request).list_positions(
-        exchange=exchange.value if exchange else None, wallet=wallet, limit=limit)],
+        exchange=exchange.value if exchange else None, wallet=wallet, limit=limit,
+        min_notional=min_notional)],
         "coverage": "Verified current positions for tracked accounts only; not an exchange-wide ranking."}
+
+
+_LOOKUP_RATE_LIMIT: dict[str, list[float]] = {}
+
+
+def _lookup_rate_limit(request: Request, key: str, *, limit: int = 30, window_seconds: int = 60):
+    now = time.time()
+    bucket = _LOOKUP_RATE_LIMIT.setdefault(key, [])
+    bucket[:] = [stamp for stamp in bucket if now - stamp < window_seconds]
+    if len(bucket) >= limit:
+        raise HTTPException(429, "Wallet lookup rate limit exceeded.")
+    bucket.append(now)
+
+
+@router.get("/lookup")
+async def lookup(request: Request, exchange: WhaleExchange, address: str = Query(..., min_length=1, max_length=160)):
+    settings = request.app.state.whale_settings
+    try:
+        normalized = normalize_wallet(exchange, address)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    client_host = request.client.host if request.client else "unknown"
+    _lookup_rate_limit(request, f"{client_host}:{exchange.value}:{normalized}")
+    service = request.app.state.whale_service
+    if service is not None:
+        adapter = service.hyperliquid if exchange == WhaleExchange.HYPERLIQUID else service.lighter
+    else:
+        from .adapters import HyperliquidAdapter, LighterAdapter
+        adapter = HyperliquidAdapter() if exchange == WhaleExchange.HYPERLIQUID else LighterAdapter()
+    try:
+        positions = await adapter.lookup_positions(settings=settings, address=normalized, now=utc_now())
+    except Exception as exc:
+        raise HTTPException(502, type(exc).__name__) from exc
+    threshold = settings.min_position_usd
+    filtered = [p for p in positions if (p.notional_usd or 0) >= threshold]
+    return {"exchange": exchange.value, "wallet": normalized, "positions": [p.model_dump(mode="json") for p in filtered],
+            "coverage": "On-demand verified positions from the exchange; not permanently tracked."}
 
 
 @router.get("/storage")

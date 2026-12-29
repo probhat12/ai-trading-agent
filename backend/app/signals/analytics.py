@@ -39,6 +39,66 @@ HISTORICAL_BACKTEST_BASELINE: dict[str, Any] = {
 }
 
 
+def _market_bucket(record: Mapping[str, Any]) -> str:
+    """Classify a signal as spot or perpetual without inferring from prices."""
+    strategy = str(record.get("strategy_name") or "")
+    market = str(record.get("market_type") or "")
+    if strategy == "perpetuals_structural_v1" or strategy.startswith("perpetuals_"):
+        return "perpetual"
+    if market == "forex" or market == "metals":
+        return "spot_forex"
+    return "spot_crypto"
+
+
+def _summarize_bucket(records: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Generation, lifecycle and excursion totals for one market family."""
+    status_counts: dict[str, int] = {}
+    long_count = short_count = 0
+    excursion_states: list[Mapping[str, Any]] = []
+    closed: list[Mapping[str, Any]] = []
+    for record in records:
+        status = str(record.get("status") or "unknown")
+        status_counts[status] = status_counts.get(status, 0) + 1
+        direction = str(record.get("direction") or "")
+        if direction == "LONG":
+            long_count += 1
+        elif direction == "SHORT":
+            short_count += 1
+        excursion = record.get("excursion")
+        if isinstance(excursion, Mapping):
+            excursion_states.append(excursion)
+            if excursion.get("gross_r_at_close") is not None or excursion.get("net_r_at_close") is not None:
+                closed.append(excursion)
+    sample_n = len(closed)
+    return {
+        "total_signals": len(records),
+        "generated_long": long_count,
+        "generated_short": short_count,
+        "status_counts": status_counts,
+        "active_unresolved": status_counts.get("active", 0),
+        "target_reached": status_counts.get("target_reached", 0),
+        "stopped_out": status_counts.get("stopped_out", 0),
+        "expired": status_counts.get("expired", 0),
+        "invalidated": status_counts.get("invalidated", 0),
+        "excursion": {
+            "signals_with_observations": len(excursion_states),
+            "average_mfe_r": _mean(state.get("mfe_r") for state in excursion_states),
+            "average_mae_r": _mean(state.get("mae_r") for state in excursion_states),
+            "target1_touched": sum(1 for state in excursion_states if state.get("target1_touched")),
+            "target2_touched": sum(1 for state in excursion_states if state.get("target2_touched")),
+            "target3_touched": sum(1 for state in excursion_states if state.get("target3_touched")),
+            "gross_expectancy_r": _mean(state.get("gross_r_at_close") for state in closed),
+            "net_expectancy_r": _mean(state.get("net_r_at_close") for state in closed),
+            "expectancy_sample_size": sample_n,
+        },
+        "sample_quality": {
+            "minimum_reliable_sample": MIN_RELIABLE_SAMPLE,
+            "sample_size": sample_n,
+            "reliable": sample_n >= MIN_RELIABLE_SAMPLE,
+        },
+    }
+
+
 def _mean(values: Iterable[float | None]) -> float | None:
     clean = [float(value) for value in values if value is not None]
     return round(mean(clean), 6) if clean else None
@@ -130,6 +190,16 @@ def summarize_forward(records: list[Mapping[str, Any]]) -> dict[str, Any]:
     sample_n = len(closed_excursions)
     reliable = sample_n >= MIN_RELIABLE_SAMPLE
 
+    buckets: dict[str, list[Mapping[str, Any]]] = {
+        "spot": [], "spot_crypto": [], "spot_forex": [], "perpetual": [],
+    }
+    for record in records:
+        family = _market_bucket(record)
+        buckets[family].append(record)
+        if family.startswith("spot"):
+            buckets["spot"].append(record)
+    by_market = {name: _summarize_bucket(items) for name, items in buckets.items()}
+
     return {
         "source": "forward_signal_observation",
         "total_observed_signals": total_observed,
@@ -201,11 +271,21 @@ def summarize_forward(records: list[Mapping[str, Any]]) -> dict[str, Any]:
             "average_fees_r": _mean(state.get("fees_r") for state in paper_closed),
             "average_slippage_r": _mean(state.get("slippage_r") for state in paper_closed),
             "average_spread_r": _mean(state.get("spread_r") for state in paper_closed),
-            "funding_r": None,
-            "funding_note": "not available from spot candles; no perpetual funding data",
+            "average_funding_r": _mean(state.get("funding_r") for state in paper_closed),
+            "total_funding_r": (sum(float(state.get("funding_r") or 0.0)
+                                    for state in paper_closed)
+                                if any(state.get("funding_r") is not None for state in paper_closed)
+                                else None),
+            "funding_r": (_mean(state.get("funding_r") for state in paper_closed)
+                          if any(state.get("funding_r") is not None for state in paper_closed)
+                          else None),
+            "funding_note": ("actual historical funding payments included in net P&L and net R"
+                            if any(state.get("funding_r") is not None for state in paper_states)
+                            else "unavailable: no actual historical funding payments recorded"),
             "cost_source": "illustrative_bps_model_not_exchange_quotes",
             "ambiguous_observations": sum(1 for state in paper_states if state.get("ambiguous")),
         },
+        "by_market": by_market,
         "sample_quality": {
             "minimum_reliable_sample": MIN_RELIABLE_SAMPLE,
             "sample_size": sample_n,

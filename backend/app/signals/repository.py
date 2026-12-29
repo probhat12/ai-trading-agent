@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from math import isfinite
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from app.models.market import MarketType, OHLCVCandle, timeframe_delta
 from . import analytics as analytics_module
 from . import excursions as excursion_module
@@ -216,6 +216,24 @@ class SignalRepository:
                                  ("legacy_reason", "TEXT")):
                 if column not in paper_columns:
                     db.execute(f"ALTER TABLE paper_observations ADD COLUMN {column} {kind}")
+            # Additive migration: realized funding payments are stored separately
+            # from trading fees and slippage. Existing observations keep NULL.
+            db.execute("""CREATE TABLE IF NOT EXISTS signal_funding_payments(
+              payment_id TEXT PRIMARY KEY,
+              signal_id TEXT NOT NULL REFERENCES signals(signal_id),
+              exchange TEXT,
+              symbol TEXT,
+              occurred_at TEXT NOT NULL,
+              rate REAL,
+              mark_price REAL,
+              payment_amount REAL,
+              payment_r REAL,
+              actual INTEGER NOT NULL DEFAULT 1,
+              source TEXT,
+              dedupe_key TEXT NOT NULL,
+              UNIQUE(signal_id, dedupe_key)
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_funding_signal ON signal_funding_payments(signal_id,occurred_at)")
             db.execute("""UPDATE signal_excursions SET
                 cohort='legacy_unversioned',
                 legacy_reason=COALESCE(legacy_reason,
@@ -360,7 +378,7 @@ class SignalRepository:
 
     def events(self,signal_id):
         with self._db() as db:
-            rows=db.execute("SELECT * FROM signal_events WHERE signal_id=? ORDER BY occurred_at,event_id",(signal_id,)).fetchall()
+            rows=db.execute("SELECT * FROM signal_events WHERE signal_id=? ORDER BY occurred_at,event_type,event_id",(signal_id,)).fetchall()
             return [LifecycleEvent(event_id=r["event_id"],signal_id=signal_id,event_type=r["event_type"],occurred_at=_parse_dt(r["occurred_at"]),detected_at=_parse_dt(r["detected_at"]) if r["detected_at"] else None,candle_key=r["candle_key"],details=_dict(r["details"])) for r in rows]
 
     def record_publication(self,signal_id,*,provider,quote_price,quote_timestamp,quote_received_at,quote_age_seconds,entry_status,actionable,reason,checked_at):
@@ -572,10 +590,13 @@ class SignalRepository:
                 if row["status"]==SignalStatus.ACTIVE.value:
                     self._apply_outcome(db,signal_id,row,low=candle.low,high=candle.high,close=candle.close,
                                         when=candle.close_time,candle_key=candle_key,detected_at=current)
+                elif row["status"]==SignalStatus.TARGET_REACHED.value:
+                    self._apply_target_progression(db,signal_id,row,low=candle.low,high=candle.high,close=candle.close,
+                                                  when=candle.close_time,candle_key=candle_key,detected_at=current)
             db.execute("COMMIT")
         return self.get_signal(signal_id)
 
-    def evaluate_partial_window(self,signal_id,*,low,high,close,observed_from,close_time,source,now=None):
+    def evaluate_partial_window(self,signal_id,*,low,high,close,observed_from,close_time,source,minutes=None,now=None):
         """Evaluate the post-publication minutes of the signal's creation bar.
 
         The 15m feed only exposes completed bars, so the bar that was still
@@ -611,11 +632,15 @@ class SignalRepository:
                 self._observe_candle(db,row,low=low,high=high,close=close,
                     candle_open_time=bar_start,observed_at=window_end,
                     candle_key=candle_key,source=source,is_partial=True,
-                    detected_at=current)
+                    detected_at=current,minutes=minutes)
                 if row["status"]==SignalStatus.ACTIVE.value:
                     self._apply_outcome(db,signal_id,row,low=low,high=high,close=close,when=window_end,
                                         candle_key=candle_key,detected_at=current,
                                         extra={"partial_creation_bar":True,"observed_from":_dt(window_start)})
+                elif row["status"]==SignalStatus.TARGET_REACHED.value:
+                    self._apply_target_progression(db,signal_id,row,low=low,high=high,close=close,when=window_end,
+                                                  candle_key=candle_key,detected_at=current,
+                                                  extra={"partial_creation_bar":True,"observed_from":_dt(window_start)})
             db.execute("COMMIT")
         return self.get_signal(signal_id)
 
@@ -681,7 +706,7 @@ class SignalRepository:
         state["observation_origin"]="initialized_on_first_evaluation"
         return state
 
-    def _observe_candle(self,db,row,*,low,high,close,candle_open_time,observed_at,candle_key,source,is_partial,detected_at,open_price=None):
+    def _observe_candle(self,db,row,*,low,high,close,candle_open_time,observed_at,candle_key,source,is_partial,detected_at,open_price=None,minutes=None):
         """Append one unique candle and update excursion/paper state atomically."""
         signal_id=row["signal_id"]
         if db.execute("SELECT 1 FROM signal_excursion_bars WHERE signal_id=? AND candle_key=?",(signal_id,candle_key)).fetchone():
@@ -705,7 +730,7 @@ class SignalRepository:
         if paper_row:
             paper_state=_dict(paper_row["state"])
             paper_updated=paper_module.apply_candle(paper_state,low=low,high=high,close=close,
-                observed_at=when,candle_key=candle_key)
+                observed_at=when,candle_key=candle_key,minutes=minutes)
             self._upsert_paper(db,signal_id,paper_updated,_dt(detected_at))
         return True
 
@@ -753,6 +778,120 @@ class SignalRepository:
         with self._db() as db:
             row=db.execute("SELECT state FROM paper_observations WHERE signal_id=?",(signal_id,)).fetchone()
         return _dict(row["state"]) if row else None
+
+    def funding_payments(self, signal_id):
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT payment_id,signal_id,exchange,symbol,occurred_at,rate,mark_price,"
+                "payment_amount,payment_r,actual,source,dedupe_key "
+                "FROM signal_funding_payments WHERE signal_id=? ORDER BY occurred_at,payment_id",
+                (signal_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_funding_payment(self, signal_id, *, occurred_at, rate=None,
+                                mark_price=None, payment_amount=None,
+                                payment_r=None, exchange=None, source=None,
+                                dedupe_key=None, actual=True, now=None):
+        """Record one realized/actual funding payment for a paper observation.
+
+        Payments are deduplicated by ``(signal_id, dedupe_key)``. ``payment_r``
+        is expressed in R units and is kept separate from fees and slippage.
+        When only a funding rate is available, the payment is converted using
+        the observation entry price and initial risk distance.
+        """
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        occurred = (occurred_at.astimezone(timezone.utc)
+                    if isinstance(occurred_at, datetime)
+                    else _parse_dt(str(occurred_at)))
+        paper = self.paper_observation(signal_id)
+        if payment_r is None and paper is not None:
+            entry = paper.get("entry_price")
+            risk = paper.get("initial_risk_distance")
+            if payment_amount is not None and risk:
+                payment_r = float(payment_amount) / float(risk)
+            elif rate is not None and entry is not None and risk:
+                base = mark_price if mark_price is not None else entry
+                payment_r = float(rate) * float(base) / float(risk)
+        if dedupe_key is None:
+            dedupe_key = (f"funding:{exchange or source or 'unknown'}:"
+                          f"{_dt(occurred)}:{rate}:{payment_r}")
+        payment_id = str(uuid.uuid4())
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            exists = db.execute("SELECT 1 FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
+            if not exists:
+                db.execute("ROLLBACK")
+                return False
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO signal_funding_payments("
+                "payment_id,signal_id,exchange,symbol,occurred_at,rate,mark_price,"
+                "payment_amount,payment_r,actual,source,dedupe_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (payment_id, signal_id, exchange, paper.get("symbol") if paper else None,
+                 _dt(occurred), rate, mark_price, payment_amount, payment_r,
+                 int(bool(actual)), source, dedupe_key)).rowcount
+            db.execute("COMMIT")
+        if inserted:
+            self._recompute_paper_funding(signal_id)
+        return bool(inserted)
+
+    def record_funding_payments(self, signal_id, payments, *, exchange=None,
+                                 source=None, actual=True, now=None):
+        recorded = []
+        for item in payments or []:
+            if not isinstance(item, Mapping):
+                continue
+            recorded.append(self.record_funding_payment(
+                signal_id,
+                occurred_at=item.get("occurred_at") or item.get("timestamp") or item.get("time"),
+                rate=item.get("rate") or item.get("funding_rate") or item.get("fundingRate"),
+                mark_price=item.get("mark_price") or item.get("markPrice"),
+                payment_amount=item.get("payment_amount") or item.get("amount"),
+                payment_r=item.get("payment_r") or item.get("funding_r"),
+                exchange=exchange or item.get("exchange"),
+                source=source or item.get("source"),
+                dedupe_key=item.get("dedupe_key"),
+                actual=actual if "actual" not in item else bool(item.get("actual")),
+                now=now,
+            ))
+        return recorded
+
+    def _recompute_paper_funding(self, signal_id):
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT payment_r FROM signal_funding_payments "
+                "WHERE signal_id=? AND actual=1", (signal_id,)).fetchall()
+            payments = [row["payment_r"] for row in rows]
+            has_payment = len(rows) > 0
+            total = sum(float(value) for value in payments if value is not None)
+            paper_row = db.execute(
+                "SELECT state FROM paper_observations WHERE signal_id=?", (signal_id,)).fetchone()
+            if not paper_row:
+                return
+            state = _dict(paper_row["state"])
+            state["funding_r"] = (total if has_payment else None)
+            state["funding_payments_count"] = len(rows)
+            state["funding_note"] = (
+                "actual historical funding payments included in net P&L and net R"
+                if has_payment else
+                "unavailable: no actual historical funding payments recorded")
+            if state.get("gross_r") is not None:
+                state["net_r"] = (
+                    float(state["gross_r"])
+                    - float(state.get("cost_r") or 0.0)
+                    - float(state.get("funding_r") or 0.0))
+            state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            db.execute("BEGIN IMMEDIATE")
+            self._upsert_paper(db, signal_id, state, datetime.now(timezone.utc))
+            db.execute("COMMIT")
+
+    # Compatibility aliases for funding capture.
+    record_funding = record_funding_payment
+    record_funding_cost = record_funding_payment
+    add_funding_payment = record_funding_payment
+    apply_funding_payment = record_funding_payment
+    apply_funding = record_funding_payment
+    record_funding_cost_payment = record_funding_payment
 
     def paper_observations(self):
         with self._db() as db:
@@ -832,8 +971,60 @@ class SignalRepository:
         observed.update(extra or {})
         if stop_hit:
             self._transition(db,signal_id,SignalStatus.STOPPED_OUT,when,"stopped_out",candle_key,{"stop_loss":stop,"target1_also_touched":bool(target_hit),"conservative_same_candle_rule":bool(target_hit),**observed},detected_at=detected_at)
+            if not self._event_exists(db,signal_id,"stop_loss_hit"):
+                self._record_event(db,signal_id,"stop_loss_hit",when,candle_key,{"stop_loss":stop,"target1_also_touched":bool(target_hit),"conservative_same_candle_rule":bool(target_hit),"observed_price":float(low if direction==Decision.LONG.value else high),**observed},detected_at=detected_at)
         elif target_hit:
             self._transition(db,signal_id,SignalStatus.TARGET_REACHED,when,"target_reached",candle_key,{"target":target,**observed},detected_at=detected_at)
+            if not self._event_exists(db,signal_id,"tp1_hit"):
+                self._record_event(db,signal_id,"tp1_hit",when,candle_key,{"target":target,"observed_price":float(high if direction==Decision.LONG.value else low),**observed},detected_at=detected_at)
+
+    def _event_exists(self, db, signal_id: str, event_type: str) -> bool:
+        return db.execute("SELECT 1 FROM signal_events WHERE signal_id=? AND event_type=?",
+                          (signal_id, event_type)).fetchone() is not None
+
+    def _record_event(self, db, signal_id: str, event_type: str, when, candle_key, details, detected_at=None):
+        """Append a lifecycle event without changing the signal status."""
+        dedupe = f"{event_type}:{candle_key or _dt(when)}"
+        event_id = str(uuid.uuid4())
+        detected = detected_at or datetime.now(timezone.utc)
+        inserted = db.execute(
+            "INSERT OR IGNORE INTO signal_events(event_id,signal_id,event_type,occurred_at,detected_at,candle_key,dedupe_key,details) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (event_id, signal_id, event_type, _dt(when), _dt(detected), candle_key, dedupe, _json(details))).rowcount
+        if inserted:
+            self._enqueue(db, signal_id, event_id, event_type, details, when)
+
+    def _apply_target_progression(self, db, signal_id, row, *, low, high, close, when, candle_key, detected_at, extra=None):
+        """Record TP2/TP3 and post-target stop events without changing status."""
+        direction = row["direction"]
+        stop = row["stop_loss"]
+        target2 = row["target2"]
+        target3 = row["target3"]
+        observed = {"candle_low": float(low), "candle_high": float(high),
+                    "candle_close": float(close)}
+        observed.update(extra or {})
+        # Conservative: a stop touch in the same candle takes precedence.
+        stop_hit = (float(low) <= stop) if direction == Decision.LONG.value else (float(high) >= stop)
+        if stop_hit:
+            if not self._event_exists(db, signal_id, "stop_loss_hit"):
+                self._record_event(db, signal_id, "stop_loss_hit", when, candle_key,
+                                   {"stop_loss": stop, "target1_also_touched": bool(target_hit),
+                                    "conservative_same_candle_rule": bool(target_hit),
+                                    "observed_price": float(high if direction == Decision.SHORT.value else low),
+                                    **observed}, detected_at=detected_at)
+            return
+        if target2 is not None:
+            target2_hit = (float(high) >= target2) if direction == Decision.LONG.value else (float(low) <= target2)
+            if target2_hit and not self._event_exists(db, signal_id, "tp2_hit"):
+                self._record_event(db, signal_id, "tp2_hit", when, candle_key,
+                                   {"target": target2, "observed_price": float(high if direction == Decision.LONG.value else low), **observed},
+                                   detected_at=detected_at)
+        if target3 is not None:
+            target3_hit = (float(high) >= target3) if direction == Decision.LONG.value else (float(low) <= target3)
+            if target3_hit and not self._event_exists(db, signal_id, "tp3_hit"):
+                self._record_event(db, signal_id, "tp3_hit", when, candle_key,
+                                   {"target": target3, "observed_price": float(high if direction == Decision.LONG.value else low), **observed},
+                                   detected_at=detected_at)
 
     def _enqueue(self,db,signal_id,event_id,event_type,details,when):
         prefs=dict(db.execute("SELECT setting_key,setting_value FROM notification_settings").fetchall())

@@ -32,6 +32,11 @@ export function WhalesPage() {
   const [newLabel, setNewLabel] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [lookupExchange, setLookupExchange] = useState<WhaleExchange>('hyperliquid');
+  const [lookupAddress, setLookupAddress] = useState('');
+  const [lookupPositions, setLookupPositions] = useState<WhalePosition[]>([]);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [looking, setLooking] = useState(false);
 
   const reload = useCallback(() => setRefresh((n) => n + 1), []);
   useEffect(() => {
@@ -62,6 +67,14 @@ export function WhalesPage() {
     if (!auth?.csrfToken) return;
     try { await api.setWhaleWalletActive(item.wallet_id, !item.active, auth.csrfToken); reload(); }
     catch (reason) { setFormError(reason instanceof Error ? reason.message : 'Wallet could not be updated.'); }
+  }
+  async function lookupWallet(event: FormEvent) {
+    event.preventDefault(); setLooking(true); setLookupError(null);
+    try {
+      const result = await api.whaleLookup({ exchange: lookupExchange, address: lookupAddress.trim() });
+      setLookupPositions(result.positions);
+    } catch (reason) { setLookupError(reason instanceof Error ? reason.message : 'Wallet lookup failed.'); setLookupPositions([]); }
+    finally { setLooking(false); }
   }
 
   if (guest) return <section className="page-content whale-page">
@@ -111,11 +124,15 @@ export function WhalesPage() {
           </>}
         </section>
         <section className="panel"><div className="whale-panel-heading"><h2>Verified open positions</h2><span>{positions.length}</span></div><p className="whale-subnote">Largest among the tracked accounts returned by public position APIs.</p>
-          {!positions.length ? <p className="whale-muted">No verified positions are stored yet.</p> : <div className="whale-position-list">{positions.slice(0, 30).map((p) => <div className="whale-position" key={`${p.exchange}:${p.wallet}:${p.instrument}`}><div><strong>{p.instrument} <i className={p.direction}>{p.direction}</i></strong><small>{p.exchange} · {p.wallet}</small></div><span><small>NOTIONAL</small>{money(p.notional_usd)}<small>SIZE {p.size} units</small></span><span><small>LEVERAGE</small>{p.leverage === null ? 'Unavailable — position data not available.' : `${p.leverage}x`}</span><span><small>ESTIMATED MARGIN</small>{p.estimated_margin_usd === null ? 'Unavailable — position data not available.' : money(p.estimated_margin_usd)}</span><span><small>AS OF</small>{timestamp(p.observed_at)}</span></div>)}</div>}
+          {!positions.length ? <p className="whale-muted">No verified positions are stored yet.</p> : <div className="whale-position-list">{positions.slice(0, 30).map((p) => <div className="whale-position" key={`${p.exchange}:${p.wallet}:${p.instrument}`}><div><strong>{p.instrument} <i className={p.direction}>{p.direction}</i></strong><small>{p.exchange} · {p.wallet}{(p.size_tier || p.tier || p.significance_tier) ? ` · ${p.size_tier || p.tier || p.significance_tier}` : ''}</small></div><span><small>NOTIONAL</small>{money(p.notional_usd)}<small>SIZE {p.size} units</small></span><span><small>LEVERAGE</small>{p.leverage === null ? 'Unavailable — position data not available.' : `${p.leverage}x`}</span><span><small>ESTIMATED MARGIN</small>{p.estimated_margin_usd === null ? 'Unavailable — position data not available.' : money(p.estimated_margin_usd)}</span><span><small>AS OF</small>{timestamp(p.observed_at)}</span></div>)}</div>}
         </section>
         <section className="panel"><div className="whale-panel-heading"><h2>Tracked wallets</h2><span>{wallets.length}</span></div>
           {auth?.user?.role === 'admin' && <form className="whale-wallet-form" onSubmit={(e) => void addWallet(e)}><select aria-label="Wallet exchange" value={newExchange} onChange={(e) => setNewExchange(e.target.value as WhaleExchange)}><option value="hyperliquid">Hyperliquid</option><option value="lighter">Lighter</option></select><input aria-label="Wallet address" value={newAddress} onChange={(e) => setNewAddress(e.target.value)} placeholder="Public address or account ID" required /><input aria-label="Wallet label" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder="Optional label" maxLength={100} /><button className="button" disabled={saving}>Track account</button>{formError && <p role="alert" className="filter-validation">{formError}</p>}</form>}
           {!wallets.length ? <p className="whale-muted">No tracked accounts.</p> : <div className="whale-wallet-list">{wallets.map((w) => <div className="whale-wallet" key={w.wallet_id}><div><strong>{w.label || w.exchange}</strong><code>{w.address}</code></div><span className={w.active ? 'tone-good-text' : 'whale-muted'}>{w.active ? 'Active' : 'Paused'}</span>{auth?.user?.role === 'admin' && <button className="button button-subtle" onClick={() => void toggleWallet(w)}>{w.active ? 'Pause' : 'Resume'}</button>}</div>)}</div>}
+        </section>
+        <section className="panel"><div className="whale-panel-heading"><h2>On-demand wallet lookup</h2><span>{lookupPositions.length}</span></div>
+          <form className="whale-wallet-form" onSubmit={(e) => void lookupWallet(e)}><select aria-label="Lookup exchange" value={lookupExchange} onChange={(e) => setLookupExchange(e.target.value as WhaleExchange)}><option value="hyperliquid">Hyperliquid</option><option value="lighter">Lighter</option></select><input aria-label="Lookup wallet address" value={lookupAddress} onChange={(e) => setLookupAddress(e.target.value)} placeholder="Wallet address or account ID" required /><button className="button" disabled={looking}>Look up</button>{lookupError && <p role="alert" className="filter-validation">{lookupError}</p>}</form>
+          {!lookupPositions.length ? <p className="whale-muted">No positions returned.</p> : <div className="whale-position-list">{lookupPositions.map((p) => <div className="whale-position" key={`lookup:${p.exchange}:${p.wallet}:${p.instrument}`}><div><strong>{p.instrument} <i className={p.direction}>{p.direction}</i></strong><small>{p.exchange} · {p.wallet}{(p.size_tier || p.tier || p.significance_tier) ? ` · ${p.size_tier || p.tier || p.significance_tier}` : ''}</small></div><span><small>NOTIONAL</small>{money(p.notional_usd)}</span><span><small>AS OF</small>{timestamp(p.observed_at)}</span></div>)}</div>}
         </section>
       </aside>
     </div>

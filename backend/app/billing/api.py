@@ -110,6 +110,11 @@ class PaymentRefundPayload(BaseModel):
     amount_usd_cents: int | None = Field(None, gt=0, le=10_000_00)
 
 
+class MinWithdrawalPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min_withdrawal_usd_cents: int = Field(gt=0, le=10_000_00)
+
+
 class ResendVerificationPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email: str | None = Field(None, max_length=254)
@@ -150,6 +155,17 @@ async def my_referrals(request: Request):
     for item in payload["referrals"]:
         item["referred_username"] = users.get(item["referred_user_id"])
     return payload
+
+
+@router.get("/payments")
+async def my_payments(request: Request):
+    user = user_from_request(request)
+    service = _service(request)
+    items = await asyncio.to_thread(service.repository.list_payments, user_id=user.user_id)
+    for item in items:
+        if item.get("status") == "verified":
+            item["status"] = "confirmed"
+    return {"items": items}
 
 
 @router.get("/withdrawals")
@@ -259,11 +275,25 @@ async def resend_verification(request: Request, payload: ResendVerificationPaylo
     return result
 
 
+@router.patch("/admin/withdrawal-threshold")
+async def set_min_withdrawal_threshold(payload: MinWithdrawalPayload, request: Request):
+    admin = require_permission(request, "billing:manage")
+    service = _service(request)
+    value = service.set_min_withdrawal_usd_cents(payload.min_withdrawal_usd_cents)
+    _audit(request, "billing.withdrawal.threshold_changed", actor=admin.username,
+           detail=f"min_withdrawal_usd_cents={value}")
+    return {"min_withdrawal_usd_cents": value}
+
+
 @router.get("/admin/payments")
 async def admin_payments(request: Request, limit: int = 100):
     require_permission(request, "billing:manage")
     service = _service(request)
-    return {"items": await asyncio.to_thread(service.repository.list_payments, limit=limit)}
+    items = await asyncio.to_thread(service.repository.list_payments, limit=limit)
+    for item in items:
+        if item.get("status") == "verified":
+            item["status"] = "confirmed"
+    return {"items": items}
 
 
 @router.get("/admin/commissions")

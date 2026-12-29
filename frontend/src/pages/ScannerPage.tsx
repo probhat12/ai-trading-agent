@@ -133,21 +133,33 @@ function CollectionCard({ data }: { data: MarketCollectionResponse }) {
       </div>
     </div>
     {data.coverage.instruments > 0 && <div className="scanner-coverage">
-      {Object.entries(data.coverage.classes).map(([name, bucket]) =>
-        <div key={name} className="scan-summary" aria-label={`${CLASS_LABELS[name] ?? name} collection coverage`}>
+      {Object.entries(data.coverage.classes).map(([name, bucket]) => {
+        const category = data.categories?.[name];
+        return <div key={name} className="scan-summary" aria-label={`${CLASS_LABELS[name] ?? name} collection coverage`}>
           <div><small>{(CLASS_LABELS[name] ?? name).toUpperCase()}</small><strong>{bucket.instruments}</strong></div>
+          {category && <div><small>HEALTH</small><strong>{category.status}</strong></div>}
           <div><small>COLLECTED</small><strong>{bucket.collected}</strong></div>
           <div><small>PARTIAL</small><strong>{bucket.partial}</strong></div>
           <div><small>STALE</small><strong>{bucket.stale}</strong></div>
           <div><small>FAILED</small><strong>{bucket.failed}</strong></div>
           <div><small>UNAVAILABLE</small><strong>{bucket.unavailable}</strong></div>
-        </div>)}
+        </div>;
+      })}
     </div>}
+    {(data.coverage.historical_instruments ?? 0) > 0 && <p className="panel-footnote">
+      Historical inactive rows not counted: {data.coverage.historical_instruments}.
+    </p>}
+    {data.status_detail && <p className="panel-footnote" role="status">
+      {data.status_detail}
+    </p>}
     {stale && <p className="panel-footnote" role="status">
       Market data is stale. The last completed candle timestamp is not fresh enough to count as collected data.
     </p>}
     {data.last_error_type && <p className="panel-footnote">
       Last collection error: {data.last_error_type}.
+    </p>}
+    {data.last_error_message && data.last_error_message !== data.last_error_type && <p className="panel-footnote">
+      Latest collection message: {data.last_error_message}.
     </p>}
     {cycle && <p className="panel-footnote">
       Last cycle: {cycle.collected} collected from {cycle.attempted} attempted · unavailable: {cycle.unavailable} · failed: {cycle.failed} · skipped: {cycle.skipped}

@@ -150,14 +150,33 @@ class WhaleRepository:
                    positions: list[WhalePosition], attempted_at: datetime,
                    complete_wallets: list[str] | None = None,
                    large_position_usd: float = 1_000_000,
+                   min_position_usd: float = 0.0,
                    succeeded_at: datetime | None, error_type: str | None = None,
                    message: str | None = None,
-                   min_trade_usd: float = 0.0) -> int:
+                   min_trade_usd: float = 0.0,
+                   min_summary_trade_usd: float = 0.0,
+                   **kwargs) -> int:
         """Store significant events; fold smaller public trades into hourly summaries.
 
         Only executed trades below ``min_trade_usd`` are demoted. Liquidation and
         verified position-change events are never dropped by this threshold.
         """
+        trade_aliases = {"min_trade_usd", "event_trade_usd", "persist_trade_usd",
+                        "whale_event_trade_usd", "whale_persist_trade_usd"}
+        summary_aliases = {"min_summary_trade_usd", "min_summary_usd", "summary_trade_usd",
+                          "aggregate_trade_usd", "hourly_aggregation_usd", "aggregation_trade_usd",
+                          "min_aggregation_usd", "min_hourly_usd", "whale_summary_trade_usd",
+                          "whale_aggregate_trade_usd", "whale_hourly_aggregation_usd",
+                          "whale_min_summary_trade_usd"}
+        position_aliases = {"min_position_usd", "track_position_usd", "whale_track_position_usd"}
+        for key, value in (kwargs or {}).items():
+            name = key.lower()
+            if name in trade_aliases:
+                min_trade_usd = value
+            elif name in summary_aliases:
+                min_summary_trade_usd = value
+            elif name in position_aliases:
+                min_position_usd = value
         now = _stamp(attempted_at)
         inserted = 0
         summaries: dict[tuple[str, str, str], list[float]] = {}
@@ -169,15 +188,25 @@ class WhaleRepository:
                         error_type, message[:300] if message else None))
             for event in events:
                 existed = db.execute("SELECT 1 FROM whale_events WHERE event_id=?", (event.event_id,)).fetchone() is not None
+                notional = event.notional_usd or 0.0
                 if (event.event_kind == WhaleEventKind.TRADE and min_trade_usd
-                        and (event.notional_usd or 0) < min_trade_usd):
+                        and notional < min_trade_usd):
+                    # Trades below the individual-event persistence threshold are
+                    # never discarded before aggregation: they are folded into the
+                    # hourly summary unless a separate aggregation floor excludes
+                    # them (default 0 keeps every smaller trade).
+                    if min_summary_trade_usd and notional < min_summary_trade_usd:
+                        if existed:
+                            continue
+                        # Discarded: below the hourly-aggregation floor.
+                        continue
                     if existed:
                         continue
                     bucket = _stamp(event.occurred_at.astimezone(timezone.utc).replace(
                         minute=0, second=0, microsecond=0))
                     aggregate = summaries.setdefault((event.exchange.value, event.instrument, bucket),
                                                     [0, 0.0, 0.0])
-                    amount = event.notional_usd or 0.0
+                    amount = notional
                     aggregate[0] += 1
                     aggregate[1] += amount
                     aggregate[2] = max(aggregate[2], amount)
@@ -215,6 +244,8 @@ class WhaleRepository:
                             event_notional = base_notional
                         else:
                             event_notional = base_notional * abs(delta) / position.size if position.size else 0
+                        if min_position_usd and event_notional < min_position_usd:
+                            continue
                         alert = event_notional >= large_position_usd
                         event = WhaleEvent(event_id=f"{position.exchange.value}:position:{position.wallet}:{position.instrument}:{_stamp(position.observed_at)}:{suffix}",
                             exchange=position.exchange,event_kind=kind,wallet=position.wallet,
@@ -248,21 +279,22 @@ class WhaleRepository:
                         continue
                     occurred = attempted_at.astimezone(timezone.utc)
                     signed = prior["size"] * (1 if prior["direction"] == "long" else -1)
-                    close = WhaleEvent(
-                        event_id=f"{exchange.value}:position:{wallet}:{prior['instrument']}:flat:{_stamp(occurred)}",
-                        exchange=exchange, event_kind="position_reduction", wallet=wallet,
-                        instrument=prior["instrument"], direction=prior["direction"],
-                        position_size=0, position_change=-signed, notional_usd=prior["notional_usd"] or 0,
-                        occurred_at=occurred, observed_at=occurred, source="verified_position_snapshot",
-                        quality="exchange_reported", alert=(prior["notional_usd"] or 0)>=large_position_usd,
-                        alert_reason="Verified position close exceeds the configured alert threshold" if (prior["notional_usd"] or 0)>=large_position_usd else None,
-                        details={"previous_signed_size": signed,
-                        "previous_notional_usd": prior["notional_usd"], "position_closed": True})
-                    cursor=db.execute("INSERT OR IGNORE INTO whale_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (close.event_id,exchange.value,close.event_kind.value,wallet,close.instrument,close.direction,
-                         None,0,close.position_change,None,close.notional_usd,_stamp(close.occurred_at),_stamp(close.observed_at),
-                         close.source,None,close.quality.value,int(close.alert),close.alert_reason,1,json.dumps(close.details,separators=(",",":"))))
-                    inserted += cursor.rowcount
+                    if (not min_position_usd) or (prior["notional_usd"] or 0) >= min_position_usd:
+                        close = WhaleEvent(
+                            event_id=f"{exchange.value}:position:{wallet}:{prior['instrument']}:flat:{_stamp(occurred)}",
+                            exchange=exchange, event_kind="position_reduction", wallet=wallet,
+                            instrument=prior["instrument"], direction=prior["direction"],
+                            position_size=0, position_change=-signed, notional_usd=prior["notional_usd"] or 0,
+                            occurred_at=occurred, observed_at=occurred, source="verified_position_snapshot",
+                            quality="exchange_reported", alert=(prior["notional_usd"] or 0)>=large_position_usd,
+                            alert_reason="Verified position close exceeds the configured alert threshold" if (prior["notional_usd"] or 0)>=large_position_usd else None,
+                            details={"previous_signed_size": signed,
+                            "previous_notional_usd": prior["notional_usd"], "position_closed": True})
+                        cursor=db.execute("INSERT OR IGNORE INTO whale_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (close.event_id,exchange.value,close.event_kind.value,wallet,close.instrument,close.direction,
+                             None,0,close.position_change,None,close.notional_usd,_stamp(close.occurred_at),_stamp(close.observed_at),
+                             close.source,None,close.quality.value,int(close.alert),close.alert_reason,1,json.dumps(close.details,separators=(",",":"))))
+                        inserted += cursor.rowcount
                     db.execute("DELETE FROM whale_positions WHERE exchange=? AND wallet=? AND instrument=?",
                                (exchange.value,wallet,prior["instrument"]))
             seen_wallets = {e.wallet for e in events if e.wallet} | {p.wallet for p in positions} | snapshot_wallets
@@ -492,10 +524,12 @@ class WhaleRepository:
             repeat_count=row["repeat_events_count"] if "repeat_events_count" in row.keys() else row["repeat_count"],details=json.loads(row["details_json"]))
 
     def list_positions(self, *, exchange: str | None = None, wallet: str | None = None,
-                       limit: int = 100) -> list[WhalePosition]:
+                       limit: int = 100, min_notional: float | None = None) -> list[WhalePosition]:
         clauses=[]; values=[]
         if exchange: clauses.append("exchange=?"); values.append(exchange)
         if wallet: clauses.append("wallet=?"); values.append(wallet)
+        if min_notional is not None:
+            clauses.append("COALESCE(notional_usd,0)>=?"); values.append(min_notional)
         where=" WHERE "+" AND ".join(clauses) if clauses else ""
         with self._db() as db:
             rows=db.execute("SELECT * FROM whale_positions"+where+" ORDER BY COALESCE(notional_usd,0) DESC,observed_at DESC LIMIT ?",

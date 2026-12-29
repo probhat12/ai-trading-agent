@@ -7,6 +7,7 @@ the production files, DNS or any running host.
 from __future__ import annotations
 
 import os
+import pytest
 import re
 import stat
 import subprocess
@@ -1010,3 +1011,33 @@ def test_pin_script_rejects_symlinked_env_file(tmp_path):
     assert "Refusing" in result.stderr
     assert read(outside) == DEFAULT_ENV_TEXT
     assert not list(env_file.parent.glob(".backend-staging.env.*"))
+
+
+# --- staging deployment privilege and interpreter validation ----------------
+
+DEPLOY_SCRIPT = ROOT / "deployment" / "deploy-staging-signal-release.sh"
+
+
+def test_staging_deploy_requires_root_before_interpreter_validation():
+    script = read(DEPLOY_SCRIPT)
+    root_check = script.index('if [[ "${EUID:-$(id -u)}" -ne 0 ]]')
+    interpreter_check = script.index('[[ -x "$PYTHON_BIN" ]]')
+    assert root_check < interpreter_check
+    assert "/opt/bankrupt-ai-staging/venv/bin/python3" in script
+
+
+def test_staging_deploy_uses_absolute_release_path_for_sudo():
+    script = read(DEPLOY_SCRIPT)
+    assert 'RELEASE_DIR="${RELEASE_DIR:-/home/ubuntu/bankrupt-signal-release}"' in script
+    assert "$HOME/bankrupt-signal-release" not in script
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="requires a non-root caller")
+def test_staging_deploy_rejects_non_root_before_preflight(tmp_path):
+    result = subprocess.run(
+        ["bash", str(DEPLOY_SCRIPT)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "must be run as root" in (result.stdout + result.stderr)

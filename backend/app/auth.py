@@ -75,6 +75,10 @@ def _token_hash(value: str) -> str:
     return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
+class FirebaseLinkConflict(ValueError):
+    """A Firebase sign-in, email or account link already exists elsewhere."""
+
+
 @dataclass(frozen=True)
 class AuthUser:
     user_id: str
@@ -192,6 +196,17 @@ class AuthenticationRepository:
                 );
                 CREATE INDEX IF NOT EXISTS admin_restrictions_user
                     ON admin_restrictions(user_id,created_at DESC);
+                CREATE TABLE IF NOT EXISTS auth_firebase_links(
+                    firebase_uid TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL UNIQUE REFERENCES auth_users(user_id),
+                    email_normalized TEXT UNIQUE,
+                    created_at TEXT NOT NULL,
+                    last_login_at TEXT,
+                    link_method TEXT NOT NULL CHECK(link_method IN
+                        ('firebase_signup','verified_email_claim','waitlist_import','admin'))
+                );
+                CREATE INDEX IF NOT EXISTS auth_firebase_links_created
+                    ON auth_firebase_links(created_at);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(auth_users)")}
             if "admin_role" not in columns:
@@ -443,6 +458,180 @@ class AuthenticationRepository:
             self._expire_suspensions(db, utc_now())
             row = db.execute("SELECT * FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
         return self._user(row) if row else None
+
+    # ---------------------------------------------------- Firebase identity links
+    def firebase_link_by_uid(self, firebase_uid: str) -> dict | None:
+        if not firebase_uid or len(firebase_uid) > 128:
+            return None
+        with self._db() as db:
+            row = db.execute("SELECT * FROM auth_firebase_links WHERE firebase_uid=?",
+                             (firebase_uid,)).fetchone()
+        return dict(row) if row else None
+
+    def firebase_link_by_email(self, email_normalized: str) -> dict | None:
+        clean = (email_normalized or "").strip().casefold()
+        if not clean:
+            return None
+        with self._db() as db:
+            row = db.execute("SELECT * FROM auth_firebase_links WHERE email_normalized=?",
+                             (clean,)).fetchone()
+        return dict(row) if row else None
+
+    def firebase_link_by_user(self, user_id: str) -> dict | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM auth_firebase_links WHERE user_id=?",
+                             (user_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_firebase_links(self) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT l.firebase_uid,l.user_id,l.email_normalized,l.created_at,"
+                "l.last_login_at,l.link_method,u.username,u.role "
+                "FROM auth_firebase_links l JOIN auth_users u USING(user_id) "
+                "ORDER BY l.created_at DESC").fetchall()
+        return [dict(row) for row in rows]
+
+    def touch_firebase_link(self, firebase_uid: str, *, now: datetime | None = None) -> None:
+        with self._db() as db:
+            db.execute("UPDATE auth_firebase_links SET last_login_at=? WHERE firebase_uid=?",
+                       (timestamp(now or utc_now()), firebase_uid))
+
+    def create_firebase_user(self, email: str, *, now: datetime | None = None) -> AuthUser:
+        """Create a viewer row for a verified Firebase email with an unusable password.
+
+        The stored password is a bcrypt hash of random bytes that are never
+        kept, so the legacy username/password path cannot sign in to this row.
+        """
+        clean = (email or "").strip().casefold()
+        if "@" not in clean:
+            raise ValueError("A verified email address is required.")
+        local = re.sub(r"[^a-z0-9._-]+", "-", clean.split("@", 1)[0]).strip("._-") or "user"
+        if len(local) < 3:
+            local = f"user-{local}"
+        base = local[:56]
+        digest = bcrypt.hashpw(secrets.token_bytes(32), bcrypt.gensalt(rounds=12))
+        current = timestamp(now or utc_now())
+        for attempt in range(1, 1000):
+            candidate = base if attempt == 1 else f"{base}-{attempt}"
+            user_id = secrets.token_hex(16)
+            with self._db() as db:
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        "INSERT INTO auth_users(user_id,username,password_hash,role,active,"
+                        "created_at,updated_at,admin_role) VALUES(?,?,?,?,?,?,?,?)",
+                        (user_id, candidate, digest, "viewer", 1, current, current, None))
+                    row = db.execute("SELECT * FROM auth_users WHERE user_id=?",
+                                     (user_id,)).fetchone()
+                    db.execute("COMMIT")
+                    return self._user(row)
+                except sqlite3.IntegrityError:
+                    db.execute("ROLLBACK")
+                    continue
+        raise RuntimeError("Could not allocate a unique username for the Firebase account.")
+
+    def link_firebase_account(self, firebase_uid: str, user_id: str,
+                              email_normalized: str | None, *, method: str,
+                              now: datetime | None = None) -> dict:
+        """Create one link row. Refuses any duplicate UID, email or account link."""
+        if method not in {"firebase_signup", "verified_email_claim", "waitlist_import", "admin"}:
+            raise ValueError("Unsupported Firebase link method.")
+        if not firebase_uid or len(firebase_uid) > 128:
+            raise ValueError("Firebase UID is not valid.")
+        clean_email = (email_normalized or "").strip().casefold() or None
+        current = timestamp(now or utc_now())
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                user = db.execute("SELECT user_id FROM auth_users WHERE user_id=?",
+                                  (user_id,)).fetchone()
+                if user is None:
+                    db.execute("ROLLBACK")
+                    raise ValueError("User does not exist.")
+                by_uid = db.execute("SELECT * FROM auth_firebase_links WHERE firebase_uid=?",
+                                    (firebase_uid,)).fetchone()
+                if by_uid is not None:
+                    if by_uid["user_id"] == user_id:
+                        db.execute("COMMIT")
+                        return dict(by_uid)
+                    db.execute("ROLLBACK")
+                    raise FirebaseLinkConflict("That Firebase sign-in is already linked to another account.")
+                by_user = db.execute("SELECT 1 FROM auth_firebase_links WHERE user_id=?",
+                                     (user_id,)).fetchone()
+                if by_user is not None:
+                    db.execute("ROLLBACK")
+                    raise FirebaseLinkConflict("This account is already linked to a different Firebase sign-in.")
+                if clean_email is not None and db.execute(
+                        "SELECT 1 FROM auth_firebase_links WHERE email_normalized=?",
+                        (clean_email,)).fetchone() is not None:
+                    db.execute("ROLLBACK")
+                    raise FirebaseLinkConflict("That email is already linked to another account.")
+                db.execute(
+                    "INSERT INTO auth_firebase_links(firebase_uid,user_id,email_normalized,"
+                    "created_at,last_login_at,link_method) VALUES(?,?,?,?,?,?)",
+                    (firebase_uid, user_id, clean_email, current, None, method))
+                row = db.execute("SELECT * FROM auth_firebase_links WHERE firebase_uid=?",
+                                 (firebase_uid,)).fetchone()
+                db.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                db.execute("ROLLBACK")
+                raise FirebaseLinkConflict("That Firebase sign-in or email is already linked.") from exc
+        return dict(row)
+
+    def delete_new_firebase_user(self, user_id: str) -> None:
+        """Roll back a viewer account created by a failed Firebase sign-up."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            user = db.execute("SELECT role FROM auth_users WHERE user_id=?", (user_id,)).fetchone()
+            link = db.execute("SELECT 1 FROM auth_firebase_links WHERE user_id=?", (user_id,)).fetchone()
+            if user is not None and user["role"] == "viewer" and link is not None:
+                db.execute("DELETE FROM auth_firebase_links WHERE user_id=?", (user_id,))
+                db.execute("DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
+                db.execute("DELETE FROM auth_users WHERE user_id=?", (user_id,))
+            db.execute("COMMIT")
+
+    def reserve_rate_limit(self, scope: str, subject: str, *, limit: int,
+                           window: timedelta, lock: timedelta,
+                           now: datetime | None = None) -> int | None:
+        """Count one attempt for a dedicated subject; return retry seconds when locked."""
+        if scope not in {"username", "address"}:
+            raise ValueError("Unsupported rate-limit scope.")
+        if limit < 1 or window <= timedelta(0) or lock <= timedelta(0):
+            raise ValueError("Invalid rate limit configuration.")
+        current = (now or utc_now()).astimezone(timezone.utc)
+        subject = subject[:128]
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cutoff = timestamp(current - 2 * window)
+            db.execute("DELETE FROM auth_login_limits WHERE window_started_at<?", (cutoff,))
+            count = db.execute("SELECT COUNT(*) FROM auth_login_limits").fetchone()[0]
+            if count > 50_000:
+                db.execute("DELETE FROM auth_login_limits WHERE rowid IN "
+                           "(SELECT rowid FROM auth_login_limits ORDER BY window_started_at LIMIT ?)",
+                           (count - 40_000,))
+            row = db.execute("SELECT * FROM auth_login_limits WHERE scope=? AND subject=?",
+                             (scope, subject)).fetchone()
+            if row is not None and row["blocked_until"]:
+                blocked_until = parse_timestamp(row["blocked_until"])
+                if blocked_until > current:
+                    db.execute("COMMIT")
+                    return max(1, int((blocked_until - current).total_seconds()))
+            if row is None or current - parse_timestamp(row["window_started_at"]) >= window:
+                started, attempts = current, 1
+            else:
+                started, attempts = parse_timestamp(row["window_started_at"]), row["failures"] + 1
+            blocked_value = timestamp(current + lock) if attempts > limit else None
+            db.execute(
+                "INSERT INTO auth_login_limits VALUES(?,?,?,?,?) "
+                "ON CONFLICT(scope,subject) DO UPDATE SET "
+                "window_started_at=excluded.window_started_at,failures=excluded.failures,"
+                "blocked_until=excluded.blocked_until",
+                (scope, subject, timestamp(started), attempts, blocked_value))
+            db.execute("COMMIT")
+        if attempts > limit:
+            return max(1, int(lock.total_seconds()))
+        return None
 
     def create_user(self, username: str, password: str, role: str,
                     *, admin_role: str | None = None,
